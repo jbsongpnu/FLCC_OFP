@@ -158,6 +158,10 @@ private:
     uint8_t _pending[AP_PNUGIMBAL_NUM_AXES] = {};
 
     Mode _mode = Mode::MIT;
+
+    // sec 5's speed-limit field, from CAN_Dn_PNU_PVEL.  Position/velocity mode only -
+    // MIT has no such field and velocity mode's is a signed target, not a limit.
+    float _posvel_speed_rads = 0.0f;
     Limits _limits;
     uint16_t _master_id = 0;                        // feedback arbitration id (sec 7)
     uint8_t _motor_id[AP_PNUGIMBAL_NUM_AXES] = {};  // 1..15, distinct (sec 7 ID conflict)

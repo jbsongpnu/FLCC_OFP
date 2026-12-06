@@ -184,13 +184,51 @@ bool AP_PNUGimbal_CubeMars::protocol_init(void)
     const float kd_max = _frontend.get_kd_max();
     const float t_max  = _frontend.get_t_max();
 
+    // THESE THREE SCALE THE FEEDBACK, so they are required whatever the mode is.
+    // decode_feedback() reads position, velocity and torque through them in MIT,
+    // position/velocity and velocity alike - sec 7 has one feedback format, not three.
     if (!isfinite(p_max)  || !is_positive(p_max)  ||
         !isfinite(v_max)  || !is_positive(v_max)  ||
-        !isfinite(kp_max) || !is_positive(kp_max) ||
-        !isfinite(kd_max) || !is_positive(kd_max) ||
         !isfinite(t_max)  || !is_positive(t_max)) {
-        _frontend.set_init_error("PNU_PMAX/VMAX/KPMAX/KDMAX/TMAX must all be > 0");
+        _frontend.set_init_error("PNU_PMAX/VMAX/TMAX must all be > 0");
         return false;
+    }
+
+    // KPMAX AND KDMAX ENCODE THE TWO MIT GAIN FIELDS AND NOTHING ELSE (sec 4.2).  They
+    // appear in no other command and in no feedback frame, so requiring them outside MIT
+    // rejected a configuration in which they are meaningless.  The check follows the mode
+    // rather than being dropped: in MIT a non-positive range still silently scales every
+    // gain the host sends, which is the failure the protocol note warns about.
+    if (_mode == Mode::MIT) {
+        if (!isfinite(kp_max) || !is_positive(kp_max) ||
+            !isfinite(kd_max) || !is_positive(kd_max)) {
+            _frontend.set_init_error("PNU_KPMAX/KDMAX must be > 0 in MIT mode");
+            return false;
+        }
+    }
+
+    // sec 5's speed limit.  ZERO IS NOT A DOCUMENTED VALUE and a motor that receives it
+    // does not move - the fake reproduces exactly that - so position/velocity mode
+    // refuses to start without a real one rather than transmitting a frame that looks
+    // perfectly well formed and commands nothing.  Every position/velocity frame this
+    // driver sent before stage 3 carried zero here.
+    if (_mode == Mode::POS_VEL) {
+        const float pvel_degs = _frontend.get_posvel_speed_degs();
+        if (!isfinite(pvel_degs) || !is_positive(pvel_degs)) {
+            _frontend.set_init_error("PNU_PVEL must be > 0 in PNU_MODE=1");
+            return false;
+        }
+        _posvel_speed_rads = radians(pvel_degs);
+
+        // Below PNU_SLEW the motor becomes the binding limit and lags the commanded
+        // angle, and nothing in the FC can see that happening - warned, not refused,
+        // because making the motor the limit is a legitimate choice to take deliberately.
+        const float slew_degs = _frontend.get_slew_rate_degs();
+        if (is_positive(slew_degs) && (pvel_degs < slew_degs)) {
+            GCS_SEND_TEXT(MAV_SEVERITY_WARNING,
+                          "PNUGimbal: PNU_PVEL %.0f < PNU_SLEW %.0f, motor limits motion",
+                          (double)pvel_degs, (double)slew_degs);
+        }
     }
 
     // the base layer has already read and range-checked the mechanical limits; what only
@@ -265,10 +303,14 @@ bool AP_PNUGimbal_CubeMars::any_pending(void) const
 // gives a stall torque of kd * v.  A position/velocity-mode command runs a cascaded loop
 // whose torque cannot be limited from the CAN frame at all, so driving a bulky payload into
 // a mechanical stop in that mode is refused rather than attempted.
+// A position/velocity homing sequence is GIMBAL-005a stage 5 and is not written.  Until
+// it is, CAN_Dn_PNU_HOME = 1 outside MIT is refused here, init() turns that into a failure
+// and the backend is never constructed - deliberately, so the mount cannot reach RUN
+// believing it has an origin.  Stage 3 only reworded the reason; the refusal is unchanged.
 bool AP_PNUGimbal_CubeMars::homing_supported(const char *&reason) const
 {
     if (_mode != Mode::MIT) {
-        reason = "PNU_MODE=0";
+        reason = "MIT mode (PNU_MODE=0)";
         return false;
     }
     return true;
@@ -337,9 +379,16 @@ void AP_PNUGimbal_CubeMars::send_motion(uint8_t axis)
         dlc = AP_PNUGIMBAL_CUBEMARS_MIT_DLC;
         break;
     case Mode::POS_VEL:
-        // the second field is a maximum absolute travel speed, not a signed velocity
-        // target, and the manual does not define a negative one (sec 5)
-        encode_pos_vel(target.position_rad, fabsf(target.velocity_rads), data);
+        // The second field is a MAXIMUM ABSOLUTE TRAVEL SPEED, not a signed velocity
+        // target (sec 5).  It comes from CAN_Dn_PNU_PVEL and NOT from the target, because
+        // nothing upstream produces a rate for this mode: AP_Mount_PNUGimbal sets
+        // velocity_rads to 0 and the slew limiter passes it straight through, which is
+        // why every position/velocity frame carried a speed limit of zero - a well-formed
+        // frame commanding no motion - until stage 3.
+        //
+        // protocol_init() has already refused to start if it is not positive, so there is
+        // no zero to guard against here.
+        encode_pos_vel(target.position_rad, _posvel_speed_rads, data);
         dlc = AP_PNUGIMBAL_CUBEMARS_POSVEL_DLC;
         break;
     case Mode::VEL:

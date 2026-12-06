@@ -21,6 +21,79 @@ A feature exercised only in SITL is **not** hardware-verified. Entries say so ex
 
 ---
 
+## Firmware, 2026-12-06 - Pos-Vel commands carry a speed limit (no version bump)
+
+**`GIMBAL-005a` stage 3, Pos-Vel normal RUN control.** `AP_Mount_PNUGimbal` sets
+`target.velocity_rads = 0.0f` and nothing ever changed it, so **every position/velocity frame
+this driver has ever built carried a speed limit of 0.0 rad/s** - a perfectly well-formed frame
+commanding no motion. It had never fired because the fake has never been run in mode 1.
+Reproduced in the fake's model before the fix: a zero limit moves an axis **0.000 deg in a
+second**.
+
+**Four behavioural lines.** `AP_Mount_PNUGimbal` and the whole protocol-free layer are untouched.
+
+**Changes**
+
+- **`CAN_Dn_PNU_PVEL`**, index **31**, `AP_Float`, deg/s, default **60**, range 1-360,
+  `@RebootRequired`. No existing index, name or default is touched.
+- **`send_motion()`'s `POS_VEL` branch** takes the limit from `PVEL` instead of from the target,
+  because nothing upstream produces a rate for this mode. **MIT and velocity wire formats are
+  byte-identical to before.**
+- **`protocol_init()` refuses Pos-Vel without a positive `PVEL`** rather than transmitting a
+  frame that looks correct and commands nothing, and **warns** - does not refuse - when `PVEL` is
+  below `PNU_SLEW`, because making the motor the binding limit is a legitimate deliberate choice.
+- **`KPMAX`/`KDMAX` validation became MIT-conditional.** They encode the two MIT gain fields
+  (sec 4.2) and appear in no other command and no feedback frame. **`PMAX`, `VMAX` and `TMAX`
+  stay required in every mode** - `decode_feedback()` scales position, velocity and torque
+  through them, and sec 7 has one feedback format, not three.
+- **The `PNU_HOME=1` outside MIT message** now reads "homing needs MIT mode (PNU_MODE=0)". The
+  **refusal itself is unchanged**: Pos-Vel homing is stage 5, and until it exists the backend is
+  deliberately never constructed.
+
+**Verification - C++ SITL against the real state machine on a `vcan0`**
+
+| Test | Evidence |
+|---|---|
+| S3-1 boot | `ALIGN -> RUN`, 2064 frames per axis on `0x101`-`0x103`, **0 wrong-mode frames** |
+| S3-2/3 payload | decoded off the wire: `00000000 920a863f` = position 0.000 rad, **v_limit 1.047198 rad/s = 60.000 deg/s**. All three axes |
+| `PVEL` is read, not defaulted | `PVEL` 20 gives `c2b8b23e` = **0.349066 rad/s = 20.000 deg/s** |
+| S3-4 tracking | `GIMB.Pos` follows `GIMB.Cmd`, mean error **0.0104 deg**, max 0.0216, `St`=3 and `Stat`=0x1 throughout |
+| `PVEL` = 0 | **refused**: "PNU_PVEL must be > 0 in PNU_MODE=1", gimbal not constructed |
+| `KPMAX` = 0, Pos-Vel | **accepted** - "PMU+Gimbal ready" |
+| `KPMAX` = 0, MIT | **refused**: "PNU_KPMAX/KDMAX must be > 0 in MIT mode" |
+| S3-10 MIT regression | homing **60.6 / 60.6 / 40.5**, mids -0.1, frames on `0x001`-`0x003` |
+| S3-11 velocity regression | **DLC 4** on `0x201`-`0x203`, payload `00000000` |
+| Mode mismatch | FC MIT against a Pos-Vel fake: **3867 wrong-mode frames**, "is MIT but these motors are configured position/velocity". The FC cannot see it |
+| S3-12 `HOME=1` + Pos-Vel | **"homing needs MIT mode (PNU_MODE=0), reboot"**, "PMU ready" without the gimbal, the fake received **nothing**, and **an actual arm attempt was REFUSED** - `COMMAND_ACK result=4`, "Arm: Mount: not healthy", final armed state False |
+| S3-13 logging disabled | all 5 `AP_PNUGimbal` and `AP_PNU_CAN` objects compile, 0 errors |
+
+**Python unit tests:** 139 pass, two new - the fake enforces the speed limit (5 deg/s gives
+5.00 deg in a second, 15 gives 15.00) and a zero limit commands no motion at all.
+
+**Builds.** CubeOrangePlus **1,744,588 B**, 221,488 free - **292 B** more than `89abf63d32`.
+Parameter metadata parses: `CAN_D1_PNU_PVEL`, units deg/s, range 1-360, RebootRequired True, for
+all three CAN driver instances. astyle and `git diff --check` clean.
+
+**Known Limitations**
+
+- **SITL SUCCESS HERE DOES NOT AUTHORISE HARDWARE OPERATION OR FLIGHT.** Stage 3 makes the mount
+  commandable in Pos-Vel in simulation. First real-motor testing needs an independently verified
+  mechanical zero, conservative speeds, the payload restrained, and the `GIMBAL-006`
+  commissioning answers.
+- **`PNU_HOME = 0` does not establish a verified mechanical origin.** The angle limits are
+  relative to wherever the drive's encoder sat at power-up and the mechanical clamp protects
+  nothing - the warning the firmware prints at boot is literally true.
+- **The fake's position-loop response is an invented gain.** Its speed-limit **saturation** is
+  real and now tested; the tracking shape below saturation is not evidence about a CubeMars drive.
+- **The `PVEL` < `SLEW` warning fires during `protocol_init()`**, before a GCS connects, so it is
+  not observable in the SITL harness. Verified by source inspection and by the decoded payload.
+- **A mode mismatch is undefined on real hardware and invisible to the FC.** The fake refuses the
+  frames and says so; a real motor may not.
+- **No CubeMars motor has ever turned.** `GIMBAL-001`, `GIMBAL-006`, `GIMBAL-007`'s in-flight
+  payload-holding decision and `GIMBAL-008` all remain OPEN.
+
+---
+
 ## Firmware, 2026-12-06 - GIMB, the gimbal's first dataflash record (no version bump)
 
 **`GIMBAL-005a` stage 1.** `AP_PNUGimbal_Feedback` has been decoded and timestamped on every

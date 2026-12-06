@@ -282,6 +282,15 @@ const AP_Param::GroupInfo AP_PNU_CAN::var_info[] = {
     // @User: Advanced
     AP_GROUPINFO("SCHK", 30, AP_PNU_CAN, _sar_start_checks, AP_PNUSAR_SCHK_ICD),
 
+    // @Param: PVEL
+    // @DisplayName: PNU gimbal position-velocity speed limit
+    // @Description: Maximum travel speed sent in the second field of every position/velocity command. Used ONLY when PNU_MODE is 1 - MIT ignores it, and velocity mode's field is a signed rate target rather than a limit. Keep it above PNU_SLEW so the flight controller's own slew limiter is what shapes motion and this stays a backstop; below PNU_SLEW the motor becomes the binding limit and lags the command with no symptom the FC can see. Provisional default, never measured on a motor.
+    // @Units: deg/s
+    // @Range: 1 360
+    // @User: Advanced
+    // @RebootRequired: True
+    AP_GROUPINFO("PVEL", 31, AP_PNU_CAN, _posvel_speed_degs, 60.0f),
+
     AP_GROUPEND
 };
 

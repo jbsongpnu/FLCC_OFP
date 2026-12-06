@@ -253,9 +253,12 @@ Pos-Vel within one power cycle, which is what forces the `GIMBAL-002` redesign.
 protocol-free layer - lifecycle, mechanical clamp, slew limiter, `_axis_dir`, ALIGN seeding,
 feedback timeout, arming interlock - needs no change at all. That is the layering paying off.
 
-**What is broken.** `AP_Mount_PNUGimbal.cpp` sets `target.velocity_rads = 0.0f` and nothing ever
-changes it, and `send_motion()` encodes `fabsf(target.velocity_rads)` into D4-D7. **Every Pos-Vel
-frame would therefore carry a speed limit of 0.0 rad/s.** Protocol note sec 5 calls that field a
+**What was broken, FIXED in stage 3 on 2026-12-06.** `AP_Mount_PNUGimbal.cpp` sets
+`target.velocity_rads = 0.0f` and nothing ever changed it, and `send_motion()` encoded
+`fabsf(target.velocity_rads)` into D4-D7, so **every Pos-Vel frame carried a speed limit of
+0.0 rad/s.** The mount is unchanged - `send_motion()`'s `POS_VEL` branch now takes the limit from
+`CAN_Dn_PNU_PVEL` instead, and `protocol_init()` refuses to start the mode without a positive one.
+Reproduced in the fake before the fix: a zero limit moves the axis **0.000 deg in a second**. Protocol note sec 5 calls that field a
 maximum absolute travel speed and defines no zero case.
 `seed_commanded_from_feedback()` assigns a default-constructed target, so even the ALIGN seed
 carries zero. This single line is why the mount would not move, and it needs a parameter source -
@@ -275,7 +278,7 @@ intended to bind must be written down.
 | `PNU_PMAX` | scales commands **and** feedback | **feedback only** - the Pos-Vel position field is raw float32 |
 | `PNU_VMAX` | scales commands **and** feedback | **feedback only** - the speed-limit field is raw float32 |
 | `PNU_TMAX` | scales the feed-forward torque **and** feedback | **feedback only** - and see `GIMBAL-006` for why that makes it a resolution knob |
-| `PNU_KPMAX`, `PNU_KDMAX` | encoding limits for the gain fields | **nothing on the wire.** `protocol_init()` still requires both `> 0` or it refuses to start, which is now misleading and should become MIT-conditional |
+| `PNU_KPMAX`, `PNU_KDMAX` | encoding limits for the gain fields | **nothing on the wire.** `protocol_init()`'s `> 0` requirement became MIT-conditional in stage 3; `PMAX`/`VMAX`/`TMAX` stay required in every mode because `decode_feedback()` scales through them |
 
 **A new silent failure mode.** In MIT a `PMAX` mismatch rescales commands and feedback together,
 so the mount moves wrongly *and* reports wrongly. In Pos-Vel the command goes out correctly as a
@@ -316,7 +319,7 @@ lands.
 | **0** | **Safety fixes, independent of Pos-Vel.** Refuse ALIGN when the origin is invalid and the vehicle is armed; invalidate the origin on any post-homing feedback loss; treat unlisted status codes as faults in RUN; gate `homing_stalled()` on a changed `frame_cnt` so one sample is not counted many times | **DONE 2026-12-06** in three commits, **SITL-verified 2026-12-06** - 8 of 8 runnable scenarios pass against the real C++ state machine |
 | **1** | **A gimbal dataflash record** - per axis position, velocity, **torque**, status, freshness and `frame_cnt`. Prerequisite for tuning `HTTH` and `HTMS` at all, and the same record step 3f needs | **DONE 2026-12-06.** `GIMB`, 15 fields, 42 B/row, 46.1 Hz per axis measured. SITL-verified; **no hardware** |
 | **2** | **Scripted-feedback mode in the fake gimbal** - console or script control of per-axis position, torque and status with the kinematic model frozen. Plus the `impedance_torque()` fix and `--mode` plumbing in `run_all3.sh`. **Also carries stage 0's validation**, which is why it is not merely tooling | **DONE 2026-12-06** in three commits. It did its job: the stage 0 matrix ran on 2026-12-06 and found the `GIMBAL-007` residual gap on real firmware |
-| **3** | **Pos-Vel in RUN.** `CAN_Dn_PNU_PVEL`, used by `send_motion()`'s `POS_VEL` branch; the `KPMAX`/`KDMAX` check becomes MIT-conditional. Makes the mount commandable in mode 1 for the first time | **NOT STARTED** |
+| **3** | **Pos-Vel in RUN.** `CAN_Dn_PNU_PVEL`, used by `send_motion()`'s `POS_VEL` branch; the `KPMAX`/`KDMAX` check becomes MIT-conditional. Makes the mount commandable in mode 1 for the first time | **DONE 2026-12-06.** SITL-verified: the wire carries 1.047198 rad/s for `PVEL` 60. **No hardware** |
 | **4** | **The host-side midpoint offset.** `_mid_offset_rad[]`, applied once in `set_target()` and once in `get_feedback()`; **the mechanical clamp relocates to the mount frame**; round-trip identity tests | **NOT STARTED** |
 | **5** | **Pos-Vel homing** - `GIMBAL-002`. Leashed ramp, the seven-condition candidate test, the single exposure clock and `HCMAX`, revised backoff, the `HTOL`-only travel band, offset latch, `ZERO` phase removed | **NOT STARTED, gated on `GIMBAL-006`** |
 | **Docs** | Appendix 1 items 2, 4 and 5 of `PNUGimbal_CAN_Protocol_Type_CubeMars.md` - **PNU-owned, on the critical path and not ours**; then `README.md` section 8, the known-good set including the motor-side configuration, and `CHANGELOG.md` with a version bump | **NOT STARTED** |

@@ -293,17 +293,23 @@ retuned continuously against varying gains or the axis flutters. The mode is wri
 utility and the motor is power-cycled, so there is no runtime switch and **no hybrid**: homing
 cannot run in MIT and flight in Pos-Vel within one power cycle.
 
-Unlike step 3f, most of this is code in this repository. **Stages 0, 1 and 2 are done**; stage
-3 carries no further dependency and can start now; stage 5 cannot start until the `GIMBAL-006`
-commissioning answers exist, because several of them change its logic rather than only its
-constants.
+Unlike step 3f, most of this is code in this repository. **Stages 0, 1, 2 and 3 are done**;
+stage 4 can start now; stage 5 cannot start until the `GIMBAL-006` commissioning answers exist,
+because several of them change its logic rather than only its constants.
+
+**STAGE 3 SITL SUCCESS DOES NOT AUTHORISE HARDWARE OPERATION OR FLIGHT.** It makes the mount
+commandable in position/velocity mode in simulation, against a fake whose position loop is an
+invented gain. `PNU_HOME = 0` **does not establish a verified mechanical origin** - the angle
+limits are relative to wherever the drive's encoder happened to sit. First real-motor testing
+needs an independently verified mechanical zero, conservative speed settings, the payload
+restrained, and the `GIMBAL-006` commissioning answers.
 
 | Stage | Content | Status |
 |---|---|---|
 | **0** | Safety fixes that stand alone - the armed path that lets an unhomed mount reach RUN, origin invalidation on feedback loss, unlisted status codes in RUN, sample gating in `homing_stalled()` | **IMPLEMENTED and SITL-VERIFIED 2026-12-06** - 8 of 8 executable acceptance cases pass against the real C++ state machine. **No hardware verification** |
 | **1** | A gimbal dataflash record carrying torque, which `HTTH` and `HTMS` cannot be tuned without | **IMPLEMENTED and SITL-VERIFIED 2026-12-06** - `GIMB`, section 10.5.1. **No hardware verification** |
 | **2** | Scripted-feedback mode in the fake gimbal, so the endpoint logic has somewhere honest to run | **DONE 2026-12-06.** It did its job: the stage 0 matrix ran against it and found a residual gap in stage 0 itself |
-| **3** | Pos-Vel in RUN - `CAN_Dn_PNU_PVEL`, and the speed-limit field that is currently always 0 | not started |
+| **3** | Pos-Vel in RUN - `CAN_Dn_PNU_PVEL`, and the speed-limit field that was always 0 | **IMPLEMENTED and SITL-VERIFIED 2026-12-06.** **No hardware verification** - see the warning below |
 | **4** | The host-side midpoint offset, and relocating the mechanical clamp it invalidates | not started, after stage 3 |
 | **5** | Pos-Vel homing - `GIMBAL-002` | not started, gated on **`GIMBAL-006`** |
 | **Docs** | Appendix 1 items 2, 4 and 5 of the CubeMars protocol note | not started, **PNU-owned** |
@@ -549,7 +555,7 @@ the bitmask could never be set back.
 
 ### Complete parameter reference
 
-**57 parameters in four groups.** Defaults are the firmware's, not this aircraft's - where the
+**58 parameters in four groups.** Defaults are the firmware's, not this aircraft's - where the
 two differ it is called out. Set them in this order, because each step creates the next:
 
 1. `CAN_P1_DRIVER = 1` and `CAN_P1_BITRATE = 1000000` - the physical port feeds virtual driver 1
@@ -573,7 +579,7 @@ two differ it is called out. Set them in this order, because each step creates t
 | `CAN_D1_PROTOCOL` | **1 DroneCAN** | **Must be changed to `15:PNU_CAN`.** The default is not what this aircraft needs. Reboot required |
 | `CAN_D1_PROTOCOL2` | 0 Disabled | Secondary 11-bit slot. **Cannot carry PNU** - it is DroneCAN-hosted, takes one aux driver, and that driver must be a `CANSensor` with no thread. This is why one driver carries three backends; see `PMU-005` in `ISSUES.md` |
 
-#### PNU devices - `CAN_Dn_PNU_*`, 30 parameters
+#### PNU devices - `CAN_Dn_PNU_*`, 31 parameters
 
 All `@User: Advanced`. **28 of the 30 require a reboot** - only `MAINT` and `SCHK` take effect
 live. Twenty-eight of them are gimbal parameters.
@@ -611,6 +617,7 @@ live. Twenty-eight of them are gimbal parameters.
 | `MRLL` `MPIT` `MYAW` | 30, 30, 20 deg | Mechanical hard stops, plus and minus. Applied as the **last** clamp, so a conflict with `MNT1_*_MIN/MAX` shows up as the gimbal quietly refusing a commanded angle |
 | `MARG` | 5 deg | How far inside the hard stop the operating limit sits, per side |
 | `SLEW` | 45 deg/s | Maximum rate the gimbal angle command may change. Bounds how fast anything can tell a bulky payload to move, and is what makes the first target after startup safe |
+| `PVEL` | 60 deg/s | Speed limit in the second field of every **position/velocity** command - `PNU_MODE` 1 only. Keep it above `SLEW` so the FC's limiter shapes motion and this stays a backstop; below `SLEW` the motor becomes the binding limit and lags with no symptom the FC can see. **Never measured on a motor** |
 
 **Homing, ICD Appendix 1.** All provisional and unmeasured - `GIMBAL-002`.
 

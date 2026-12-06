@@ -386,6 +386,37 @@ def test_a_non_mit_axis_does_not_report_the_encoding_limit():
         'reporting TMAX satisfies any threshold derived from it, on the first tick'
 
 
+def test_the_posvel_speed_limit_is_enforced():
+    """The second Pos-Vel field is a limit, and the fake has to honour it or a SITL run
+    says nothing about CAN_Dn_PNU_PVEL.
+
+    Note what this does and does not show.  The SATURATION is real: an axis given 5 deg/s
+    moves 5 deg in a second and no further.  The behaviour BELOW saturation comes from an
+    invented position-loop gain in gimbal_model.py and is not evidence about a CubeMars
+    drive - see GIMBAL-006.
+    """
+    roll = GimbalModel().axes[0]
+    posvel_drive(roll, 25.0, 5.0, 1.0)
+    assert near(math.degrees(roll.pos_rad), 5.0, 0.05), math.degrees(roll.pos_rad)
+
+    faster = GimbalModel().axes[0]
+    posvel_drive(faster, 25.0, 15.0, 1.0)
+    assert near(math.degrees(faster.pos_rad), 15.0, 0.05), math.degrees(faster.pos_rad)
+
+
+def test_a_zero_posvel_speed_limit_commands_no_motion():
+    """Why protocol_init() refuses PNU_PVEL <= 0 rather than transmitting it.
+
+    Every Pos-Vel frame this driver sent before GIMBAL-005a stage 3 carried a speed limit
+    of zero, because AP_Mount_PNUGimbal sets velocity_rads to 0 and the slew limiter
+    passes it through.  The frame is perfectly well formed and commands nothing.
+    """
+    roll = GimbalModel().axes[0]
+    posvel_drive(roll, 25.0, 0.0, 1.0)
+    assert near(math.degrees(roll.pos_rad), 0.0, 1e-9)
+    assert near(roll.vel_rads, 0.0, 1e-9)
+
+
 def test_the_stall_torque_knob_sets_what_a_non_mit_stop_reports():
     roll = GimbalModel(stall_torque_nm=2.5).axes[0]
     posvel_drive(roll, 60.0, 20.0, 5.0)

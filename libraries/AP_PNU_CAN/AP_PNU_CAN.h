@@ -149,6 +149,7 @@ public:
     uint8_t  get_motor_id(uint8_t axis) const;
     float    get_mech_limit_rad(uint8_t axis) const;
     float    get_slew_rate_degs(void) const { return _slew_rate_degs.get(); }
+    float    get_posvel_speed_degs(void) const { return _posvel_speed_degs.get(); }
     bool     get_maintenance(void) const;
     float    get_axis_direction(uint8_t axis) const;
     float    get_operating_margin_degs(void) const { return _operating_margin_degs.get(); }
@@ -239,6 +240,7 @@ private:
     AP_Float _t_max;
     AP_Float _mech_limit_deg[AP_PNUGIMBAL_NUM_AXES];
     AP_Float _slew_rate_degs;
+    AP_Float _posvel_speed_degs;
     AP_Int8  _maintenance;
     AP_Int8  _homing_enabled;
     AP_Float _homing_vel_degs;
