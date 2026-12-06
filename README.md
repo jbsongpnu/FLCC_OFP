@@ -292,25 +292,42 @@ retuned continuously against varying gains or the axis flutters. The mode is wri
 utility and the motor is power-cycled, so there is no runtime switch and **no hybrid**: homing
 cannot run in MIT and flight in Pos-Vel within one power cycle.
 
-Unlike step 3f, most of this is code in this repository. Stages 0-2 carry no Pos-Vel dependency
-and can start now; stage 5 cannot start until the `GIMBAL-006` commissioning answers exist,
-because several of them change its logic rather than only its constants.
+Unlike step 3f, most of this is code in this repository. **Stages 0 and 2 are done**; stage 1
+carries no Pos-Vel dependency and can start now; stage 5 cannot start until the `GIMBAL-006`
+commissioning answers exist, because several of them change its logic rather than only its
+constants.
 
 | Stage | Content | Status |
 |---|---|---|
-| **0** | Safety fixes that stand alone - the armed path that lets an unhomed mount reach RUN, origin invalidation on feedback loss, unlisted status codes in RUN, sample gating in `homing_stalled()` | **IMPLEMENTED 2026-12-06**, build only. **SITL verification outstanding** |
+| **0** | Safety fixes that stand alone - the armed path that lets an unhomed mount reach RUN, origin invalidation on feedback loss, unlisted status codes in RUN, sample gating in `homing_stalled()` | **IMPLEMENTED and SITL-VERIFIED 2026-12-06** - 8 of 8 executable acceptance cases pass against the real C++ state machine. **No hardware verification** |
 | **1** | A gimbal dataflash record carrying torque, which `HTTH` and `HTMS` cannot be tuned without | not started |
-| **2** | Scripted-feedback mode in the fake gimbal, so the endpoint logic has somewhere honest to run | **IMPLEMENTED 2026-12-06**, unit test only. **The stage 0 matrix has not been run** |
+| **2** | Scripted-feedback mode in the fake gimbal, so the endpoint logic has somewhere honest to run | **DONE 2026-12-06.** It did its job: the stage 0 matrix ran against it and found a residual gap in stage 0 itself |
 | **3** | Pos-Vel in RUN - `CAN_Dn_PNU_PVEL`, and the speed-limit field that is currently always 0 | not started |
 | **4** | The host-side midpoint offset, and relocating the mechanical clamp it invalidates | not started, after stage 3 |
 | **5** | Pos-Vel homing - `GIMBAL-002` | not started, gated on **`GIMBAL-006`** |
 | **Docs** | Appendix 1 items 2, 4 and 5 of the CubeMars protocol note | not started, **PNU-owned** |
 
-**Implementation complete is not verification complete.** Stages 0 and 2 are written, built
-and unit-tested; **neither has been exercised against the real C++ state machine**, because
-that needs a `vcan0` SITL run and the stage 0 integration matrix has not been run. Two of
-the four stage 0 fixes cannot be reached in SITL at all until `GIMBAL-008` is resolved -
-nothing in the tree can clear a FAULT, so the mount can never re-enter INIT.
+**Three different things, kept apart deliberately.** Stage 0 is **implemented**; its
+**executable SITL acceptance cases pass** - all **eight** of them, run 2026-12-06 against the
+real C++ state machine on a `vcan0`, out of ten written for stage 0; and **hardware verification
+is still pending**, because no CubeMars motor has ever turned. A green matrix says the firmware is self-consistent, nothing more.
+
+**What the matrix does not cover, and why.**
+
+- **S0-3 is blocked by `GIMBAL-008`** - nothing in the tree can clear a FAULT, so the mount can
+  never re-enter INIT, and the armed-and-unhomed refusal stays verified by reading only.
+- **S0-4 was withdrawn**: it has no valid instance. Every entry into FAULT disables the motors
+  and a disable invalidates the origin, so there is no "fault recovered with a valid origin".
+- **S0-9 has no executed pre-fix counterfactual.** No old binary was built to watch it fail, so
+  "the tick-based detector would have declared a false endpoint here" is analysis, not a
+  measurement.
+- **S0-10's boot warning text was not captured.** Those statustexts fire before SITL hands
+  STATUSTEXT to a connecting GCS. The behaviour is verified; the string is not.
+
+**The `GIMBAL-007` origin-invalidation gap found by that matrix is fixed** and verified by
+S0-11, which fails before the change and passes after. **`GIMBAL-007`'s in-flight
+payload-holding decision stays OPEN** - FAULT disables the motors and leaves a heavy payload
+unsupported, and no degraded hold has been introduced. **`GIMBAL-008` stays OPEN.**
 
 **Nothing in stages 3-5 may be enabled by default.** `CAN_Dn_PNU_MODE` stays 0, `PNU_HOME` stays
 0 and the proposed `PNU_TL*` torque limits stay 0 until hardware says otherwise.
@@ -422,6 +439,8 @@ evidence.**
 | `PMUE` bounded: 199 consecutive failing `ENGONOFF` ticks give **19** records, and `Mode` stays 0 throughout | 2026-11-11 |
 | `PMUC` at 1.000 Hz with and without a GCS; `CmdTx`/`RtrTx` exactly 0.800; 8 injected short frames give `Short` 8 | 2026-11-11 |
 | Scheduler unchanged by the two new records: 20 long loops, 3332 us max, identical to V5.1.27 | 2026-11-11 |
+| `GIMBAL-005a` stage 0: all 8 executable acceptance cases of the 10 written, on the real C++ state machine. Origin discarded at **57.500 s**, exactly `FB_TIMEOUT_MS`; status `0x0` and the undefined `0x3` now fault; homing identical at 50, 5 and 3 Hz feedback. S0-3 blocked by `GIMBAL-008`, S0-4 withdrawn | 2026-12-06 |
+| `GIMBAL-007` origin-invalidation gap: S0-11 fails before the fix and passes after; `origin lost` still prints exactly once when both triggers fire, and zero times on a mount that never homed | 2026-12-06 |
 
 ### Verified by build and unit test only
 

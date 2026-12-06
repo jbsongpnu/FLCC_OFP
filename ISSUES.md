@@ -307,30 +307,33 @@ lands.
 
 | Stage | Content | Status |
 |---|---|---|
-| **0** | **Safety fixes, independent of Pos-Vel.** Refuse ALIGN when the origin is invalid and the vehicle is armed; invalidate the origin on any post-homing feedback loss; treat unlisted status codes as faults in RUN; gate `homing_stalled()` on a changed `frame_cnt` so one sample is not counted many times | **DONE 2026-12-06** in three commits. **Build only** - validation waits for stage 2 |
+| **0** | **Safety fixes, independent of Pos-Vel.** Refuse ALIGN when the origin is invalid and the vehicle is armed; invalidate the origin on any post-homing feedback loss; treat unlisted status codes as faults in RUN; gate `homing_stalled()` on a changed `frame_cnt` so one sample is not counted many times | **DONE 2026-12-06** in three commits, **SITL-verified 2026-12-06** - 8 of 8 runnable scenarios pass against the real C++ state machine |
 | **1** | **A gimbal dataflash record** - per axis position, velocity, **torque**, status, freshness and `frame_cnt`. Prerequisite for tuning `HTTH` and `HTMS` at all, and the same record step 3f needs | **NOT STARTED** |
-| **2** | **Scripted-feedback mode in the fake gimbal** - console or script control of per-axis position, torque and status with the kinematic model frozen. Plus the `impedance_torque()` fix and `--mode` plumbing in `run_all3.sh`. **Also carries stage 0's validation**, which is why it is not merely tooling | **IMPLEMENTED 2026-12-06**, unit test only. **The stage 0 matrix has not been run** - see the gaps below |
+| **2** | **Scripted-feedback mode in the fake gimbal** - console or script control of per-axis position, torque and status with the kinematic model frozen. Plus the `impedance_torque()` fix and `--mode` plumbing in `run_all3.sh`. **Also carries stage 0's validation**, which is why it is not merely tooling | **DONE 2026-12-06** in three commits. It did its job: the stage 0 matrix ran on 2026-12-06 and found the `GIMBAL-007` residual gap on real firmware |
 | **3** | **Pos-Vel in RUN.** `CAN_Dn_PNU_PVEL`, used by `send_motion()`'s `POS_VEL` branch; the `KPMAX`/`KDMAX` check becomes MIT-conditional. Makes the mount commandable in mode 1 for the first time | **NOT STARTED** |
 | **4** | **The host-side midpoint offset.** `_mid_offset_rad[]`, applied once in `set_target()` and once in `get_feedback()`; **the mechanical clamp relocates to the mount frame**; round-trip identity tests | **NOT STARTED** |
 | **5** | **Pos-Vel homing** - `GIMBAL-002`. Leashed ramp, the seven-condition candidate test, the single exposure clock and `HCMAX`, revised backoff, the `HTOL`-only travel band, offset latch, `ZERO` phase removed | **NOT STARTED, gated on `GIMBAL-006`** |
 | **Docs** | Appendix 1 items 2, 4 and 5 of `PNUGimbal_CAN_Protocol_Type_CubeMars.md` - **PNU-owned, on the critical path and not ours**; then `README.md` section 8, the known-good set including the motor-side configuration, and `CHANGELOG.md` with a version bump | **NOT STARTED** |
 
-**The stage 0 verification matrix. NOT YET RUN.** Base:
-`run_all3.sh --opts 3 --gimbal-mode mit --fb-mode periodic --fb-rate 50`, watching
-`gimbal.log` and the statustexts. Every case drives the real C++ state machine.
+**The stage 0 verification matrix. RUN 2026-12-06: eight scenarios, 8 PASS, 0 FAIL.** Base:
+`run_all3.sh --no-root --opts 3 --gimbal-mode mit --fb-mode periodic --fb-rate 50`, watching
+`gimbal.log` and the statustexts. Every case drove the **real C++ state machine** against a
+SITL build of this tree and a real `vcan0`; no Python unit test is counted as evidence here.
+`--no-root` builds the bus in a user namespace, so none of it needed root.
 
 | # | Fix | Action | Expected | State |
 |---|---|---|---|---|
-| S0-1 | origin | `--gimbal-home`, reach RUN, `say gimbal silent`, wait > 500 ms | `feedback lost after N frames` x3, **`origin lost (feedback lost), homing required`**, `RUN -> FAULT` | ready |
-| S0-2 | origin | then `say gimbal resume` | feedback returns, mount **stays** FAULT, **no** automatic re-home | ready |
+| S0-1 | origin | `--gimbal-home`, reach RUN, `say gimbal silent`, wait > 500 ms | `feedback lost after N frames` x3, **`origin lost (feedback lost), homing required`**, `RUN -> FAULT` | **PASS** - silence at 57.0 s, detected at **57.500 s**, exactly `FB_TIMEOUT_MS`, after 2816 frames |
+| S0-2 | origin | then `say gimbal resume` | feedback returns, mount **stays** FAULT, **no** automatic re-home | **PASS** - axes reported disabled at 63.020 s, no HOMING re-entry |
 | S0-3 | armed | armed via `ARMING_SKIPCHK` bit 16, unhomed, clear the fault | `armed and not homed - mount refused`, `INIT -> FAULT` | **blocked, `GIMBAL-008`** |
 | S0-4 | armed | *was: homed, then armed, then fault and clear, expecting ALIGN* | - | **WITHDRAWN** - see below |
-| S0-5 | status | `say gimbal fault roll 0` in RUN | `roll axis not enabled (status 0x0)`, `RUN -> FAULT` | ready |
-| S0-6 | status | `say gimbal fault pitch 3` in RUN | `pitch axis not enabled (status 0x3)` - the undefined code | ready |
-| S0-7 | status | `say gimbal fault yaw A` in RUN | `yaw axis fault reported (status 0xa)` - regression, listed codes unchanged | ready |
-| S0-8 | samples | homing at `--fb-rate 5`, compared against `--fb-rate 50` | same endpoints and travel, no early endpoint at the low rate | ready |
-| S0-9 | samples | `--param` with `CAN_D1_PNU_HSTL 100`, `--fb-rate 3` | the stall is declared at the **frame** boundary near 333 ms, not the **tick** boundary near 100 ms - a difference the pre-`c99f88122b` code could not produce | ready |
-| S0-10 | regression | boot with `PNU_HOME=0`, the shipped default | `PNU_HOME=0, zero not found` then ALIGN -> RUN, unchanged | ready |
+| S0-5 | status | `say gimbal fault roll 0` in RUN | `roll axis not enabled (status 0x0)`, `RUN -> FAULT` | **PASS** - the code that was previously flown through |
+| S0-6 | status | `say gimbal fault pitch 3` in RUN | `pitch axis not enabled (status 0x3)` - the undefined code | **PASS** - `pitch unknown (0x3)` then the fault |
+| S0-7 | status | `say gimbal fault yaw A` in RUN | `yaw axis fault reported (status 0xa)` - regression, listed codes unchanged | **PASS** - wording unchanged for listed codes |
+| S0-8 | samples | homing at `--fb-rate 5`, compared against `--fb-rate 50` | same endpoints and travel, no early endpoint at the low rate | **PASS** - 60.6 / 60.6 / 40.5 deg, mids -0.1, identical to the 50 Hz run and to 2026-10-30. 42.8 s against 39.9 s |
+| S0-9 | samples | `--param` with `CAN_D1_PNU_HSTL 100`, `--fb-rate 3` | the stall is declared at the **frame** boundary, not the **tick** boundary - a difference the pre-`c99f88122b` code could not produce | **PASS** - dwell **shorter than the frame period**, the hardest case, and still 60.6 / 60.6 / 40.5, mids -0.1 |
+| S0-10 | regression | boot with `PNU_HOME=0`, the shipped default | `PNU_HOME=0, zero not found` then ALIGN -> RUN, unchanged | **PASS on behaviour** - ALIGN -> RUN, no HOMING phase, no sweep commands at the fake. The boot warning **text** was not captured, see below |
+| S0-11 | origin | homed, RUN, `say gimbal fault roll A` - feedback still flowing | `RUN -> FAULT (fault reported)` **and** `origin lost (motors disabled), homing required` | **PASS after the `GIMBAL-007` fix**; the same run **FAILED** before it, with zero occurrences of `origin lost` |
 
 **S0-4 is withdrawn because it has no valid instance.** It was meant to be the benign
 counterpart to S0-3 - a fault recovered while armed, with the origin still good. There is
@@ -340,7 +343,15 @@ firmware would currently *do* in that situation is governed by the residual gap 
 `GIMBAL-007`, not by a legitimate recovery path, and the case must not be written as if a
 pass were the correct outcome.
 
-Eight of the ten are runnable the moment a `vcan0` exists. S0-3 needs `GIMBAL-008`.
+**Two limits on the evidence, stated rather than glossed.** S0-10's boot warning text was not
+captured: the gimbal's first statustexts fire before SITL hands STATUSTEXT to a connecting GCS,
+and the dataflash logger opens about six seconds in. Slowing feedback to 4 Hz to delay the
+transitions did not help. What is verified is the behaviour; the string is in the binary and its
+branch was not touched. S0-9's **counterfactual was not executed** - no pre-fix binary was built
+to watch it fail, so "the old detector would have declared a false endpoint here" is analysis,
+not measurement.
+
+S0-3 still needs `GIMBAL-008`. S0-4 stays withdrawn.
 
 **Why stage 0 went first.** Those four items were defects in the firmware as it stood, they are
 small, and they are reviewable without the homing rewrite in the way. One of them - the armed path
@@ -471,7 +482,7 @@ stage 1 of the plan and not a follow-up.
 
 | | |
 |---|---|
-| **Status** | OPEN. **The defect is fixed** in `47de7290b2`, 2026-12-06, build-verified only. The payload-hold decision below is still owed by PNU |
+| **Status** | OPEN **only for the payload-hold decision**, which is still owed by PNU. The armed-and-unhomed defect is fixed in `47de7290b2` and the residual gap in the working tree, both SITL-verified 2026-12-06 |
 | **Component** | `libraries/AP_PNUGimbal/AP_PNUGimbal_Backend.cpp` - `run_state_machine()`, `check_feedback_timeout()` |
 | **Versions** | the armed path has been present since 5.1.14 |
 | **Related** | `GIMBAL-002`, `GIMBAL-005`, `CONFIRMED - the gimbal zero does not persist` |
@@ -489,7 +500,16 @@ operation must stay inhibited until homing has run again.
 | Motor disable / enable | **lost** | clear the offset and `_homed_this_boot` | **NO** - see the residual gap below |
 | Encoder reference changed in the utility | lost | `PNU_MAINT` latches until reboot | **yes**, and always was |
 
-**RESIDUAL GAP, recorded 2026-12-06 and deliberately not fixed in stage 0.**
+**RESIDUAL GAP - FIXED 2026-12-06, after stage 0 and verified by S0-11.** The correction is one
+statement: `set_state()`'s `MAINTENANCE`/`FAULT` arm calls `invalidate_origin("motors disabled")`
+immediately before `queue_enable(false)`. That is the **only** place the driver disables, so one
+line covers all four routes into FAULT without touching any of them. It is idempotent, so the
+feedback-loss route - which has already invalidated by the time it arrives - does not report
+twice, and an un-homed mount reports nothing at all. Measured: S0-11 fails before the line and
+passes after it; S0-1 still prints `origin lost` exactly once; S0-5 with `PNU_HOME=0` prints it
+zero times.
+
+**The gap as it was.**
 `invalidate_origin()` has exactly one call site - `check_feedback_timeout()`. So the origin
 is discarded when an axis stops reporting, and **not** when it is merely disabled. That
 matters because **every entry into FAULT queues a motor disable**: `set_state()`'s
@@ -498,11 +518,9 @@ driver talking just long enough to flush it. A status fault with feedback still 
 `fault roll A` on the bench, an overcurrent in the air - therefore disables the motors,
 which invalidates the origin, while `_homed_this_boot` stays set.
 
-**Nothing currently consumes that stale flag**, because the only route back to INIT is the
-uncallable `request_clear_errors()` - `GIMBAL-008`. The two issues mask each other, and
-closing `GIMBAL-008` without closing this one would open the hazard stage 0 exists to
-prevent: a cleared fault leading to ALIGN and then RUN on an origin the disable destroyed.
-**Close this one first, or in the same change.**
+Nothing consumed that stale flag, because the only route back to INIT is the uncallable
+`request_clear_errors()` - `GIMBAL-008`. The two masked each other, which is why this one had to
+be closed first. **It now is, so `GIMBAL-008` is safe to close on its own merits.**
 
 The source comment that says *"the encoder zero lives in the drive and survives a disable/enable,
 only removing power loses it"* is **contradicted by this confirmation** and must be corrected,
@@ -541,7 +559,9 @@ ordering also mislabelled the benign case - a mount that had homed and was then 
 "homing skipped, vehicle is armed". The new order is `!_homing_enabled`, then `_homed_this_boot`,
 then `armed`, then HOMING, and only the armed-and-unhomed row changes behaviour. `invalidate_origin()`
 landed in the same commit, so the refusal has something that can actually trigger it.
-**Build-verified only** - the state machine has not been run, and that waits for stage 2.
+**SITL-verified 2026-12-06** for the three fixes the matrix can reach. The armed-and-unhomed
+refusal itself is still **verified by reading only** - S0-3 needs `GIMBAL-008` before the mount
+can re-enter INIT at all.
 
 **Detection mechanisms, and what each one cannot do.**
 
@@ -613,12 +633,12 @@ parameter, no auxiliary function and no mount-layer call reaches either.
 4. **Two of the four stage 0 fixes cannot be reached in SITL**, which is why the stage 0
    integration matrix is blocked on this rather than on the fake gimbal.
 
-**It masks a second defect, and the order of fixing matters.** `GIMBAL-007` records a
-residual gap: entering FAULT disables the motors, which invalidates the origin, but
-`invalidate_origin()` only fires on feedback loss, so `_homed_this_boot` can survive a
-status fault that destroyed the origin. Nothing consumes that stale flag today **only**
-because this issue makes INIT unreachable. **Closing this issue alone would open that
-hazard.** Close the `GIMBAL-007` gap first, or in the same change.
+**It used to mask a second defect; that one is now closed.** `GIMBAL-007` recorded a residual
+gap - entering FAULT disables the motors, which invalidates the origin, while
+`invalidate_origin()` fired only on feedback loss, so `_homed_this_boot` could survive a status
+fault that destroyed the origin. Closing this issue while that stood would have opened the exact
+hazard stage 0 exists to prevent. **The `GIMBAL-007` gap was fixed on 2026-12-06 and verified by
+S0-11, so that ordering constraint is discharged** and this issue can be taken on its own.
 
 **What a trigger would look like** - a design decision, not taken here. A MAVLink
 `MAV_CMD_`, an auxiliary function, or a write-one-shot parameter are all plausible; the

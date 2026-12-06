@@ -21,6 +21,84 @@ A feature exercised only in SITL is **not** hardware-verified. Entries say so ex
 
 ---
 
+## Firmware, 2026-12-06 - stage 0 verified in SITL, and the origin follows the disable (no version bump)
+
+**Two things, and the first produced the second.** The `GIMBAL-005a` stage 0 safety fixes were
+committed on 2026-12-06 with **Build** evidence only, and their validation was deliberately
+deferred to stage 2's scripted fake gimbal. That matrix ran, on the **real C++ state machine**
+against a SITL build of this tree and a real `vcan0`. Eight of eight runnable scenarios pass -
+and preparing them found a residual gap in stage 0 itself, which this entry also fixes.
+
+`run_all3.sh --no-root` builds the bus in a user namespace, so none of this needed root. No
+Python unit test is counted as evidence anywhere below.
+
+**The fix**
+
+`set_state()`'s `MAINTENANCE`/`FAULT` arm now calls `invalidate_origin("motors disabled")`
+immediately before `queue_enable(false)`. One statement, one place.
+
+**Disabling the motors loses the drive's zero reference**, so the origin goes with it - but until
+now `invalidate_origin()` was reachable only from `check_feedback_timeout()`. A status fault with
+feedback still flowing - an overcurrent in the air, a motor reporting `0x0` - therefore disabled
+all three axes while `_homed_this_boot` stayed set. `set_state()` is the **only** place this
+driver disables, so one line covers all four routes into FAULT without touching any of them.
+
+**Measured, before and after, same scenario and same harness:**
+
+```
+  RUN -> FAULT (fault reported)
+- (nothing)
++ origin lost (motors disabled), homing required
+  pitch disabled (0x0)
+```
+
+**Stage 0 verification matrix, run 2026-12-06**
+
+| # | Scenario | Result |
+|---|---|---|
+| S0-1 | homed, RUN, feedback silenced | **PASS** - `origin lost (feedback lost)` at **57.500 s**, exactly `AP_PNUGIMBAL_FB_TIMEOUT_MS` after the silence, 2816 frames in |
+| S0-2 | feedback restored | **PASS** - mount **stays** FAULT, no automatic re-home |
+| S0-3 | armed and unhomed | **not attempted** - blocked on `GIMBAL-008` |
+| S0-4 | - | **withdrawn**, no valid instance |
+| S0-5 | status `0x0` in RUN | **PASS** - `roll axis not enabled`, `RUN -> FAULT`. Previously flown through |
+| S0-6 | undefined status `0x3` in RUN | **PASS** - `pitch unknown (0x3)` then the fault |
+| S0-7 | listed fault `0xA` in RUN | **PASS** - wording unchanged for listed codes |
+| S0-8 | homing at 5 Hz feedback | **PASS** - 60.6 / 60.6 / 40.5 deg, mids -0.1, **identical** to the 50 Hz run and to 2026-10-30. 42.8 s against 39.9 s, consistent with stalls landing on frame boundaries |
+| S0-9 | `HSTL` 100 ms with 3 Hz feedback | **PASS** - the dwell is **shorter than the frame period**, the hardest case for the sample gating, and the figures are still 60.6 / 60.6 / 40.5, mids -0.1 |
+| S0-10 | `PNU_HOME=0`, the shipped default | **PASS on behaviour** - ALIGN -> RUN, no HOMING phase, no sweep commands at the fake |
+| S0-11 | homed, RUN, status fault with feedback alive | **PASS after this fix**, and the identical run **FAILED before it** with zero occurrences of `origin lost` |
+
+**Verification**
+
+- **SITL**, against the real C++ state machine, four runs for the fix alone. S0-11 fails before
+  the change and passes after; S0-1 still prints `origin lost` **exactly once**, carrying
+  `(feedback lost)`, so the idempotence guard holds when both triggers fire in one tick; S0-5
+  with `PNU_HOME=0` prints it **zero** times, so an un-homed mount makes no false claim.
+- **Build.** CubeOrangePlus links at **1,743,724 B**, 28 B more than the stage 0 commits.
+  `run_astyle.py --dry-run` clean, `git diff --check` clean.
+- Homing itself is unchanged across every run: 60.6 / 60.6 / 40.5 deg with midpoints at -0.1,
+  the same numbers the fake produced on 2026-10-30, at three different feedback rates.
+
+**Known Limitations**
+
+- **Two pieces of evidence are weaker than the rest, and are labelled as such.** S0-10's boot
+  warning **text** was not captured - the gimbal's first statustexts fire before SITL hands
+  STATUSTEXT to a connecting GCS and the dataflash logger opens about six seconds in; slowing
+  feedback to 4 Hz to delay the transitions did not help. The behaviour is verified; the string
+  is present in the binary and its branch was not touched. S0-9's **counterfactual was not
+  executed** - no pre-fix binary was built to watch it fail, so the claim that the old detector
+  would have declared a false endpoint there is analysis, not measurement.
+- **SITL is not hardware.** `vcan` performs no arbitration, the feedback trigger is the fake's
+  assumption (`GIMBAL-001`), and **no CubeMars motor has ever turned**. A green matrix says the
+  firmware is self-consistent, not that the mount behaves this way.
+- **S0-3 is still blocked** on `GIMBAL-008`, so the armed-and-unhomed refusal remains verified by
+  reading only. The ordering constraint between the two issues is now discharged in the other
+  direction: with this gap closed, `GIMBAL-008` is safe to take on its own merits.
+- **`GIMBAL-007`'s in-flight payload-holding decision is untouched and still open.** FAULT
+  disables the motors and leaves a heavy payload unsupported; no degraded hold is introduced here.
+
+---
+
 ## Tools, 2026-12-06 - scripted feedback for the fake gimbal (no version bump)
 
 **`GIMBAL-005a` stage 2. No firmware change** - nothing under `libraries/` or `ArduCopter/`

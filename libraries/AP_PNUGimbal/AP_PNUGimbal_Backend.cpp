@@ -210,6 +210,21 @@ void AP_PNUGimbal_Backend::set_state(State state, const char *reason)
 
     case State::MAINTENANCE:
     case State::FAULT:
+        // DISABLING THE MOTORS LOSES THE ORIGIN, so it goes out with the disable command.
+        // This is the ONLY place in the driver that disables, which is why the
+        // invalidation belongs here rather than at each of the four ways to reach FAULT -
+        // GIMBAL-007.
+        //
+        // Until this existed, invalidate_origin() was reachable only from
+        // check_feedback_timeout(), so a status fault with feedback still flowing - an
+        // overcurrent in the air, a motor reporting 0x0 - disabled all three axes while
+        // _homed_this_boot stayed set.  Measured in SITL on 2026-12-06 before this line:
+        // the disable went out to all three motors and "origin lost" never did.
+        //
+        // Idempotent, so the feedback-loss route - which has already invalidated by the
+        // time it arrives here - does not say it twice.
+        invalidate_origin("motors disabled");
+
         // the disable is queued here and flushed by allow_transmit(); after that the
         // driver sends nothing at all for this backend
         queue_enable(false);
@@ -530,7 +545,8 @@ void AP_PNUGimbal_Backend::check_feedback_timeout(void)
     }
 }
 
-// THE ORIGIN IS GONE WHENEVER AN AXIS STOPS REPORTING, and that is deliberately pessimistic.
+// THE ORIGIN IS GONE WHENEVER AN AXIS STOPS REPORTING OR THE MOTORS ARE DISABLED, and the
+// first of those is deliberately pessimistic.
 //
 // PNU confirmed on 2026-11-24 that the motor's zero reference has to be established again
 // after startup: a motor reboot loses it, just as an FC reboot loses everything the FC holds.
@@ -543,6 +559,9 @@ void AP_PNUGimbal_Backend::check_feedback_timeout(void)
 // So every feedback loss invalidates.  The cost is real and is accepted: a gap longer than the
 // timeout ends gimbal stabilisation for the rest of that flight, because homing must never
 // restart in the air.  A bogus origin under a heavy payload is the worse of the two.
+//
+// The second trigger needs no such hedging: a disable is something this driver DID, not
+// something it inferred, and set_state() is the single place it happens.
 void AP_PNUGimbal_Backend::invalidate_origin(const char *reason)
 {
     if (!_homed_this_boot) {
