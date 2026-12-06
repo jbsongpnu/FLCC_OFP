@@ -164,6 +164,61 @@ public:
 
 protected:
 
+    // ---- coordinate transforms -----------------------------------------------------
+    // Pure, so that the arithmetic can be tested without a vehicle and the caller cannot
+    // drift from a second copy of it.  GIMBAL-005a stage 4.
+    //
+    //   MOUNT frame   what AP_Mount asks for; 0 is the payload's neutral attitude
+    //   MOTOR frame   what the drive's encoder reports
+    //   dir           +1 or -1, CAN_Dn_PNU_DRLL / DPIT / DYAW
+    //   offset        THE MOTOR ENCODER ANGLE AT THE VERIFIED MECHANICAL MIDPOINT.  A
+    //                 motor-frame quantity, radians here and degrees everywhere an
+    //                 operator sees it.  0 when no midpoint has been established, which
+    //                 makes both transforms the identity this driver had before stage 4.
+    //
+    //   motor = offset + dir * clamp(mount, -mech, +mech)
+    //   mount = dir * (motor - offset)
+    //
+    // THE CLAMP IS APPLIED IN THE MOUNT FRAME AND THEN TRANSFORMED, so the permitted
+    // motor interval travels with the offset: [offset - mech, offset + mech].  Clamping
+    // to +-mech in the motor frame instead - which is what this driver did until stage 4 -
+    // is only correct while the encoder zero IS the midpoint.
+    //
+    // THE OFFSET IS A POSITION TRANSLATION AND APPLIES TO NOTHING ELSE.  Angular rate and
+    // torque are translation invariant; only dir applies to them.
+    static float mount_to_motor(float mount_rad, float dir, float offset_rad,
+                                float mech_rad);
+    static float motor_to_mount(float motor_rad, float dir, float offset_rad);
+
+    // Whether a proposed midpoint may be accepted.  Pure, and it reports through @reason
+    // rather than a statustext so that every refusal is testable off-vehicle.
+    static bool mid_offset_acceptable(State state, bool feedback_valid, bool enabled,
+                                      float offset_rad, float mech_rad, float p_max_rad,
+                                      const char *&reason);
+
+    // Establish the midpoint for one axis.  STAGE 4 SHIPS THIS UNCALLED: stage 5 measures
+    // the value and calls it, and until then every axis runs with an invalid offset and
+    // the driver behaves exactly as it did before.
+    //
+    // It must be called BEFORE set_state(ALIGN), never from RUN - mid_offset_acceptable()
+    // enforces that.  ALIGN then re-seeds the commanded angle from measured feedback, so
+    // the new frame cannot arrive as a step: seed_commanded_from_feedback() works in the
+    // motor frame and is unaffected by the offset.
+    //
+    // A REFUSED LATCH CHANGES NOTHING - neither the value nor the validity flag.
+    //
+    // A PARTIALLY LATCHED SET CANNOT MOVE ANYTHING.  While one axis holds a midpoint and
+    // another does not, set_target() is still writing _axis[].target - but during HOMING
+    // that target is never copied into commanded, because advance_commanded() runs only
+    // in RUN and the homing routines write commanded directly.  send_motion() sends
+    // commanded().  The isolation is not something stage 4 added; it is why stage 5 may
+    // latch axis by axis.
+    //
+    // And a partial set cannot survive a failure: homing_abort() calls
+    // set_state(FAULT), whose arm calls invalidate_origin(), whose clear_origin_state()
+    // discards every midpoint WHATEVER _homed_this_boot says.
+    bool latch_mid_offset(uint8_t axis, float offset_rad, const char *&reason);
+
     // ---- protocol primitives, provided by the derived class -----------------------
     // Validate the protocol's own configuration.  Called by init() once the shared
     // parameters have been read and checked.
@@ -229,6 +284,21 @@ protected:
     // This is logging state and nothing reads it for control.
     void note_position_sent(uint8_t axis, float position_rad);
 
+    // Discard the origin - the measured midpoint and the homed flag together.  Protected
+    // beside report_axis_fault() and for the same reason: it is lifecycle state that a
+    // protocol backend may have cause to invalidate, for instance on a decoded power-on
+    // signature.  Nothing calls it from a protocol backend today.
+    void invalidate_origin(const char *reason);
+
+    // The clearing half of invalidate_origin(), without the statustext, returning whether
+    // anything was actually discarded.  Split out because the two have DIFFERENT
+    // CONDITIONS: the message is worth sending only once, but the midpoints must be
+    // cleared whatever _homed_this_boot happens to say.  Gating both on the flag was a
+    // real defect - a homing run that latched the roll midpoint and then aborted before
+    // yaw finished would have left that midpoint behind, because _homed_this_boot is not
+    // set until all three axes are done.  Found by the stage 4 gtest.
+    bool clear_origin_state(void);
+
     // Drop to FAULT, naming the reason.  Called from a protocol backend when it decodes a
     // fault status, so the transition happens on the frame rather than a tick later.
     void report_axis_fault(uint8_t axis, const char *reason);
@@ -254,6 +324,17 @@ protected:
 
     // How far inside the mechanical limit the operating limit sits, per side.
     float _operating_margin_rad = 0.0f;
+
+    // THE MEASURED MECHANICAL MIDPOINT, per axis, in the MOTOR frame.
+    //
+    // _mid_offset_valid is a SEPARATE FLAG and not a sentinel value, because 0.0 is a
+    // perfectly legitimate measured midpoint - an axis whose encoder zero really is the
+    // centre of travel - and must not be confused with "never measured".
+    //
+    // Both are cleared together by invalidate_origin(), so an origin that is gone cannot
+    // leave a stale midpoint behind it.
+    float _mid_offset_rad[AP_PNUGIMBAL_NUM_AXES] = {};
+    bool _mid_offset_valid[AP_PNUGIMBAL_NUM_AXES] = {};
 
     // SIGN CONVENTION.  +1 or -1 per axis, from CAN_Dn_PNU_DRLL / DPIT / DYAW.
     //
@@ -287,7 +368,6 @@ private:
     void advance_commanded(void);
     void seed_commanded_from_feedback(void);
     void check_feedback_timeout(void);
-    void invalidate_origin(const char *reason);
 #if HAL_LOGGING_ENABLED
     void log_feedback(uint32_t tick);
 #endif

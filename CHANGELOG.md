@@ -21,6 +21,101 @@ A feature exercised only in SITL is **not** hardware-verified. Entries say so ex
 
 ---
 
+## Firmware, 2026-12-06 - the mechanical clamp follows the midpoint (no version bump)
+
+**`GIMBAL-005a` stage 4: host-side midpoint offset and mechanical-clamp relocation.**
+
+**It ships inert.** Stage 4 adds the representation, the transforms and the latch safety
+contract; **nothing calls the latch**, so every axis runs with an invalid midpoint and the
+driver behaves exactly as it did at `ff6933a9f7`. Stage 5 supplies the value.
+
+**The coordinates**
+
+```text
+motor = offset + dir * clamp(mount, -mech, +mech)
+mount = dir * (motor - offset)
+```
+
+`offset` is **the motor encoder angle at the verified mechanical midpoint** - a motor-frame
+quantity, radians internally and **degrees everywhere an operator sees it**.
+
+**The clamp moved into the mount frame and is then transformed**, so the permitted motor
+interval travels with the midpoint: `[offset - mech, offset + mech]`. Clamping to `+-mech` in
+the motor frame - what the driver did until now - is correct only while the encoder zero *is*
+the midpoint, which is true only after homing has moved the drive's own zero there.
+
+**The offset is a position translation and applies to nothing else.** Rate and torque are
+translation invariant; only `dir` applies to them.
+
+**Validity is a separate flag.** `0.0` is a legitimate measured midpoint and must never double
+as "never measured". `invalidate_origin()` clears the midpoints alongside `_homed_this_boot`.
+
+**Two defects found by building the tests rather than by inspection**
+
+1. **`invalidate_origin()` would have kept a stale midpoint.** The first version gated the
+   clearing on `_homed_this_boot`, which is not set until **all three** axes have homed - so a
+   run that latched roll's midpoint and then aborted during yaw would have left it behind, to be
+   used by the transforms with no reference to justify it. The clearing is now unconditional in
+   a separate `clear_origin_state()`, while the statustext is still sent only once.
+2. **A non-finite demand does not produce `NaN`, and that is better than it sounds.** AP_Math's
+   `constrain_value()` deliberately maps `NaN` to the middle of the range to stop float errors
+   propagating, so a `NaN` demand lands on the midpoint and an infinite one on the nearer stop -
+   both finite, both inside the interval. The first version of the test asserted the opposite.
+
+**Two safety contracts, confirmed in source rather than asserted**
+
+- **A partially latched set cannot move anything.** While one axis holds a midpoint and
+  another does not, `set_target()` is still writing `_axis[].target` - but during HOMING that
+  target is never copied into `commanded`, because `advance_commanded()` runs **only in RUN**
+  and the homing routines write `commanded` directly. `send_motion()` sends `commanded()`.
+  The isolation is pre-existing; it is what lets stage 5 latch axis by axis.
+- **A partially latched set cannot survive a failure.** `homing_abort()` calls
+  `set_state(FAULT)`, whose arm calls `invalidate_origin()`, whose `clear_origin_state()`
+  discards every midpoint **whatever `_homed_this_boot` says** - which is the defect above,
+  fixed.
+
+**Policy A+ for `PNU_HOME=0`**
+
+Behaviour is unchanged - no new refusal, no arming change. A second startup warning now says
+what the existing one means: **"position UNCALIBRATED, stops not protected"**. `MRLL`/`MPIT`/
+`MYAW` are software limits, and **without a valid midpoint they guarantee nothing physical**.
+
+**Verification**
+
+- **gtest, 14 tests, against the REAL `set_target()` and `get_feedback()`** - not a copy of
+  their arithmetic. The fixture derives a no-op backend and holds one `AP_PNU_CAN` for the
+  binary; `AP_Param::setup_object_defaults()` in its constructor gives the getters real
+  defaults. No production parameter, public setter or debug command was added to permit it.
+- Offset +12 / mech 30 gives `[-18, +42]`; offset -8 / mech 20 gives `[-28, +12]`; `dir = -1`
+  swaps the endpoints; a 1000 deg demand still lands on the boundary for every combination;
+  the transforms round-trip to 1e-3; `|offset| + mech > PMAX` is refused; a latch outside
+  HOMING is refused and **changes neither the value nor the flag**.
+- **SITL, real state machine:** MIT homing **60.6 / 60.6 / 40.5**, mids -0.1; Pos-Vel RUN with
+  `GIMB` tracking at **0.0135 deg** mean; dropout gives `RUN -> FAULT`; `GIMB` is **15 fields,
+  motor frame, unchanged**.
+- **Builds.** CubeOrangePlus **1,744,792 B**, 221,280 free - **204 B** more than `ff6933a9f7`.
+  The 10 codec gtests still pass. All five `AP_PNUGimbal` and `AP_PNU_CAN` objects compile with
+  `HAL_LOGGING_ENABLED=0`. astyle and `git diff --check` clean.
+
+**Known Limitations**
+
+- **M16-M18 are NOT verified and are not claimed.** Continuity across a real latch, a midpoint
+  from real endpoints, and physical stop protection all wait for stage 5 or for hardware.
+- **The A+ warning was not captured in SITL.** It fires before a GCS connects, exactly like the
+  `PNU_HOME=0` line it sits beside - which is equally absent from the same capture, so this is
+  the harness and not a regression. Verified by source and by the string's presence in the
+  binary.
+- **One harness limit, found by building it:** `GCS_SEND_TEXT` dereferences a null
+  `GCS::_singleton` in a test binary, so production paths that report cannot be gtested. That is
+  why `mid_offset_acceptable()` reports through a reason string rather than a statustext.
+- **Stage 5 must latch before `set_state(ALIGN)`.** ALIGN re-seeds the commanded angle from
+  measured feedback, and `seed_commanded_from_feedback()` works in the motor frame, so the
+  change of frame cannot arrive as a step. Latching in RUN is refused by the contract.
+- **No CubeMars motor has ever turned.** `GIMBAL-001`, `GIMBAL-006`, `GIMBAL-007`'s in-flight
+  payload-holding decision and `GIMBAL-008` all remain OPEN.
+
+---
+
 ## Firmware, 2026-12-06 - Pos-Vel commands carry a speed limit (no version bump)
 
 **`GIMBAL-005a` stage 3, Pos-Vel normal RUN control.** `AP_Mount_PNUGimbal` sets

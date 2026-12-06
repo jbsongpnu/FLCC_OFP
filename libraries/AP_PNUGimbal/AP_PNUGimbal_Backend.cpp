@@ -297,6 +297,11 @@ void AP_PNUGimbal_Backend::run_state_machine(void)
                 // Said once per boot rather than left to be discovered.
                 GCS_SEND_TEXT(MAV_SEVERITY_WARNING,
                               "PNUGimbal: PNU_HOME=0, zero not found - limits are relative");
+                // GIMBAL-005a stage 4, policy A+.  The line above has always been true;
+                // this one says what it means for an operator, because "relative" is easy
+                // to read as a detail rather than as "the clamp protects nothing".
+                GCS_SEND_TEXT(MAV_SEVERITY_WARNING,
+                              "PNUGimbal: position UNCALIBRATED, stops not protected");
                 set_state(State::ALIGN, "all axes enabled, homing skipped");
             } else if (_homed_this_boot) {
                 set_state(State::ALIGN, "already homed this boot");
@@ -396,6 +401,100 @@ void AP_PNUGimbal_Backend::report_axis_fault(uint8_t axis, const char *reason)
 }
 
 // ---------------------------------------------------------------------------
+// Coordinate transforms - GIMBAL-005a stage 4.  See the header for the frames.
+// ---------------------------------------------------------------------------
+
+float AP_PNUGimbal_Backend::mount_to_motor(float mount_rad, float dir, float offset_rad,
+                                           float mech_rad)
+{
+    // THE CLAMP HAPPENS HERE, IN THE MOUNT FRAME, and the result is then rotated and
+    // translated - so the permitted motor interval is [offset - mech, offset + mech]
+    // rather than [-mech, +mech].  dir is +-1, which maps a symmetric interval onto
+    // itself, so the bound holds for either direction.
+    float clamped = mount_rad;
+    if (is_positive(mech_rad)) {
+        clamped = constrain_float(mount_rad, -mech_rad, mech_rad);
+    }
+    return offset_rad + (dir * clamped);
+}
+
+float AP_PNUGimbal_Backend::motor_to_mount(float motor_rad, float dir, float offset_rad)
+{
+    return dir * (motor_rad - offset_rad);
+}
+
+// Pure on purpose: it reports through @reason instead of a statustext, so every refusal
+// can be exercised off-vehicle.  The caller decides how to announce one.
+bool AP_PNUGimbal_Backend::mid_offset_acceptable(State state, bool feedback_valid,
+                                                 bool enabled, float offset_rad,
+                                                 float mech_rad, float p_max_rad,
+                                                 const char *&reason)
+{
+    // A MIDPOINT MAY ONLY BE ESTABLISHED WHILE HOMING.  Accepting one in RUN would move
+    // every absolute target by the offset under a mount that is already flying - the slew
+    // limiter would ramp it rather than step it, but an uncommanded move is an
+    // uncommanded move.  HOMING is the only state that has measured anything anyway.
+    if (state != State::HOMING) {
+        reason = "not homing";
+        return false;
+    }
+    if (!feedback_valid) {
+        reason = "feedback stale";
+        return false;
+    }
+    if (!enabled) {
+        reason = "axis not enabled";
+        return false;
+    }
+    if (!isfinite(offset_rad)) {
+        reason = "offset not finite";
+        return false;
+    }
+    if (!isfinite(mech_rad) || !is_positive(mech_rad)) {
+        reason = "mech limit invalid";
+        return false;
+    }
+    if (!isfinite(p_max_rad) || !is_positive(p_max_rad)) {
+        reason = "PNU_PMAX invalid";
+        return false;
+    }
+    // REACHABILITY.  Feedback is packed over +-PNU_PMAX whatever the control mode is, so
+    // the far end of travel has to be expressible: the largest motor angle this axis can
+    // be commanded to, or report, is |offset| + mech.  protocol_init()'s check is the
+    // offset-free half of this and stays where it is - the offset does not exist yet when
+    // it runs.
+    if ((fabsf(offset_rad) + mech_rad) > p_max_rad) {
+        reason = "offset+limit exceeds PNU_PMAX";
+        return false;
+    }
+    return true;
+}
+
+// STAGE 4 SHIPS THIS UNCALLED.  Stage 5 measures the midpoint and calls it, before
+// set_state(ALIGN) - see the header for why that ordering is what keeps the command
+// continuous across the change of frame.
+bool AP_PNUGimbal_Backend::latch_mid_offset(uint8_t axis, float offset_rad,
+                                            const char *&reason)
+{
+    if (axis >= AP_PNUGIMBAL_NUM_AXES) {
+        reason = "bad axis";
+        return false;
+    }
+
+    const AP_PNUGimbal_Feedback &fb = _axis[axis].feedback;
+    if (!mid_offset_acceptable(_state, fb.valid, status_is_enabled(fb.status), offset_rad,
+                               _mech_limit_rad[axis], _frontend.get_p_max(), reason)) {
+        // NOTHING IS TOUCHED ON REFUSAL - not the value, not the flag.  A half-applied
+        // midpoint would be worse than none, because the transforms would use it.
+        return false;
+    }
+
+    _mid_offset_rad[axis] = offset_rad;
+    _mid_offset_valid[axis] = true;
+    return true;
+}
+
+// ---------------------------------------------------------------------------
 // Targets
 // ---------------------------------------------------------------------------
 
@@ -415,28 +514,32 @@ void AP_PNUGimbal_Backend::set_target(uint8_t axis, const AP_PNUGimbal_Target &t
 
     _axis[axis].target = target;
 
-    // Into the MOTOR frame.  See _axis_dir - this and get_feedback() are the only two
-    // places the mount convention and the motor convention meet.
+    // Into the MOTOR frame.  This and get_feedback() are the only two places the mount
+    // convention and the motor convention meet.
+    //
+    // MECHANICAL LIMIT - the hard stop, applied in the layer that owns the wire, and
+    // applied in the MOUNT frame before the transform so that it travels with the
+    // midpoint.  MNT1_ROLL/PITCH/YAW_MIN/MAX carry the OPERATING limits and AP_Mount has
+    // already applied them; this is 5 degrees further out and is applied again on
+    // purpose, because the targeting layer and the layer that owns the wire are different
+    // layers and a bug in the first must not drive a bulky payload into the skid struts.
+    //
+    // WHAT IT DOES AND DOES NOT GUARANTEE.  MRLL/MPIT/MYAW are SOFTWARE limits - operator
+    // set, provisional, never measured against this mount.  They coincide with the
+    // physical stops only if the midpoint is real and the half-travel is right, and
+    // WITHOUT A VALID MIDPOINT THEY GUARANTEE NOTHING PHYSICAL: the interval is centred
+    // on wherever the encoder happened to sit at power-up.
     const float dir = _axis_dir[axis];
-    _axis[axis].target.position_rad = target.position_rad * dir;
+    const float offset_rad = _mid_offset_valid[axis] ? _mid_offset_rad[axis] : 0.0f;
+
+    _axis[axis].target.position_rad = mount_to_motor(target.position_rad, dir, offset_rad,
+                                                     _mech_limit_rad[axis]);
+
+    // THE OFFSET IS A POSITION TRANSLATION.  A rate and a torque are translation
+    // invariant, so only the direction applies to them - writing the offset into either
+    // would be a units error, not just a frame error.
     _axis[axis].target.velocity_rads = target.velocity_rads * dir;
     _axis[axis].target.torque_nm = target.torque_nm * dir;
-
-    // MECHANICAL LIMIT - the hard stop, applied in the layer that owns the wire.
-    //
-    // MNT1_ROLL/PITCH/YAW_MIN/MAX carry the OPERATING limits and AP_Mount has already
-    // applied them; this is 5 degrees further out and is applied again on purpose.  The
-    // targeting layer and the layer that owns the wire are different layers, and a bug in
-    // the first must not be able to drive a bulky payload into the landing skid struts.
-    //
-    // It only means anything once homing has put zero at the centre of travel: the encoder
-    // is relative and its zero is assumed not to persist, so before homing these bounds
-    // are relative to wherever the mount powered up.
-    const float mech_rad = _mech_limit_rad[axis];
-    if (is_positive(mech_rad)) {
-        _axis[axis].target.position_rad = constrain_float(_axis[axis].target.position_rad,
-                                                          -mech_rad, mech_rad);
-    }
 
     _axis[axis].target_valid = true;
 }
@@ -448,9 +551,12 @@ bool AP_PNUGimbal_Backend::get_feedback(uint8_t axis, AP_PNUGimbal_Feedback &fee
     }
     feedback = _axis[axis].feedback;
 
-    // back out of the MOTOR frame into the mount's convention
+    // back out of the MOTOR frame into the mount's convention, the exact inverse of
+    // set_target().  Position carries the midpoint; rate and torque carry only the sign.
     const float dir = _axis_dir[axis];
-    feedback.position_rad *= dir;
+    const float offset_rad = _mid_offset_valid[axis] ? _mid_offset_rad[axis] : 0.0f;
+
+    feedback.position_rad = motor_to_mount(feedback.position_rad, dir, offset_rad);
     feedback.velocity_rads *= dir;
     feedback.torque_nm *= dir;
 
@@ -569,12 +675,34 @@ void AP_PNUGimbal_Backend::check_feedback_timeout(void)
 //
 // The second trigger needs no such hedging: a disable is something this driver DID, not
 // something it inferred, and set_state() is the single place it happens.
+// THE MIDPOINT GOES WITH THE ORIGIN.  Leaving it behind would let the transforms keep
+// using a measurement whose reference no longer exists, and every absolute target would be
+// wrong by the offset with nothing saying so.  Nothing can transmit a stale command
+// either: every route that reaches here lands in FAULT or MAINTENANCE, whose entry clears
+// target_valid on every axis, so transmit() has nothing to send and advance_commanded()
+// holds the commanded angle where it was.
+//
+// The midpoints are cleared UNCONDITIONALLY while the message is still sent only once.
+// They cannot share the _homed_this_boot guard: that flag is not set until all three axes
+// have homed, so a run that latched roll and then aborted during yaw would have kept
+// roll's midpoint.  The stage 4 gtest caught exactly that.
+bool AP_PNUGimbal_Backend::clear_origin_state(void)
+{
+    bool had_origin = _homed_this_boot;
+    _homed_this_boot = false;
+
+    for (uint8_t axis = 0; axis < AP_PNUGIMBAL_NUM_AXES; axis++) {
+        had_origin = had_origin || _mid_offset_valid[axis];
+        _mid_offset_valid[axis] = false;
+    }
+    return had_origin;
+}
+
 void AP_PNUGimbal_Backend::invalidate_origin(const char *reason)
 {
-    if (!_homed_this_boot) {
+    if (!clear_origin_state()) {
         return;
     }
-    _homed_this_boot = false;
 
     GCS_SEND_TEXT(MAV_SEVERITY_CRITICAL, "PNUGimbal: origin lost (%s), homing required",
                   reason);

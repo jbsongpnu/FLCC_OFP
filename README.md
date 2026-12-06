@@ -293,9 +293,13 @@ retuned continuously against varying gains or the axis flutters. The mode is wri
 utility and the motor is power-cycled, so there is no runtime switch and **no hybrid**: homing
 cannot run in MIT and flight in Pos-Vel within one power cycle.
 
-Unlike step 3f, most of this is code in this repository. **Stages 0, 1, 2 and 3 are done**;
-stage 4 can start now; stage 5 cannot start until the `GIMBAL-006` commissioning answers exist,
-because several of them change its logic rather than only its constants.
+Unlike step 3f, most of this is code in this repository. **Stages 0 to 4 are done**; stage 5
+cannot start until the `GIMBAL-006` commissioning answers exist, because several of them change
+its logic rather than only its constants.
+
+**Stage 4 ships inert.** It adds the midpoint representation, the coordinate transforms and the
+latch safety contract, but **nothing calls the latch** - every axis runs with an invalid offset
+and the driver behaves exactly as it did at `ff6933a9f7`. Stage 5 supplies the value.
 
 **STAGE 3 SITL SUCCESS DOES NOT AUTHORISE HARDWARE OPERATION OR FLIGHT.** It makes the mount
 commandable in position/velocity mode in simulation, against a fake whose position loop is an
@@ -310,7 +314,7 @@ restrained, and the `GIMBAL-006` commissioning answers.
 | **1** | A gimbal dataflash record carrying torque, which `HTTH` and `HTMS` cannot be tuned without | **IMPLEMENTED and SITL-VERIFIED 2026-12-06** - `GIMB`, section 10.5.1. **No hardware verification** |
 | **2** | Scripted-feedback mode in the fake gimbal, so the endpoint logic has somewhere honest to run | **DONE 2026-12-06.** It did its job: the stage 0 matrix ran against it and found a residual gap in stage 0 itself |
 | **3** | Pos-Vel in RUN - `CAN_Dn_PNU_PVEL`, and the speed-limit field that was always 0 | **IMPLEMENTED and SITL-VERIFIED 2026-12-06.** **No hardware verification** - see the warning below |
-| **4** | The host-side midpoint offset, and relocating the mechanical clamp it invalidates | not started, after stage 3 |
+| **4** | The host-side midpoint offset, and relocating the mechanical clamp it invalidates | **IMPLEMENTED and gtest-VERIFIED 2026-12-06**, and **inert in production** until stage 5 latches a midpoint |
 | **5** | Pos-Vel homing - `GIMBAL-002` | not started, gated on **`GIMBAL-006`** |
 | **Docs** | Appendix 1 items 2, 4 and 5 of the CubeMars protocol note | not started, **PNU-owned** |
 
@@ -692,6 +696,46 @@ SERIALx_PROTOCOL   2           # MAVLink2 - never 1
 `SERIALx_PROTOCOL` is outside these groups but belongs with them: every PNU-KAL ICD message is
 id 50001 or higher, which MAVLink1 cannot encode - `PNU-ISSUE D2`. `MAV_GCS_SYSID`, default 255,
 matters too: `TC50` and `TC60` are refused from any other system id - `GCS-002`.
+
+### Midpoint offset and the mechanical clamp
+
+`GIMBAL-005a` stage 4. Two frames meet in exactly two functions, `set_target()` on the way in
+and `get_feedback()` on the way out:
+
+```text
+motor = offset + dir * clamp(mount, -mech, +mech)
+mount = dir * (motor - offset)
+```
+
+| Term | Meaning |
+|---|---|
+| **mount** | what `AP_Mount` asks for; 0 is the payload's neutral attitude |
+| **motor** | what the drive's encoder reports |
+| `dir` | +1 or -1, from `CAN_Dn_PNU_DRLL` / `DPIT` / `DYAW` |
+| **offset** | **the motor encoder angle at the verified mechanical midpoint** - a motor-frame quantity, radians internally, **degrees everywhere an operator sees it** |
+| `mech` | half travel, `CAN_Dn_PNU_MRLL` / `MPIT` / `MYAW`, degrees |
+
+**The clamp is applied in the mount frame and then transformed**, so the permitted motor
+interval travels with the midpoint: `[offset - mech, offset + mech]`. Clamping to `+-mech` in
+the motor frame - which is what the driver did until stage 4 - is correct only while the encoder
+zero *is* the midpoint. With `mech` 30 deg and an offset of +12 deg the interval is
+**-18 to +42 deg**, and a mount demand of +45 deg still lands on +42.
+
+**The offset is a position translation and applies to nothing else.** Angular rate and torque
+are translation invariant, so only `dir` applies to them.
+
+**Reachability.** Feedback is packed over `+-CAN_Dn_PNU_PMAX` in every control mode, so a
+midpoint is accepted only when `|offset| + mech <= PMAX`. `protocol_init()` keeps the
+offset-free half of that check, because the offset does not exist when it runs.
+
+**Validity is a separate flag, not a sentinel.** `0.0` is a legitimate measured midpoint - an
+axis whose encoder zero really is the centre of travel - and must never be confused with "never
+measured". With no valid midpoint both transforms degenerate to the pre-stage-4 identity.
+
+**What the clamp does and does not guarantee.** `MRLL`/`MPIT`/`MYAW` are **software** limits:
+operator set, provisional, never measured against this mount. **Without a valid midpoint they
+guarantee nothing physical** - the interval is centred on wherever the encoder happened to sit at
+power-up, which is what the `PNU_HOME=0` warnings say.
 
 ### Payload axis and control convention
 

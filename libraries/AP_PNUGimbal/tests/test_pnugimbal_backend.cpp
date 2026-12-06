@@ -1,0 +1,337 @@
+#include <AP_gtest.h>
+
+#include <AP_HAL/AP_HAL.h>
+#include <AP_Math/AP_Math.h>
+#include <AP_PNU_CAN/AP_PNU_CAN.h>
+#include <AP_PNUGimbal/AP_PNUGimbal_Backend.h>
+
+const AP_HAL::HAL &hal = AP_HAL::get_HAL();
+
+#if AP_PNUGIMBAL_ENABLED
+
+// PNU : the GIMBAL-005a stage 4 coordinate transforms, exercised through the REAL
+// set_target() and get_feedback() rather than through a second copy of their arithmetic.
+//
+// AP_PNUGimbal_Backend is abstract and takes an AP_PNU_CAN frontend, so the fixture below
+// supplies both: a no-op protocol backend, and ONE AP_PNU_CAN for the whole binary - its
+// constructor panics on a second instance, and it calls AP_Param::setup_object_defaults(),
+// which is what gives the frontend getters their real defaults without a vehicle.
+//
+// Everything test-only lives in this file.  No production parameter, public setter or
+// runtime debug command exists to make any of it possible; a derived class reaching its
+// own protected state is what derivation is for.
+//
+// ONE HARNESS LIMIT, FOUND BY BUILDING IT.  GCS_SEND_TEXT expands to gcs().send_text(),
+// and GCS::_singleton is nullptr in a test binary, so any production path that reports to
+// the ground station SEGFAULTS here.  That is why mid_offset_acceptable() reports through
+// a reason string instead of a statustext - the refusals stay testable - and why
+// set_target()'s non-finite rejection, which warns, is covered through the pure transform
+// rather than through the method.
+
+class TestBackend : public AP_PNUGimbal_Backend {
+public:
+    using AP_PNUGimbal_Backend::AP_PNUGimbal_Backend;
+
+    bool protocol_init(void) override { return true; }
+    void queue_enable(bool) override {}
+    void queue_zero(uint8_t) override {}
+    void queue_clear_errors(uint8_t) override {}
+    bool any_pending(void) const override { return false; }
+    void transmit(uint32_t) override {}
+    bool status_is_enabled(uint8_t status) const override { return status == 1; }
+    bool status_is_fault(uint8_t status) const override { return status >= 8; }
+    bool homing_supported(const char *&) const override { return true; }
+    bool handle_frame(const AP_HAL::CANFrame &) override { return false; }
+
+    // ---- test-only access ----------------------------------------------------------
+    void configure(uint8_t axis, float mech_deg, float dir)
+    {
+        _mech_limit_rad[axis] = radians(mech_deg);
+        _axis_dir[axis] = dir;
+        _mid_offset_rad[axis] = 0.0f;
+        _mid_offset_valid[axis] = false;
+    }
+
+    void inject_offset(uint8_t axis, float offset_deg)
+    {
+        _mid_offset_rad[axis] = radians(offset_deg);
+        _mid_offset_valid[axis] = true;
+    }
+
+    void set_feedback(uint8_t axis, float motor_deg, uint8_t status = 1)
+    {
+        _axis[axis].feedback.position_rad = radians(motor_deg);
+        _axis[axis].feedback.valid = true;
+        _axis[axis].feedback.status = status;
+    }
+
+    bool offset_valid(uint8_t axis) const { return _mid_offset_valid[axis]; }
+    float offset_deg(uint8_t axis) const { return degrees(_mid_offset_rad[axis]); }
+    float motor_target_deg(uint8_t axis) const { return degrees(_axis[axis].target.position_rad); }
+    float motor_target_vel_degs(uint8_t axis) const { return degrees(_axis[axis].target.velocity_rads); }
+    float motor_target_torque(uint8_t axis) const { return _axis[axis].target.torque_nm; }
+
+    bool try_latch(uint8_t axis, float offset_deg, const char *&reason)
+    {
+        return latch_mid_offset(axis, radians(offset_deg), reason);
+    }
+    // the clearing half, which is what M10 is about - invalidate_origin() itself reports
+    // to the GCS and so cannot run in a test binary
+    bool force_clear(void) { return clear_origin_state(); }
+
+    // the pure transforms, so the maths can be checked where a vehicle is not needed
+    static float fwd(float mount_deg, float dir, float offset_deg, float mech_deg)
+    {
+        return degrees(mount_to_motor(radians(mount_deg), dir, radians(offset_deg),
+                                      radians(mech_deg)));
+    }
+    static float rev(float motor_deg, float dir, float offset_deg)
+    {
+        return degrees(motor_to_mount(radians(motor_deg), dir, radians(offset_deg)));
+    }
+    static bool acceptable(State state, bool fb_valid, bool enabled, float offset_deg,
+                           float mech_deg, float p_max_rad, const char *&reason)
+    {
+        return mid_offset_acceptable(state, fb_valid, enabled, radians(offset_deg),
+                                     radians(mech_deg), p_max_rad, reason);
+    }
+};
+
+static TestBackend &gimbal(void)
+{
+    static AP_PNU_CAN can;
+    static TestBackend backend(can);
+    return backend;
+}
+
+static float command_deg(uint8_t axis, float mount_deg)
+{
+    AP_PNUGimbal_Target t;
+    t.position_rad = radians(mount_deg);
+    gimbal().set_target(axis, t);
+    return gimbal().motor_target_deg(axis);
+}
+
+static float feedback_deg(uint8_t axis, float motor_deg)
+{
+    gimbal().set_feedback(axis, motor_deg);
+    AP_PNUGimbal_Feedback fb;
+    gimbal().get_feedback(axis, fb);
+    return degrees(fb.position_rad);
+}
+
+// ---------------------------------------------------------------------------
+// M1, M2 : with no midpoint, stage 4 must be invisible
+// ---------------------------------------------------------------------------
+
+TEST(PNUGimbalBackend, M2_InvalidOffsetIsTheOldBehaviour)
+{
+    gimbal().configure(0, 30.0f, 1.0f);
+    EXPECT_FALSE(gimbal().offset_valid(0));
+    EXPECT_NEAR(command_deg(0, 12.0f), 12.0f, 1e-3);
+    EXPECT_NEAR(command_deg(0, 45.0f), 30.0f, 1e-3);
+    EXPECT_NEAR(feedback_deg(0, -7.0f), -7.0f, 1e-3);
+}
+
+TEST(PNUGimbalBackend, M1_ZeroOffsetIsTheOldBehaviour)
+{
+    gimbal().configure(0, 30.0f, 1.0f);
+    gimbal().inject_offset(0, 0.0f);
+    EXPECT_TRUE(gimbal().offset_valid(0)) << "0.0 is a legitimate midpoint, not 'unset'";
+    EXPECT_NEAR(command_deg(0, 12.0f), 12.0f, 1e-3);
+    EXPECT_NEAR(feedback_deg(0, -7.0f), -7.0f, 1e-3);
+}
+
+// ---------------------------------------------------------------------------
+// M3-M6 : the permitted motor interval travels with the midpoint
+// ---------------------------------------------------------------------------
+
+TEST(PNUGimbalBackend, M3_PositiveOffsetMovesTheInterval)
+{
+    gimbal().configure(0, 30.0f, 1.0f);
+    gimbal().inject_offset(0, 12.0f);
+    EXPECT_NEAR(command_deg(0,   0.0f),  12.0f, 1e-3);
+    EXPECT_NEAR(command_deg(0,  30.0f),  42.0f, 1e-3);
+    EXPECT_NEAR(command_deg(0, -30.0f), -18.0f, 1e-3);
+}
+
+TEST(PNUGimbalBackend, M4_NegativeOffsetMovesTheInterval)
+{
+    gimbal().configure(2, 20.0f, 1.0f);
+    gimbal().inject_offset(2, -8.0f);
+    EXPECT_NEAR(command_deg(2,  20.0f),  12.0f, 1e-3);
+    EXPECT_NEAR(command_deg(2, -20.0f), -28.0f, 1e-3);
+}
+
+TEST(PNUGimbalBackend, M5_ReversedDirectionSwapsTheEndpoints)
+{
+    gimbal().configure(1, 30.0f, -1.0f);
+    gimbal().inject_offset(1, 12.0f);
+    EXPECT_NEAR(command_deg(1,  30.0f), -18.0f, 1e-3);
+    EXPECT_NEAR(command_deg(1, -30.0f),  42.0f, 1e-3);
+}
+
+TEST(PNUGimbalBackend, M6_AnUpstreamBugCannotLeaveTheInterval)
+{
+    // the whole reason the clamp is applied again in this layer
+    for (float dir : {1.0f, -1.0f}) {
+        for (float off : {0.0f, 12.0f, -8.0f}) {
+            gimbal().configure(0, 30.0f, dir);
+            gimbal().inject_offset(0, off);
+            for (float demand : {45.0f, -45.0f, 1000.0f, -1000.0f}) {
+                const float motor = command_deg(0, demand);
+                EXPECT_GE(motor, off - 30.0f - 1e-3) << dir << " " << off << " " << demand;
+                EXPECT_LE(motor, off + 30.0f + 1e-3) << dir << " " << off << " " << demand;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// M7 : the transforms are exact inverses, and only position carries the midpoint
+// ---------------------------------------------------------------------------
+
+TEST(PNUGimbalBackend, M7_RoundTrip)
+{
+    for (float dir : {1.0f, -1.0f}) {
+        for (float off : {0.0f, 12.0f, -8.0f, 42.0f}) {
+            for (float x : {0.0f, 5.0f, -5.0f, 29.9f, -29.9f}) {
+                EXPECT_NEAR(TestBackend::rev(TestBackend::fwd(x, dir, off, 30.0f), dir, off),
+                            x, 1e-3) << dir << " " << off << " " << x;
+            }
+        }
+    }
+}
+
+TEST(PNUGimbalBackend, M7_OffsetTouchesPositionOnly)
+{
+    gimbal().configure(0, 30.0f, -1.0f);
+    gimbal().inject_offset(0, 12.0f);
+
+    AP_PNUGimbal_Target t;
+    t.position_rad = radians(10.0f);
+    t.velocity_rads = radians(7.0f);
+    t.torque_nm = 0.5f;
+    gimbal().set_target(0, t);
+
+    EXPECT_NEAR(gimbal().motor_target_deg(0), 2.0f, 1e-3);        // 12 + (-1)(10)
+    EXPECT_NEAR(gimbal().motor_target_vel_degs(0), -7.0f, 1e-3);  // sign only
+    EXPECT_NEAR(gimbal().motor_target_torque(0), -0.5f, 1e-6);    // sign only
+}
+
+// A non-finite demand must not produce a command outside the permitted interval.
+//
+// set_target() rejects non-finite values before the transform ever sees one, so this is
+// defence in depth - and the behaviour is better than "it comes out NaN".  AP_Math's
+// constrain_value() converts NaN to the MIDDLE of the range deliberately, to stop float
+// errors propagating, so a NaN demand lands on the midpoint and an infinite one on the
+// nearer stop.  Both are finite and both are inside the interval.
+TEST(PNUGimbalBackend, NonFiniteDemandStaysInsideTheInterval)
+{
+    for (float off : {0.0f, 12.0f, -8.0f}) {
+        for (float bad : {nanf(""), INFINITY, -INFINITY}) {
+            const float motor = TestBackend::fwd(bad, 1.0f, off, 30.0f);
+            EXPECT_TRUE(isfinite(motor)) << off;
+            EXPECT_GE(motor, off - 30.0f - 1e-3) << off;
+            EXPECT_LE(motor, off + 30.0f + 1e-3) << off;
+        }
+    }
+    // and NaN specifically lands on the midpoint, which is the offset itself
+    EXPECT_NEAR(TestBackend::fwd(nanf(""), 1.0f, 12.0f, 30.0f), 12.0f, 1e-3);
+}
+
+// ---------------------------------------------------------------------------
+// M8-M10 : the latch contract
+// ---------------------------------------------------------------------------
+
+TEST(PNUGimbalBackend, M9_LatchOnlyInHoming)
+{
+    const char *why = nullptr;
+    EXPECT_TRUE(TestBackend::acceptable(AP_PNUGimbal_Backend::State::HOMING,
+                                        true, true, 12.0f, 30.0f, 12.5f, why));
+    for (auto st : {AP_PNUGimbal_Backend::State::INIT, AP_PNUGimbal_Backend::State::ALIGN,
+                    AP_PNUGimbal_Backend::State::RUN, AP_PNUGimbal_Backend::State::FAULT,
+                    AP_PNUGimbal_Backend::State::MAINTENANCE}) {
+        why = nullptr;
+        EXPECT_FALSE(TestBackend::acceptable(st, true, true, 12.0f, 30.0f, 12.5f, why));
+        EXPECT_STREQ(why, "not homing");
+    }
+}
+
+TEST(PNUGimbalBackend, M8_PmaxReachability)
+{
+    const char *why = nullptr;
+    const AP_PNUGimbal_Backend::State homing = AP_PNUGimbal_Backend::State::HOMING;
+
+    // |offset| + mech must fit inside +-PNU_PMAX, because feedback is packed over it
+    EXPECT_TRUE(TestBackend::acceptable(homing, true, true, 30.0f, 30.0f,
+                                        radians(61.0f), why));
+    why = nullptr;
+    EXPECT_FALSE(TestBackend::acceptable(homing, true, true, 32.0f, 30.0f,
+                                         radians(61.0f), why));
+    EXPECT_STREQ(why, "offset+limit exceeds PNU_PMAX");
+    why = nullptr;
+    EXPECT_FALSE(TestBackend::acceptable(homing, true, true, -32.0f, 30.0f,
+                                         radians(61.0f), why));
+    EXPECT_STREQ(why, "offset+limit exceeds PNU_PMAX") << "the bound is on |offset|";
+}
+
+TEST(PNUGimbalBackend, M9_EveryOtherRefusal)
+{
+    const char *why = nullptr;
+    const AP_PNUGimbal_Backend::State homing = AP_PNUGimbal_Backend::State::HOMING;
+
+    EXPECT_FALSE(TestBackend::acceptable(homing, false, true, 1.0f, 30.0f, 12.5f, why));
+    EXPECT_STREQ(why, "feedback stale");
+    EXPECT_FALSE(TestBackend::acceptable(homing, true, false, 1.0f, 30.0f, 12.5f, why));
+    EXPECT_STREQ(why, "axis not enabled");
+    EXPECT_FALSE(TestBackend::acceptable(homing, true, true, nanf(""), 30.0f, 12.5f, why));
+    EXPECT_STREQ(why, "offset not finite");
+    EXPECT_FALSE(TestBackend::acceptable(homing, true, true, 1.0f, 0.0f, 12.5f, why));
+    EXPECT_STREQ(why, "mech limit invalid");
+    EXPECT_FALSE(TestBackend::acceptable(homing, true, true, 1.0f, 30.0f, 0.0f, why));
+    EXPECT_STREQ(why, "PNU_PMAX invalid");
+}
+
+TEST(PNUGimbalBackend, M9_ARefusedLatchChangesNothing)
+{
+    gimbal().configure(0, 30.0f, 1.0f);
+    gimbal().inject_offset(0, 5.0f);
+    gimbal().set_feedback(0, 5.0f);
+
+    // the fixture is not in HOMING, so this must be refused outright
+    const char *why = nullptr;
+    EXPECT_FALSE(gimbal().try_latch(0, 17.0f, why));
+    EXPECT_STREQ(why, "not homing");
+
+    EXPECT_TRUE(gimbal().offset_valid(0)) << "a refusal must not clear what was there";
+    EXPECT_NEAR(gimbal().offset_deg(0), 5.0f, 1e-3) << "nor half-apply the new value";
+}
+
+TEST(PNUGimbalBackend, M10_InvalidateOriginClearsEveryAxis)
+{
+    for (uint8_t axis = 0; axis < AP_PNUGIMBAL_NUM_AXES; axis++) {
+        gimbal().configure(axis, 30.0f, 1.0f);
+        gimbal().inject_offset(axis, 9.0f);
+    }
+    EXPECT_TRUE(gimbal().force_clear()) << "something was valid, so it was cleared";
+    for (uint8_t axis = 0; axis < AP_PNUGIMBAL_NUM_AXES; axis++) {
+        EXPECT_FALSE(gimbal().offset_valid(axis)) << "axis " << int(axis);
+    }
+    // and the transform falls back to the pre-stage-4 identity
+    EXPECT_NEAR(command_deg(0, 12.0f), 12.0f, 1e-3);
+
+    // THE DEFECT THIS TEST FOUND: clearing used to be gated on _homed_this_boot, which
+    // is not set until all three axes have homed.  A midpoint latched for roll and then
+    // abandoned mid-run would have survived.
+    gimbal().inject_offset(1, 9.0f);
+    EXPECT_TRUE(gimbal().force_clear()) << "a midpoint alone must still count";
+    EXPECT_FALSE(gimbal().offset_valid(1));
+
+    // idempotent: with nothing left to discard there is nothing to announce
+    EXPECT_FALSE(gimbal().force_clear());
+}
+
+AP_GTEST_MAIN()
+
+#endif  // AP_PNUGIMBAL_ENABLED
