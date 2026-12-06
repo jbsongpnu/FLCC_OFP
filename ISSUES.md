@@ -56,6 +56,12 @@ The driver was written assuming autonomous feedback.
 keep-alive, and **step 3f's 40 ms `ATT_FRESH` budget has to be re-derived** - ICD 14.7 makes an
 ATT source older than 40 ms an automatic observation termination, which needs at least 25 Hz.
 
+**One consequence is already closed.** Because the rate is unknown and the driver tick is not, any
+detector that counted ticks as observations was reading the same sample repeatedly. `homing_stalled()`
+did exactly that until `c99f88122b` (2026-12-06) gated it on `feedback.frame_cnt`. That removes the
+hazard without measuring anything - the rate is still unknown, and every interval expressed in
+milliseconds still needs it.
+
 **Remaining limitation.** A green SITL run is not evidence about the real motors. The fake says
 loudly which trigger mode it is using, every time it starts and in every status line, for exactly
 this reason.
@@ -107,6 +113,12 @@ stationary window, ending on the current sample. An angle excursion beyond `HDLT
 5 and 6; a torque sample below the release threshold re-arms 6 only. Requiring the torque window
 to end **now** is what rejects an isolated spike - a spike early in a long stationary window cannot
 satisfy a trailing window.
+
+**The "new sample" primitive already exists.** `GIMBAL-005a` stage 0 made `homing_stalled()` judge
+once per `feedback.frame_cnt` rather than once per driver tick, for exactly the reason conditions 5
+and 6 are written in samples: re-reading a sample that has already been judged looks identical to
+"the angle has not changed". Stage 5 extends that gating to the torque window and adds the
+three-sample floor; it does not have to invent the idea.
 
 **Contact exposure is bounded from first suspicion, not from confirmation.** One clock, started on
 the first new sample where the ramp is leash-limited and motion has stalled, cleared only by phase
@@ -271,33 +283,53 @@ the universal commands go out on `0x101`-`0x10F` with the **same** DLC as the or
 `GIMBAL-004` item 4 calls velocity mode's DLC-8-on-a-DLC-4-id "the single most likely thing to be
 wrong"; Pos-Vel does not have that problem. Still unacknowledged and still unverified.
 
-**A small pre-existing gap found while analysing this.** Status codes the sec 7 table does not list
-(`0x2`-`0x7`, `0xF`) are deliberately not treated as faults. In HOMING that is safe -
-`status_is_enabled()` is false for them, so `run_homing()` aborts - but the RUN branch faults only
-on `!valid` or `status_is_fault()`, so an unknown code is reported once at CRITICAL severity and
-then operated through. Worth closing while this area is open.
+**A small pre-existing gap found while analysing this, CLOSED in `819da6a1d6` 2026-12-06.** Status
+codes the sec 7 table does not list (`0x2`-`0x7`, `0xF`) were not treated as faults. In HOMING that
+was already safe - `status_is_enabled()` is false for them, so `run_homing()` aborts - but the RUN
+branch faulted only on `!valid` or `status_is_fault()`, so an unknown code, and `0x0` disabled with
+it, was reported once at CRITICAL severity and then operated through. RUN now faults on anything
+that is not enabled, which is what HOMING already did. **Watch for this on the first bench
+session:** no CubeMars motor has ever reported anything, so if a real drive emits an undefined code
+routinely, this is where it surfaces - as a fault rather than as silence.
 
 ### GIMBAL-005a - the implementation plan, Stages 0-6
 
-Design decided by PNU 2026-11-24. **The stage breakdown below is drafted, not approved, and
-nothing has started.** Stages 0-2 carry no Pos-Vel dependency and are safe to apply now; stage 5
-must not begin until the `GIMBAL-006` commissioning answers exist, because several of them change
-its logic rather than only its constants.
+Design decided by PNU 2026-11-24. **Stage 0 landed 2026-12-06; the rest is drafted, not
+approved.** Stages 1-2 carry no Pos-Vel dependency and are safe to apply now; stage 5 must not
+begin until the `GIMBAL-006` commissioning answers exist, because several of them change its logic
+rather than only its constants.
+
+**Validation is deferred to stage 2 by decision, not oversight.** Stage 0 is build-verified only.
+The state machine cannot be exercised honestly against the fake gimbal as it stands - the fake
+reports full `TMAX` torque for every non-MIT command and has no way to script a feedback dropout -
+so stage 2 is what makes a SITL run mean anything, and stage 0 is replayed under it when it
+lands.
 
 | Stage | Content | Status |
 |---|---|---|
-| **0** | **Safety fixes, independent of Pos-Vel.** Refuse ALIGN when the origin is invalid and the vehicle is armed; invalidate the origin on any post-homing feedback loss; treat unlisted status codes as faults in RUN; gate `homing_stalled()` on a changed `frame_cnt` so one sample is not counted many times | **NOT STARTED** |
+| **0** | **Safety fixes, independent of Pos-Vel.** Refuse ALIGN when the origin is invalid and the vehicle is armed; invalidate the origin on any post-homing feedback loss; treat unlisted status codes as faults in RUN; gate `homing_stalled()` on a changed `frame_cnt` so one sample is not counted many times | **DONE 2026-12-06** in three commits. **Build only** - validation waits for stage 2 |
 | **1** | **A gimbal dataflash record** - per axis position, velocity, **torque**, status, freshness and `frame_cnt`. Prerequisite for tuning `HTTH` and `HTMS` at all, and the same record step 3f needs | **NOT STARTED** |
-| **2** | **Scripted-feedback mode in the fake gimbal** - console or script control of per-axis position, torque and status with the kinematic model frozen. Plus the `impedance_torque()` fix and `--mode` plumbing in `run_all3.sh` | **NOT STARTED** |
+| **2** | **Scripted-feedback mode in the fake gimbal** - console or script control of per-axis position, torque and status with the kinematic model frozen. Plus the `impedance_torque()` fix and `--mode` plumbing in `run_all3.sh`. **Also carries stage 0's validation**, which is why it is not merely tooling | **NOT STARTED** |
 | **3** | **Pos-Vel in RUN.** `CAN_Dn_PNU_PVEL`, used by `send_motion()`'s `POS_VEL` branch; the `KPMAX`/`KDMAX` check becomes MIT-conditional. Makes the mount commandable in mode 1 for the first time | **NOT STARTED** |
 | **4** | **The host-side midpoint offset.** `_mid_offset_rad[]`, applied once in `set_target()` and once in `get_feedback()`; **the mechanical clamp relocates to the mount frame**; round-trip identity tests | **NOT STARTED** |
 | **5** | **Pos-Vel homing** - `GIMBAL-002`. Leashed ramp, the seven-condition candidate test, the single exposure clock and `HCMAX`, revised backoff, the `HTOL`-only travel band, offset latch, `ZERO` phase removed | **NOT STARTED, gated on `GIMBAL-006`** |
 | **Docs** | Appendix 1 items 2, 4 and 5 of `PNUGimbal_CAN_Protocol_Type_CubeMars.md` - **PNU-owned, on the critical path and not ours**; then `README.md` section 8, the known-good set including the motor-side configuration, and `CHANGELOG.md` with a version bump | **NOT STARTED** |
 
-**Why stage 0 goes first.** Those four items are defects in the firmware as it stands, they are
+**Why stage 0 went first.** Those four items were defects in the firmware as it stood, they are
 small, and they are reviewable without the homing rewrite in the way. One of them - the armed path
-in `run_state_machine()` - lets an unhomed mount reach RUN with `healthy()` true, which
-`GIMBAL-007` explains.
+in `run_state_machine()` - let an unhomed mount reach RUN with `healthy()` true, which `GIMBAL-007`
+explains.
+
+**What landed, 2026-12-06.** Three commits, one logical change each, every one building on its own:
+
+| Commit | Change |
+|---|---|
+| `47de7290b2` | **Origin validity.** The INIT chain is reordered so armed-and-unhomed faults instead of reaching ALIGN, and `invalidate_origin()` treats every feedback loss as a lost origin. The header comment claiming the zero survives a disable is gone |
+| `819da6a1d6` | **RUN faults on anything not enabled**, not only the seven codes sec 7 lists, so `0x0` disabled and the undefined codes stop being flown through |
+| `c99f88122b` | **`homing_stalled()` judges once per `feedback.frame_cnt`**, armed fresh in `homing_set_phase()` |
+
+`PNU_HOME` defaults to 0 and that path is byte-for-byte unchanged, so an aircraft configured as
+this one is behaves exactly as it did.
 
 **Why stage 4 is separated from stage 5.** The clamp relocation is the quietest failure in the
 whole change: `set_target()` currently clamps to `+/-_mech_limit_rad` *after* the direction
@@ -412,7 +444,7 @@ stage 1 of the plan and not a follow-up.
 
 | | |
 |---|---|
-| **Status** | OPEN. Contains a **live defect** in the firmware as it stands - `GIMBAL-005a` stage 0 |
+| **Status** | OPEN. **The defect is fixed** in `47de7290b2`, 2026-12-06, build-verified only. The payload-hold decision below is still owed by PNU |
 | **Component** | `libraries/AP_PNUGimbal/AP_PNUGimbal_Backend.cpp` - `run_state_machine()`, `check_feedback_timeout()` |
 | **Versions** | the armed path has been present since 5.1.14 |
 | **Related** | `GIMBAL-002`, `GIMBAL-005`, `CONFIRMED - the gimbal zero does not persist` |
@@ -451,8 +483,14 @@ A fault cleared in flight routes an **unhomed** mount to ALIGN and then RUN, whe
 returns true, mount targets are accepted and the mechanical clamp is referenced to an origin that
 does not exist. The existing comment justifies this as an `ARMING_SKIPCHK` bit 16 escape hatch,
 which was defensible while origin persistence was merely assumed. With the loss confirmed it is the
-condition PNU explicitly forbids, and it is reachable today with `PNU_HOME = 1`. **Fix it
-independently of Pos-Vel.**
+condition PNU explicitly forbids, and it was reachable with `PNU_HOME = 1`.
+
+**FIXED in `47de7290b2`, 2026-12-06.** The chain is reordered rather than guarded, because the old
+ordering also mislabelled the benign case - a mount that had homed and was then armed was told
+"homing skipped, vehicle is armed". The new order is `!_homing_enabled`, then `_homed_this_boot`,
+then `armed`, then HOMING, and only the armed-and-unhomed row changes behaviour. `invalidate_origin()`
+landed in the same commit, so the refusal has something that can actually trigger it.
+**Build-verified only** - the state machine has not been run, and that waits for stage 2.
 
 **Detection mechanisms, and what each one cannot do.**
 

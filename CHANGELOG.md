@@ -21,6 +21,96 @@ A feature exercised only in SITL is **not** hardware-verified. Entries say so ex
 
 ---
 
+## Firmware, 2026-12-06 - the mount refuses to run without a valid origin (no version bump)
+
+**`GIMBAL-005a` stage 0.** Three commits, one logical change each, every one building on its own.
+They are safety fixes to the firmware as it stood and **none of them depends on the Pos-Vel
+migration** - they were separated out for exactly that reason. No parameter is added, no default
+changes, no MAVLink message or log format is touched, and **the `CAN_Dn_PNU_HOME = 0` path is
+byte-for-byte unchanged**, so an aircraft configured as this one is behaves exactly as it did.
+
+**Changes**
+
+- **`47de7290b2` origin validity.** `run_state_machine()` sent an unhomed mount to ALIGN, and from
+  there to RUN, whenever the vehicle was armed - `healthy()` then returned true with the angle
+  limits relative to wherever the drive's encoder happened to sit and the mechanical clamp
+  protecting nothing. `ARMING_SKIPCHK` bit 16 plus a fault cleared in flight was enough to reach
+  it. Homing must not start in the air either, so there is nothing safe to do and it now faults.
+  The condition chain is **reordered rather than guarded**, because the old ordering also
+  mislabelled the benign case: a mount that had homed and was then armed was told "homing skipped,
+  vehicle is armed". New `invalidate_origin()` treats every feedback loss as a lost origin.
+- **`819da6a1d6` RUN faults on anything that is not enabled**, not only the seven codes section 7
+  of the protocol note lists. Status `0x0` disabled and the undefined `0x2`-`0x7` and `0xF` fell
+  through `status_is_fault()` and the mount kept flying. HOMING already behaved this way per
+  Appendix 1 item 6, so this makes RUN consistent with it rather than inventing a rule.
+- **`c99f88122b` the homing stall detector judges once per feedback frame.** `homing_stalled()` ran
+  on the driver tick, which is faster than the motors report - and how much faster nobody knows,
+  because the manual never says what triggers a feedback frame at all. Re-reading a sample already
+  judged looks exactly like "the angle has not changed", so the detector counted ticks as evidence
+  and was biased toward declaring a stall that had not happened. During a sweep a false stall is a
+  false **endpoint**, and a false endpoint lands in Theta_CW or Theta_CCW and from there in the
+  zero the whole mount is measured against. SETTLE uses the same detector before zeroing.
+
+**Behaviour an operator would notice**
+
+| Situation | Before | Now |
+|---|---|---|
+| `PNU_HOME=1`, armed, not homed | ALIGN then RUN, `healthy()` true | **FAULT**, "armed and not homed - mount refused" |
+| `PNU_HOME=1`, homed, armed | ALIGN, message said homing was skipped | ALIGN, "already homed this boot" |
+| Feedback gap longer than 500 ms after homing | FAULT; the origin was assumed still good | FAULT **and** the origin is discarded - "origin lost (feedback lost), homing required" |
+| A motor reports `0x0` or an undefined status in RUN | reported once, then flown through | **FAULT** |
+| `PNU_HOME=0` (the shipped default) | ALIGN with the relative-limits warning | **unchanged** |
+
+**Decision recorded 2026-11-24, implemented here**
+
+PNU confirmed that the motor's zero reference must be established again after startup, so a motor
+reboot invalidates the origin exactly as an FC reboot does. The FC **cannot tell a reboot from a
+dropped connector**: section 1 says motors are enabled at power-up, so a rebooted drive reports
+`0x1` like any other, and a recovered angle near the previous one proves nothing - a discontinuity
+is evidence of loss, its absence is not evidence of validity. Every feedback loss therefore
+invalidates. **The cost is accepted deliberately: a gap longer than the timeout ends gimbal
+stabilisation for the rest of that flight**, because homing must never restart in the air. A bogus
+origin under a heavy payload is the worse of the two.
+
+**Verification**
+
+- **Build.** CubeOrangePlus links at **1,743,696 B** flash used, 222,376 B free - 168 B more than
+  V5.1.31 across the three commits. Each commit was built on its own before the next was applied:
+  1,743,648 then 1,743,676 then 1,743,696 B.
+- `run_astyle.py --dry-run` clean, `git diff --check` clean across the range, `flake8` clean.
+- The 23 fake-gimbal tests still pass. They exercise the fake rather than this code, so that is a
+  regression check and nothing more.
+- **The state machine has NOT been run.** The gtest in `libraries/AP_PNUGimbal/tests/` covers only
+  the pure codec, which none of this touches, so it proves nothing here either.
+
+**Why validation is deferred, and to what**
+
+Decided 2026-12-06: **stage 0 is replayed under `GIMBAL-005a` stage 2**, not before. The fake
+gimbal as it stands cannot exercise any of this honestly - it reports full `TMAX` torque for every
+non-MIT command and offers no way to script a feedback dropout, a status change or a reboot. Stage
+2 adds scripted feedback, and that is what makes a SITL run mean anything. Running one now would
+produce a green result that tested the fake's assumptions rather than the firmware's behaviour,
+which is the failure this project has been careful to avoid.
+
+**Known Limitations**
+
+- **Build evidence only.** Nothing here has been executed, in SITL or on hardware. The four
+  behaviour changes in the table above are reasoned from the source, not observed.
+- **One change could bite on first hardware contact.** No CubeMars motor has ever reported
+  anything. If a real drive emits an undefined status code routinely, RUN now faults where it
+  previously carried on - the intended direction, but it will surface as a fault rather than as
+  silence, and the first bench session should expect that.
+- **A transient CAN glitch on the ground now forces a re-home**, which drives the payload into its
+  stops again. That follows from the policy and is accepted; it is also why `PNU_HOME` stays 0.
+- **What holds the payload after an in-flight origin loss is still undecided** - `GIMBAL-007`.
+  FAULT disables the motors and leaves a heavy payload unsupported; the alternative is a degraded
+  origin-free hold with `healthy()` false. This implements the FAULT behaviour PNU's instruction
+  pointed at, and the decision stays open.
+- The gimbal is not constructed on this aircraft at all: `CAN_D1_PNU_OPTS` is 1. `GIMBAL-001`,
+  `GIMBAL-002`, `GIMBAL-005`, `GIMBAL-006` and `GIMBAL-007` all stay open.
+
+---
+
 ## Documents, 2026-12-06 - the gimbal moves to Pos-Vel, and homing is redesigned (no version bump)
 
 **No firmware change.** No code, parameter, default, MAVLink message or log format is touched;
