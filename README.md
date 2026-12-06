@@ -284,7 +284,32 @@ blocked on measurements only PNU can make.
 
 ## 5. Next Development Plan
 
-### NEXT - step 3f: real gimbal attitude into `0x404`
+### NEXT - the Pos-Vel gimbal migration, `GIMBAL-005a` stages 0-6
+
+PNU decided on **2026-11-24** to run the CubeMars motors in **Pos-Vel mode** instead of MIT, after
+bench testing **from the vendor PC utility** found that MIT needs the torque offset and velocity
+retuned continuously against varying gains or the axis flutters. The mode is written by the PC
+utility and the motor is power-cycled, so there is no runtime switch and **no hybrid**: homing
+cannot run in MIT and flight in Pos-Vel within one power cycle.
+
+Unlike step 3f, most of this is code in this repository. Stages 0-2 carry no Pos-Vel dependency
+and can start now; stage 5 cannot start until the `GIMBAL-006` commissioning answers exist,
+because several of them change its logic rather than only its constants.
+
+| Stage | Content | Blocked on |
+|---|---|---|
+| **0** | Safety fixes that stand alone - the armed path that lets an unhomed mount reach RUN, origin invalidation on feedback loss, unlisted status codes in RUN, sample gating in `homing_stalled()` | nothing |
+| **1** | A gimbal dataflash record carrying torque, which `HTTH` and `HTMS` cannot be tuned without | nothing |
+| **2** | Scripted-feedback mode in the fake gimbal, so the endpoint logic has somewhere honest to run | nothing |
+| **3** | Pos-Vel in RUN - `CAN_Dn_PNU_PVEL`, and the speed-limit field that is currently always 0 | nothing |
+| **4** | The host-side midpoint offset, and relocating the mechanical clamp it invalidates | stage 3 |
+| **5** | Pos-Vel homing - `GIMBAL-002` | **`GIMBAL-006`** |
+| **Docs** | Appendix 1 items 2, 4 and 5 of the CubeMars protocol note | **PNU** |
+
+**Nothing in stages 3-5 may be enabled by default.** `CAN_Dn_PNU_MODE` stays 0, `PNU_HOME` stays
+0 and the proposed `PNU_TL*` torque limits stay 0 until hardware says otherwise.
+
+### BLOCKED - step 3f: real gimbal attitude into `0x404`
 
 It is also what makes `CAN_Dn_PNU_SCHK` bit 2 usable: setting it today refuses every Start and
 terminates every observation, because a constant has no age.
@@ -294,7 +319,9 @@ terminates every observation, because a constant has no age.
 1. **A measured CubeMars feedback trigger, then its rate** - `GIMBAL-001`. If the motors only
    answer commands, `AP_PNUGimbal` needs a keep-alive and **3f's 40 ms budget has to be
    re-derived**.
-2. **Bench-tuned homing, then `CAN_Dn_PNU_HOME=1`** - `GIMBAL-002`.
+2. **A homing sequence that works in Pos-Vel, then bench tuning, then `CAN_Dn_PNU_HOME=1`** -
+   `GIMBAL-002`, rewritten 2026-11-24. The MIT sequence that shipped in 5.1.14 cannot be used
+   in Pos-Vel, so this blocker **grew** rather than shrank.
 3. **Mechanical facts from PNU**: axis stacking order; whether the SAR body axes coincide with the
    inner-axis frame; per-axis rotation sign for `DRLL`/`DPIT`/`DYAW`.
 4. **An agreement with Lumir** on the fixed transform between the SAR reference axes and the
@@ -315,6 +342,19 @@ terminates every observation, because a constant has no age.
   a real ECU's `MODESTS` gated a `TC60` transaction and displayed sensibly across a whole
   ground and flight session, which is inference from plausible values, not a bit-level capture
   checked against the author's definition. The undefined codes are untouched by it.
+- **Commission the Pos-Vel drives** - `GIMBAL-006`. Tune the position, velocity and current loops
+  with the SAR antenna fitted under representative conditions, and establish a verified continuous
+  output torque limit that remains effective while a motor is stalled. **With MIT gone that limit
+  is the only thing bounding contact at a mechanical stop**, and the FC has no readback for it.
+- **Ask CubeMars whether the utility's Overcurrent setting is a continuous limiter or a fault-trip
+  threshold** - `GIMBAL-006` item 2. It costs an email and stage 5 is contingent on the answer: if
+  no separate continuous limiter exists, stop-based homing should not be written at all.
+- **Revise Appendix 1 of `PNUGimbal_CAN_Protocol_Type_CubeMars.md`** - item 2 names MIT mode, item
+  4 makes endpoint detection angle-only, and item 5 specifies a motor zero-set. All three change
+  under the Pos-Vel design, and the document is PNU's.
+- **Decide what holds the payload after an in-flight origin loss** - `GIMBAL-007`. FAULT disables
+  the motors and leaves a heavy payload unsupported; the alternative is a degraded origin-free
+  hold with `healthy()` false. This is a safety decision and it is the one to escalate first.
 - **KGCS/PNU-GCS side:** TC50 must be sent from a sysid `MAV_GCS_SYSID` covers (default 255), and
   both endpoints must use CRC_EXTRA **231** (TC50) and **7** (TM50) - `GCS-002`.
 
