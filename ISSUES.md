@@ -394,7 +394,7 @@ appears to work. It deserves its own review and its own test.
 | **Status** | OPEN. **Blocks `GIMBAL-005a` stage 5.** Commissioning prerequisite, not firmware work |
 | **Component** | vendor PC utility configuration; `AP_PNU_CAN` parameters `TLRL`/`TLPT`/`TLYW` |
 | **Versions** | n/a - the dependency is created by the Pos-Vel decision of 2026-11-24 |
-| **Related** | `GIMBAL-002`, `GIMBAL-005`, `RISK - a PMAX mismatch does not fail`, `GIMBAL-001` (feedback rate) |
+| **Related** | `GIMBAL-002`, `GIMBAL-005`, `GIMBAL-009` (status faults in RUN), `RISK - a PMAX mismatch does not fail`, `GIMBAL-001` (feedback rate) |
 
 **The exposure.** With MIT gone, the only thing bounding sustained contact torque at a mechanical
 stop is a **drive-side output limit set in the PC utility**. There is no documented CAN readback of
@@ -415,7 +415,8 @@ stable gains, not the largest configurable values.
    threshold.** The sec 7 status table lists `0xA` Overcurrent as a *fault code*, which is at
    least consistent with a trip rather than a limit. **Settle this with CubeMars directly.** If
    no separate continuous limiter exists, the torque bound does not exist and stop-based homing
-   should not proceed.
+   should not proceed. **A bench observation of 2026-12-06 is recorded after this list; it does
+   not answer this item.**
 3. **Torque feedback validated as an instrument** - actual versus estimated, units, scaling against
    `PNU_TMAX`, update rate, noise amplitude (which sizes the hysteresis), and behaviour near the
    limit. Clipping or non-monotonicity there makes an 80 percent threshold unreachable or early.
@@ -426,6 +427,46 @@ stable gains, not the largest configurable values.
    after a homing abort, when the FC stops transmitting while an axis is pressed on a stop** -
    `allow_transmit()` returns false in FAULT once the disable has gone out, so the FC goes silent
    in exactly that situation.
+
+**Bench observation, 2026-12-06 (PNU). This is the record for item 2, which stays OPEN.**
+Vendor PC utility, one motor on a 24 V bench supply. The Overcurrent setting was `0.2`. External
+torque was applied to the output by hand. The motor continued to operate and did not visibly shut
+down.
+
+**Four distinct quantities, which must not be conflated:**
+
+| Quantity | Value | How obtained |
+|---|---|---|
+| DC bus current | up to about 0.7 A | read from the 24 V supply display |
+| External applied torque | estimated up to about 5 N.m | **uninstrumented** - an operator estimate of hand effort, not a measured motor output torque |
+| Motor phase current / Iq | **unknown** | not measured, and **not derivable** from the bus reading |
+| Motor status code | **unknown** | the PC utility does not display the status feedback at all |
+
+**No ratio between the `0.2` setting and the 0.7 A reading may be inferred, in either direction.**
+Bus current is not phase current and is not Iq.
+
+**What this does not establish.** It does not show whether `0xA` Overcurrent was raised, so nothing
+here supports a claim that an overcurrent fault occurred, or that a fault was raised and ignored by
+the drive. It does not establish what the `0.2` setting is: a continuous current limiter, a
+fault-trip threshold, a normalised value or some other internal parameter all remain open.
+**The actual protection behaviour is unverified and item 2 is not closed.**
+
+**What it is evidence of.** Under one uninstrumented hand-loading condition the drive continued to
+operate. That is a single observation of external behaviour. It is not a verified current bound and
+not a verified torque bound, and it does not weaken anything in "The exposure" above.
+
+**`PNU_HCMAX` is not a substitute for the bound this issue is asking for.** It is a
+contact-duration backstop that limits **what the FC commands, not what the drive does** - see
+`GIMBAL-002`. Shortening it reduces exposure time; it cannot establish a torque or current limit.
+
+**Evidence capture requirement for any repeat.** The status code is observable over CAN but not in
+the utility, so the FC must be attached and logging. **`LOG_DISARMED` defaults to `0`** in this
+firmware (`AP_Logger.cpp:117`, no board or PNU override), and homing and bench work happen
+disarmed - so with shipped defaults **no log exists at all** and neither `GIMB` rows nor `MSG`
+records are produced. Set **`LOG_DISARMED = 1`** for bench work specifically: `2` is disabled on a
+USB connection, and `3` discards the log on the next boot if the vehicle never arms. See
+`GIMBAL-009` for what the two log streams do and do not capture, and for why the status code
+matters beyond measurement.
 
 **The conflict, named explicitly. It is not a control conflict.** The output limit is a ceiling,
 not a demand: in normal ground operation the drive is unsaturated, so a high ceiling costs nothing,
@@ -657,6 +698,121 @@ S0-11, so that ordering constraint is discharged** and this issue can be taken o
 arming interlock and the `MAINTENANCE` latch both have to keep working whichever is chosen,
 and a clear that can be issued in flight needs the same scrutiny `GIMBAL-007` gave to
 re-homing in flight.
+
+## GIMBAL-009 - one non-enabled status frame in RUN disables the mount for the rest of the boot
+
+| | |
+|---|---|
+| **Status** | OPEN. **Policy decision required before any code change.** No firmware change is proposed here |
+| **Component** | `AP_PNUGimbal_Backend::run_state_machine()` RUN branch; `AP_PNUGimbal_CubeMars::status_is_fault()`, `status_str()` |
+| **Versions** | behaviour present since V5.1.28 (`47de7290b2`), which made every non-`0x1` status fault deliberately; origin invalidation added by `b25ad80c2a` |
+| **Related** | `GIMBAL-006` (the unverified torque bound), `GIMBAL-007` (origin invalidation on disable), `GIMBAL-008` (FAULT cannot be cleared), `GIMBAL-001` (feedback rate) |
+
+### Confirmed firmware behaviour - read from source, not inferred
+
+`D0[7:4]` is a 4-bit **enumeration**, not a bitfield. `0x1` enabled and `0xA` overcurrent are
+mutually exclusive values of one field, so **there is no "enabled, with a fault bit also set" state
+for the FC to observe or tolerate.** `status_str()` defines `0x0` disabled, `0x1` enabled, `0x8`
+overvoltage, `0x9` undervoltage, `0xA` overcurrent, `0xB` MOS overtemp, `0xC` winding overtemp,
+`0xD` comms loss, `0xE` overload.
+
+In the RUN branch of `run_state_machine()`:
+
+```cpp
+if (!status_is_enabled(_axis[axis].feedback.status)) {
+    report_axis_fault(axis, status_is_fault(...) ? "fault reported" : "not enabled");
+```
+
+There is **no debounce and no counter**. A **single feedback frame** carrying any value other than
+`0x1` takes the mount to FAULT. FAULT queues a **disable for all axes** and, since `b25ad80c2a`,
+calls `invalidate_origin()` - so the origin is discarded and `_homed_this_boot` is cleared. Per
+`GIMBAL-008` there is **no production fault-clear interface**, so the mount stays down until a
+reboot. **The chain** from a reported fault through FAULT, disable and origin loss was verified on
+real firmware by SITL case `S0-11`. **The absence of any debounce** is established by reading the
+source, not by that test, which injected a persistent status rather than a single frame.
+
+This behaviour was a deliberate fix, not an oversight: a motor reporting a code this driver has no
+model for is not known to be holding the payload, and the previous behaviour flew on through it.
+
+### Unverified - real motor fault semantics
+
+Nothing below is known, and none of it can be read from the vendor PC utility, which does not
+display the status feedback:
+
+1. Whether the drive **latches** a fault code or reports it only while the condition persists. A
+   latched code makes any debounce useless; a momentary one makes it meaningful.
+2. Whether the drive **continues to produce torque** while reporting a non-`0x1` code, or has
+   already shut its output down. This decides whether "keep commanding it" is even a real option.
+3. Whether a transient code occurs at all in normal operation, and under what loading.
+4. Whether the seven fault codes warrant one policy. `0xD` comms loss and `0x0` disabled are not
+   the same event as `0xA`; `0xB` and `0xC` overtemperature are conditions where continuing is
+   actively harmful. A single `status_is_fault()` verdict for all of them is probably wrong, and
+   probably wrong in both directions.
+
+**This is coupled to `GIMBAL-006`.** The current behaviour was tolerable while the drive was
+assumed to limit its own output. `GIMBAL-006` item 2 is unverified, so the exposure cannot even be
+sized yet.
+
+### Future policy alternatives - none selected
+
+| | Policy | Status |
+|---|---|---|
+| **A** | **Immediate all-axis FAULT, disable and origin invalidation on any non-`0x1` status.** The current shipped behaviour | **In force. Remains in force until this issue is resolved** |
+| **B** | **Per-status-code classification.** Distinct handling per code - for example treating `0xB`/`0xC` overtemperature as immediate and some others as tolerable for a bounded window | **Not selected. Requires 1-4 above** |
+| **C** | **Degraded payload holding.** Continuing to command some axes rather than dropping all three, reviewed jointly with `GIMBAL-007` because holding without a valid origin is a different hazard from holding with one | **Not selected. Requires 1-4 above and a joint `GIMBAL-007` review** |
+
+**B and C must not be selected without hardware evidence**, and **no debounce, filter or tolerance
+window may be introduced** before 1-4 are answered. A window chosen without knowing whether codes
+latch, and whether torque continues, would be a guess at safety-critical logic.
+
+**Sequencing.** The fault semantics and the payload-holding policy must be understood **before**
+this behaviour is exercised in flight, not after. Evidence for 1-4 is to be gathered on the bench,
+with the FC attached and logging, alongside the `GIMBAL-006` commissioning measurements. Flight
+exposure is not a means of collecting it.
+
+### What the existing logs do and do not capture
+
+No code change is needed to start gathering bench evidence, but the two streams are not equivalent
+and neither is sufficient alone.
+
+**`GIMB` is a periodic snapshot, not an event record.** `log_feedback()` fires on
+`tick % AP_PNUGIMBAL_LOG_DIVISOR` - divisor 2, so about 45 Hz against the roughly 90 Hz achieved
+loop - and it logs `_axis[axis].feedback.status`, **the latest stored value**. A frame arriving
+between two log ticks is overwritten by the next frame and its status is never sampled, so
+**`GIMB` can miss a short-lived status code entirely.** How often depends on the real feedback
+rate, which is itself open (`GIMBAL-001`). `FCnt` deltas reveal that frames were skipped but not
+what they carried. `GIMB` rows use the non-critical `Write()` and are dropped silently when the
+buffer is full. `GIMB` is not gated on state, so it does keep logging through FAULT, and it is the
+only stream carrying `Trq`, `Pos` and `St` context.
+
+**`MSG` is the event record.** `report_status_change()` compares against the **previous frame**,
+not the previous log row, and is deliberately unrate-limited, so every transition is emitted -
+including a single-frame one that `GIMB` would miss - at `MAV_SEVERITY_CRITICAL` for anything above
+`0x1`. `set_state()` is edge-triggered the same way, so the RUN to FAULT transition and
+`report_axis_fault()`'s reason string are emitted too. These reach DataFlash as `MSG` records,
+which **request** a critical write (`WriteCriticalBlock`, `LogFile.cpp:369`).
+
+**A critical write is prioritised, not guaranteed.** `is_critical` only grants access to a reserved
+portion of the write buffer; if `space < size` the record is **still dropped** and counted in
+`_dropped` (`AP_Logger_File.cpp:480`). The write also lands in a RAM ring buffer that the IO thread
+flushes later, so unflushed records are lost on power removal. **Do not treat `MSG` as a guarantee
+that every event was recorded.**
+
+**Both streams require an open log, and there is none by default while disarmed.**
+`LOG_DISARMED` defaults to `0` (`AP_Logger.cpp:117`) and nothing in this firmware overrides it for
+CubeOrangePlus. Homing and bench work happen disarmed. **Set `LOG_DISARMED = 1` for bench work.**
+Not `2`, which is disabled whenever USB is connected - the normal bench condition. Not `3`, which
+discards the log on the next boot if the vehicle never arms.
+
+**Even with disarmed logging enabled, early events can be missing.** The DataFlash logger opens
+some seconds into boot, after `AP_PNUGimbal` has already initialised, so status changes and
+statustexts emitted during startup may appear on a connected GCS and not in the log file. This is
+the same limitation recorded against `GIMBAL-005a` stage 4 check M14.
+
+**Recommended evidence set.** Where practical, capture `GIMB`, `MSG` and a **raw CAN trace**
+together on the same run. `GIMB` gives torque and position context, `MSG` gives the transition
+instants, and only the raw bus trace shows every feedback frame - which is the only way to
+establish whether a code latched or flickered, and the only stream not subject to log-buffer loss.
 
 ## SAR-001 - `0x404` carries no measured attitude
 
