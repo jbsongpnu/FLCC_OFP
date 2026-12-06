@@ -28,7 +28,8 @@ in 0x400-0x7FF, so each process filters in the kernel for its own frames.
     Tools/pnu/sitl_can/fake_gimbal.py --interface vcan0
 
 Console commands on stdin: status, axes, fault AXIS CODE, clear [AXIS], temp AXIS D M,
-pos AXIS DEG, travel AXIS LOW HIGH, stiffness X, fb per-command|periodic N|off,
+pos AXIS DEG, travel AXIS LOW HIGH, stiffness X, stall-torque NM,
+fb per-command|periodic N|off,
 silent, resume, help, quit.  SIGUSR1 toggles silence, for scripted tests.
 
 AP_FLAKE8_CLEAN
@@ -50,7 +51,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import gimbal_frames as icd                                     # noqa: E402
 from gimbal_model import (GimbalModel, DEFAULT_MOTOR_IDS, DEFAULT_TRAVEL_DEG,     # noqa: E402
-                          DEFAULT_STOP_STIFFNESS)
+                          DEFAULT_STOP_STIFFNESS, DEFAULT_STALL_TORQUE_NM)
 
 CAN_EFF_FLAG = 0x80000000
 CAN_RTR_FLAG = 0x40000000
@@ -68,6 +69,7 @@ class FakeGimbal(object):
                  motor_ids=DEFAULT_MOTOR_IDS,
                  travel_deg=DEFAULT_TRAVEL_DEG, limits=None,
                  stop_stiffness=DEFAULT_STOP_STIFFNESS,
+                 stall_torque_nm=DEFAULT_STALL_TORQUE_NM,
                  fb_mode='per-command', fb_rate=0.0, verbose=False):
         self.interface = interface
         self.verbose = verbose
@@ -80,7 +82,8 @@ class FakeGimbal(object):
         # than guessing - that is a configuration fault worth seeing in SITL.
         self.mode = mode
         self.master_id = master_id
-        self.model = GimbalModel(motor_ids, travel_deg, limits, stop_stiffness)
+        self.model = GimbalModel(motor_ids, travel_deg, limits, stop_stiffness,
+                                 stall_torque_nm)
 
         self.fb_mode = fb_mode
         self.fb_rate = fb_rate
@@ -277,6 +280,8 @@ class FakeGimbal(object):
             self.set_travel(args)
         elif cmd == 'stiffness':
             self.set_stiffness(args)
+        elif cmd in ('stall-torque', 'stall'):
+            self.set_stall_torque(args)
         elif cmd == 'fb':
             self.set_fb_mode(args)
         elif cmd in ('silent', 'quiet'):
@@ -290,6 +295,7 @@ class FakeGimbal(object):
         elif cmd == 'help':
             self.log('status | axes | fault AXIS CODE | clear [AXIS] | temp AXIS D M | '
                      'pos AXIS DEG | travel AXIS LOW HIGH | stiffness X | '
+                     'stall-torque NM | '
                      'fb per-command|periodic N|off | silent | resume | quit')
         else:
             self.log('unknown command "%s", try help' % cmd)
@@ -343,6 +349,17 @@ class FakeGimbal(object):
         axis.vel_rads = 0.0
         self.log('%s moved to mech %+.2f deg (reports %+.2f deg)'
                  % (axis.name, math.degrees(axis.pos_rad), math.degrees(axis.reported_rad())))
+
+    def set_stall_torque(self, args):
+        if not args:
+            self.log('usage: stall-torque NM')
+            return
+        value = float(args[0])
+        for axis in self.model.axes:
+            axis.stall_torque_nm = value
+        self.log('non-MIT stall torque now %.4f Nm on every axis - a SIMULATOR '
+                 'ABSTRACTION, not a drive model.  It is NOT the drive output limit and '
+                 'NOT TMAX; see GIMBAL-006' % value)
 
     def set_travel(self, args):
         '''move the mechanical stops - the way to make homing fail on purpose'''
@@ -467,6 +484,9 @@ def main():
                         help='mechanical stops in degrees, "30,30,20" or "-30:30,..."')
     parser.add_argument('--stop-stiffness', type=float, default=DEFAULT_STOP_STIFFNESS,
                         help='Nm/rad at the hard stops; a TEST KNOB, nobody has measured this mount')
+    parser.add_argument('--stall-torque', type=float, default=DEFAULT_STALL_TORQUE_NM,
+                        help='Nm a non-MIT axis reports on a stop; a TEST KNOB, not TMAX '
+                             'and not the drive output limit - see GIMBAL-006')
     parser.add_argument('--fb-mode', default='per-command',
                         choices=('per-command', 'periodic', 'off'),
                         help='what triggers a feedback frame - UNSPECIFIED by the manual')
@@ -486,8 +506,9 @@ def main():
 
     gimbal = FakeGimbal(args.interface, mode=modes[args.mode], master_id=args.master_id,
                         motor_ids=motor_ids, travel_deg=args.travel, limits=limits,
-                        stop_stiffness=args.stop_stiffness, fb_mode=args.fb_mode,
-                        fb_rate=args.fb_rate, verbose=args.verbose)
+                        stop_stiffness=args.stop_stiffness,
+                        stall_torque_nm=args.stall_torque,
+                        fb_mode=args.fb_mode, fb_rate=args.fb_rate, verbose=args.verbose)
 
     signal.signal(signal.SIGUSR1, lambda *_: gimbal.set_silent(not gimbal.silent))
     signal.signal(signal.SIGTERM, lambda *_: setattr(gimbal, 'running', False))

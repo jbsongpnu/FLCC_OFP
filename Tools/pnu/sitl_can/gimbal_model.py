@@ -67,13 +67,31 @@ DEFAULT_MOTOR_IDS = (3, 2, 1)
 # quarter of a degree of deflection - visible, and half of PNU_HRTOL's default.
 DEFAULT_STOP_STIFFNESS = 20.0
 
+# N.m reported by a NON-MIT axis leaning on a stop.  In MIT the fake can derive the stall
+# torque from the command, because the host sets kd and v and sec 4.3 gives the law.  In
+# position/velocity and velocity modes it cannot: sec 5 says the cascaded loops' torque is
+# not host-visible at all, so there is nothing in the frame to derive it from.
+#
+# This value is therefore A SIMULATOR ABSTRACTION, not a model of a CubeMars drive.  It is
+# NOT the drive's output limit, NOT TMAX and NOT a measurement of anything - see GIMBAL-006,
+# where the real limit is a commissioning value the FC has no readback for.  Nothing
+# observed here is evidence about what a real motor produces at a stop.
+#
+# The default is chosen to sit near the MIT path's 0.087 N.m at the shipped homing
+# defaults, so that changing CAN_Dn_PNU_MODE does not silently change how hard the fake
+# leans on its stops.  Set it deliberately when testing a torque threshold,
+# or script the torque directly and freeze the axis.
+DEFAULT_STALL_TORQUE_NM = 0.1
+
 
 class Axis(object):
-    def __init__(self, name, motor_id, travel_deg, limits, stop_stiffness):
+    def __init__(self, name, motor_id, travel_deg, limits, stop_stiffness,
+                 stall_torque_nm=DEFAULT_STALL_TORQUE_NM):
         self.name = name
         self.motor_id = motor_id
         self.limits = limits
         self.stop_stiffness = stop_stiffness
+        self.stall_torque_nm = stall_torque_nm
 
         if isinstance(travel_deg, tuple):
             low_deg, high_deg = travel_deg
@@ -166,11 +184,12 @@ class Axis(object):
             v_limit = abs(v_limit)
             v_target = math.copysign(min(abs(err) * 10.0, v_limit), err) if err else 0.0
             # The cascaded loop's torque is not host-visible at all (sec 5), so there is
-            # no tau to report beyond what the stop needs.  t_max is the honest bound.
-            return v_target, self.limits.t_max
+            # nothing in the frame to derive tau from.  The knob is the honest answer; see
+            # DEFAULT_STALL_TORQUE_NM for why it is NOT t_max.
+            return v_target, self.stall_torque_nm
 
         if kind == 'vel':
-            return self.cmd[1], self.limits.t_max
+            return self.cmd[1], self.stall_torque_nm
 
         return 0.0, 0.0
 
@@ -214,10 +233,27 @@ class Axis(object):
                              self.limits.t_max)
 
     def impedance_torque(self):
-        if self.cmd is None or self.cmd[0] != 'mit':
-            # sec 5 and sec 6 : the cascaded loops' torque is not host-visible at all,
-            # so there is nothing honest to report beyond the configured bound
-            return self.limits.t_max if self.cmd is not None else 0.0
+        if self.cmd is None:
+            return 0.0
+        if self.cmd[0] != 'mit':
+            # sec 5 and sec 6 : the cascaded loops' torque is not host-visible, so the
+            # shape is all the fake can honestly offer - near zero running free, the stall
+            # knob once the axis is held against something.
+            #
+            # THIS USED TO RETURN t_max, AND THAT WAS A TRAP.  t_max is the ENCODING range,
+            # the very number GIMBAL-006 says a torque threshold must never be derived
+            # from - so an 80% threshold would have been satisfied on the first tick of
+            # every approach, before the axis had touched anything, and a Pos-Vel homing
+            # run would have gone green while testing nothing at all.
+            #
+            # The step to the knob is deliberate and has NO time constant: the real drive's
+            # velocity-loop integral winds up over a time nobody has measured, so HTMS
+            # cannot be tuned here.  Freeze the axis and script the ramp for that.
+            #
+            # This is a SIMULATOR ABSTRACTION, not a cascade model.  There is no position
+            # loop, no velocity PI and no integrator in this file, and a run against it is
+            # evidence about the FC's logic only - never about drive behaviour.
+            return self.stall_torque_nm if self.at_stop is not None else 0.0
         _, p_des, v_des, kp, kd, t_ff = self.cmd
         return kp * (p_des - self.reported_rad()) + kd * (v_des - self.vel_rads) + t_ff
 
@@ -241,12 +277,13 @@ class Axis(object):
 
 class GimbalModel(object):
     def __init__(self, motor_ids=DEFAULT_MOTOR_IDS, travel_deg=DEFAULT_TRAVEL_DEG,
-                 limits=None, stop_stiffness=DEFAULT_STOP_STIFFNESS):
+                 limits=None, stop_stiffness=DEFAULT_STOP_STIFFNESS,
+                 stall_torque_nm=DEFAULT_STALL_TORQUE_NM):
         self.limits = limits or icd.Limits()
         self.axes = []
         for i, name in enumerate(AXIS_NAMES):
             self.axes.append(Axis(name, motor_ids[i], travel_deg[i],
-                                  self.limits, stop_stiffness))
+                                  self.limits, stop_stiffness, stall_torque_nm))
         self.by_motor_id = {axis.motor_id: axis for axis in self.axes}
 
     def axis_by_name(self, name):

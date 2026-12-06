@@ -31,7 +31,7 @@ extended, the gimbal is 11-bit standard below `0x300`, the SAR is 11-bit standar
 | `test_pmu_model.py` | 17 tests: the RPM ladder, and every field at the offset `AP_PMUCAN` reads |
 | `test_fake_pmu.py` | 40 tests: RTR dispatch, command decode, the silent trigger, takeoff detection, and the ECU V2.0 payloads decoded back to the ICD's stated values |
 | `test_fake_sar.py` | 29 tests: heartbeat framing, command responses, the navigation bundle, and the ids checked against both the ICD and `AP_PNUSAR.h` |
-| `test_fake_gimbal.py` | 23 tests: the codec against the manual's own vectors, the model, the stops |
+| `test_fake_gimbal.py` | 25 tests: the codec against the manual's own vectors, the model, the stops, scripted feedback |
 | `test_mav_tap.py` | 10 tests: MAVLink2 framing, and TM50 read in wire order |
 
 There is no `sar_model.py`. In 3b the device has almost no behaviour - it beats once a
@@ -347,6 +347,7 @@ before trusting any rate seen here.
 | `pos AXIS DEG` | teleport an axis, to start a run from somewhere awkward |
 | `travel AXIS LOW HIGH` | **move the mechanical stops at runtime** - the way to make homing fail on purpose |
 | `stiffness X` | stop stiffness in Nm/rad across all axes |
+| `stall-torque NM` | what a **non-MIT** axis reports while leaning on a stop. A test knob, not `TMAX` and not the drive's output limit |
 | `fb per-command\|periodic N\|off` | change the feedback trigger without restarting |
 | `silent` / `resume` | stop and resume feedback entirely - every axis should go stale |
 | `quit` | exit |
@@ -374,6 +375,19 @@ would make homing look easier in SITL than it will be on the bench and would lea
 `PNU_HRTOL` untested. The default produces about a quarter of a degree at the homing
 defaults - half of `PNU_HRTOL`. **It is a knob, not a measurement**: nobody has measured
 this mount. Lower it until homing fails; that is the useful experiment.
+
+**A non-MIT axis has no torque the fake can derive, and what it reports is a simulator
+abstraction rather than a CubeMars drive model.** Sec 5 says the cascaded loops' torque is
+not host-visible, so there is nothing in the frame to compute it from - and there is no
+position loop, no velocity PI and no integrator anywhere in `gimbal_model.py`. This used
+to report `TMAX` - the **encoding limit**, which is exactly the number `GIMBAL-006` says a
+torque threshold must never be derived from. An 80 percent condition would have been
+satisfied on the first tick of every approach, before the axis had touched anything, and a
+Pos-Vel homing run would have gone green while testing nothing. It now reports near zero
+running free and the `stall-torque` knob once it is held against something. That step has
+**no time constant**, because the real drive's integral wind-up takes a time nobody has
+measured: `HTMS` cannot be tuned from this, and a ramp has to be scripted. **A run against
+this fake is evidence about the FC's logic only, never about drive behaviour.**
 
 ## All three at once - `run_all3.sh`
 

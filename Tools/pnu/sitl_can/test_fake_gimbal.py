@@ -29,7 +29,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import gimbal_frames as icd                                                 # noqa: E402
 from fake_gimbal import FakeGimbal, CAN_FRAME_FMT, CAN_RTR_FLAG             # noqa: E402
-from gimbal_model import GimbalModel, DEFAULT_MOTOR_IDS                     # noqa: E402
+from gimbal_model import (GimbalModel, DEFAULT_MOTOR_IDS,                   # noqa: E402
+                          DEFAULT_STALL_TORQUE_NM)
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                          '..', '..', '..'))
@@ -351,6 +352,46 @@ def test_the_encoder_zero_is_meaningless_until_it_is_set():
 # ---------------------------------------------------------------------------
 # agreement with the firmware and with the protocol document
 # ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# the torque a non-MIT axis reports
+# ---------------------------------------------------------------------------
+
+def posvel_drive(axis, target_deg, v_limit_degs, seconds, dt=0.01):
+    """drive one axis with a position/velocity command"""
+    axis.cmd = ('posvel', math.radians(target_deg), math.radians(v_limit_degs))
+    for _ in range(int(seconds / dt)):
+        axis.step(dt)
+
+
+def test_a_non_mit_axis_does_not_report_the_encoding_limit():
+    """The regression test for a false green.
+
+    This used to return limits.t_max for every non-MIT command.  t_max is the ENCODING
+    range - the number GIMBAL-006 says a torque threshold must never be derived from - so
+    a torque-corroborated endpoint would have confirmed on the first tick of every
+    approach, before the axis had touched anything, and a Pos-Vel homing run would have
+    gone green while testing nothing.
+    """
+    roll = GimbalModel().axes[0]                            # stops at +/-30 deg
+
+    posvel_drive(roll, 60.0, 20.0, 0.01)                    # one step, running free
+    assert roll.at_stop is None
+    assert near(roll.torque_nm, 0.0, 1e-9), 'a free-running axis reports no torque'
+
+    posvel_drive(roll, 60.0, 20.0, 5.0)                     # now leaning on the stop
+    assert roll.at_stop == 'high'
+    assert near(roll.torque_nm, DEFAULT_STALL_TORQUE_NM, 1e-9)
+    assert roll.torque_nm < LIMITS.t_max, \
+        'reporting TMAX satisfies any threshold derived from it, on the first tick'
+
+
+def test_the_stall_torque_knob_sets_what_a_non_mit_stop_reports():
+    roll = GimbalModel(stall_torque_nm=2.5).axes[0]
+    posvel_drive(roll, 60.0, 20.0, 5.0)
+    assert roll.at_stop == 'high'
+    assert near(roll.torque_nm, 2.5, 1e-9)
+
 
 def test_the_dlcs_and_universal_bytes_match_the_firmware_header():
     source = open(CUBEMARS_HEADER, encoding='utf-8').read()
