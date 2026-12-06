@@ -105,6 +105,7 @@ void AP_PNUGimbal_Backend::homing_set_phase(HomingPhase phase)
     // stationary does not immediately read as an endpoint
     _stall_ref_angle_rad = _phase_start_angle_rad;
     _stall_ref_ms = _phase_entered_ms;
+    _stall_last_fb_cnt = _axis[_homing_axis].feedback.frame_cnt;
 }
 
 bool AP_PNUGimbal_Backend::homing_phase_elapsed(uint32_t limit_ms) const
@@ -115,9 +116,26 @@ bool AP_PNUGimbal_Backend::homing_phase_elapsed(uint32_t limit_ms) const
 // Angle-only stall detection, per Appendix 1 item 4.  The axis counts as stopped when it
 // has moved less than CAN_Dn_PNU_HDLT in CAN_Dn_PNU_HSTL milliseconds while motion was
 // being commanded.  Any movement beyond the threshold re-arms the window.
+//
+// ONE FEEDBACK FRAME IS ONE OBSERVATION.  This is called from the driver tick, which runs
+// faster than the motors report - and how much faster nobody knows, because the manual never
+// says what triggers a feedback frame at all (GIMBAL-001).  Re-reading a sample that has
+// already been judged looks exactly like "the angle has not changed", so counting ticks
+// rather than frames biases the detector toward declaring a stall that has not happened.
+// During a sweep a false stall is a false ENDPOINT, and a false endpoint lands in Theta_CW
+// or Theta_CCW and from there in the zero the whole mount is measured against.
 bool AP_PNUGimbal_Backend::homing_stalled(void)
 {
-    const float angle_rad = _axis[_homing_axis].feedback.position_rad;
+    const AxisState &state = _axis[_homing_axis];
+
+    if (state.feedback.frame_cnt == _stall_last_fb_cnt) {
+        // No new evidence this tick.  That is not a finding of "not stalled" - the dwell
+        // keeps running and the question simply waits for the next frame.
+        return false;
+    }
+    _stall_last_fb_cnt = state.feedback.frame_cnt;
+
+    const float angle_rad = state.feedback.position_rad;
     const uint32_t now_ms = AP_HAL::millis();
 
     if (fabsf(angle_rad - _stall_ref_angle_rad) > _homing_stall_delta_rad) {

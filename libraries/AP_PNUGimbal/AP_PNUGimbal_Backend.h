@@ -277,6 +277,7 @@ private:
     float _phase_start_angle_rad = 0.0f; // angle on entering the phase, for backoff
     float _stall_ref_angle_rad = 0.0f;   // stall detector reference
     uint32_t _stall_ref_ms = 0;
+    uint32_t _stall_last_fb_cnt = 0;     // the frame the detector last judged on
     float _theta_first_rad = 0.0f;       // first approach, awaiting its reconfirm
     float _theta_cw_rad = 0.0f;
     float _theta_ccw_rad = 0.0f;
