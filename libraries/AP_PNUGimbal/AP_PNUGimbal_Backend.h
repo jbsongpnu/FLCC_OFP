@@ -259,6 +259,7 @@ private:
     void advance_commanded(void);
     void seed_commanded_from_feedback(void);
     void check_feedback_timeout(void);
+    void invalidate_origin(const char *reason);
     bool all_axes_enabled(void) const;
     void report_rejected_target(uint8_t axis);
 
@@ -269,7 +270,7 @@ private:
     // HOMING.  All angles are in the pre-zero encoder frame, which is relative to wherever
     // the mount powered up - that is the whole reason this sequence exists.
     bool _homing_enabled = false;        // CAN_Dn_PNU_HOME
-    bool _homed_this_boot = false;       // the zero survives a disable, only a power cycle loses it
+    bool _homed_this_boot = false;       // cleared by invalidate_origin() - see GIMBAL-007
     HomingPhase _homing_phase = HomingPhase::SEEK_CW;
     uint8_t _homing_axis = 0;
     uint32_t _phase_entered_ms = 0;

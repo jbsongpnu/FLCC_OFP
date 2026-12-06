@@ -253,33 +253,37 @@ void AP_PNUGimbal_Backend::run_state_machine(void)
             }
         }
         if (all_axes_enabled()) {
-            // HOMING is needed once per POWER CYCLE, not once per INIT.  The encoder zero
-            // lives in the drive and survives a disable/enable - only removing power loses
-            // it - so a second INIT after a fault has been cleared is still working in the
-            // frame the first homing established.  Re-running the endpoint search then
-            // would drive the payload into its stops for no reason.
+            // HOMING is needed once per ORIGIN, not once per INIT.  A second INIT after a
+            // cleared fault is still working in the frame the first homing established, so
+            // re-running the endpoint search would drive the payload into its stops for no
+            // reason.  _homed_this_boot carries that, and invalidate_origin() is the only
+            // thing that takes it away again.
             //
-            // And it must never run while armed.  Normally that cannot happen, because
-            // healthy() is false outside RUN so the vehicle cannot be armed before homing
-            // finishes - but ARMING_SKIPCHK bit 16 lets an operator arm anyway, and a
-            // fault cleared in flight would otherwise re-enter HOMING mid-air.
+            // ARMED AND UNHOMED HAS NO SAFE ANSWER, so it faults.  healthy() is false
+            // outside RUN, so the vehicle cannot normally be armed before homing finishes -
+            // but ARMING_SKIPCHK bit 16 lets an operator arm anyway, and a fault cleared in
+            // flight then arrives here with the aircraft airborne.  Homing must not start
+            // mid-air.  Falling through to ALIGN instead is worse than faulting and was the
+            // behaviour until this was fixed: the mount would reach RUN with its limits
+            // relative to wherever the drive's encoder happened to sit, the mechanical
+            // clamp protecting nothing, and healthy() reporting that all was well.
             const bool armed = hal.util->get_soft_armed();
-            if (_homing_enabled && !_homed_this_boot && !armed) {
-                set_state(State::HOMING, "all axes enabled");
-            } else if (_homing_enabled && armed) {
-                GCS_SEND_TEXT(MAV_SEVERITY_WARNING,
-                              "PNUGimbal: homing skipped, vehicle is armed");
-                set_state(State::ALIGN, "armed, homing skipped");
-            } else if (_homing_enabled) {
-                set_state(State::ALIGN, "already homed this boot");
-            } else {
+            if (!_homing_enabled) {
                 // CAN_Dn_PNU_HOME is 0, so the zero is wherever the mount powered up -
-                // the encoder is relative and its zero is assumed not to persist.  The
-                // mechanical clamp therefore protects nothing and the zero has to be set
-                // by hand.  Said once per boot rather than left to be discovered.
+                // the encoder is relative and its zero does not persist.  The mechanical
+                // clamp therefore protects nothing and the zero has to be set by hand.
+                // Said once per boot rather than left to be discovered.
                 GCS_SEND_TEXT(MAV_SEVERITY_WARNING,
                               "PNUGimbal: PNU_HOME=0, zero not found - limits are relative");
                 set_state(State::ALIGN, "all axes enabled, homing skipped");
+            } else if (_homed_this_boot) {
+                set_state(State::ALIGN, "already homed this boot");
+            } else if (armed) {
+                GCS_SEND_TEXT(MAV_SEVERITY_CRITICAL,
+                              "PNUGimbal: armed and not homed - mount refused");
+                set_state(State::FAULT, "armed and not homed");
+            } else {
+                set_state(State::HOMING, "all axes enabled");
             }
             return;
         }
@@ -515,7 +519,33 @@ void AP_PNUGimbal_Backend::check_feedback_timeout(void)
             GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "PNUGimbal: %s feedback lost after %u frames",
                           axis_name(axis), (unsigned)state.feedback.frame_cnt);
         }
+
+        invalidate_origin("feedback lost");
     }
+}
+
+// THE ORIGIN IS GONE WHENEVER AN AXIS STOPS REPORTING, and that is deliberately pessimistic.
+//
+// PNU confirmed on 2026-11-24 that the motor's zero reference has to be established again
+// after startup: a motor reboot loses it, just as an FC reboot loses everything the FC holds.
+// The FC cannot tell those apart from a dropped connector.  A power-on cycle takes far longer
+// than AP_PNUGIMBAL_FB_TIMEOUT_MS so a reboot always surfaces here - but sec 1 says motors are
+// ENABLED at power-up, so a rebooted drive then reports 0x1 exactly like one that never
+// stopped, and comparing the recovered angle against the previous one settles nothing either:
+// a discontinuity is evidence of loss, its absence is NOT evidence of validity - GIMBAL-007.
+//
+// So every feedback loss invalidates.  The cost is real and is accepted: a gap longer than the
+// timeout ends gimbal stabilisation for the rest of that flight, because homing must never
+// restart in the air.  A bogus origin under a heavy payload is the worse of the two.
+void AP_PNUGimbal_Backend::invalidate_origin(const char *reason)
+{
+    if (!_homed_this_boot) {
+        return;
+    }
+    _homed_this_boot = false;
+
+    GCS_SEND_TEXT(MAV_SEVERITY_CRITICAL, "PNUGimbal: origin lost (%s), homing required",
+                  reason);
 }
 
 // ---------------------------------------------------------------------------
