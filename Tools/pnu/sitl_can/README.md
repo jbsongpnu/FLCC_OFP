@@ -423,7 +423,13 @@ this fake is evidence about the FC's logic only, never about drive behaviour.**
 Tools/pnu/sitl_can/run_all3.sh                      # holds until Ctrl-C
 Tools/pnu/sitl_can/run_all3.sh --duration 60        # unattended
 Tools/pnu/sitl_can/run_all3.sh --gimbal-home        # with the Appendix 1 sequence
+Tools/pnu/sitl_can/run_all3.sh --gimbal-mode posvel # CAN_D1_PNU_MODE and the fake together
 ```
+
+`--gimbal-mode` sets `CAN_D1_PNU_MODE` **and** the fake's `--mode` from one place, because
+the two must agree: the fake drops every frame whose mode bits do not match the configured
+mode, so a mismatch looks exactly like a dead motor. An unknown name stops the run rather
+than falling back to MIT on one side of the bus and not the other.
 
 It creates `vcan0` if it is missing, starts the three fakes, then SITL, then holds.
 Everything it produces goes to `--out`, default `/tmp/pnu_all3`:

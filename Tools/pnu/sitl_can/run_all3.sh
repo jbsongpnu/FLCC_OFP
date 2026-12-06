@@ -30,6 +30,7 @@ IFACE=vcan0
 OUT=/tmp/pnu_all3
 OPTS=7
 GIMBAL_HOME=0
+GIMBAL_MODE=mit
 FB_MODE=periodic
 FB_RATE=50
 HOME_LOC=35.2345,129.0789,10,0
@@ -56,6 +57,10 @@ Starts the three fakes on one vcan0, then SITL, then holds until Ctrl-C.
                     Its *.log are replaced on every run; pass a new one to keep a run
   --opts N          CAN_D1_PNU_OPTS (default 7 = PMU + gimbal + SAR)
   --gimbal-home     CAN_D1_PNU_HOME 1, run the Appendix 1 homing sequence (~40 s)
+  --gimbal-mode M   mit|posvel|vel (default mit).  Sets CAN_D1_PNU_MODE *and* the fake's
+                    --mode from one place, because the two must agree: the fake drops
+                    every frame whose mode bits do not match, so a mismatch looks exactly
+                    like a dead motor
   --fb-mode M       gimbal feedback trigger: periodic|per-command|off (default periodic)
   --fb-rate HZ      feedback rate for --fb-mode periodic (default 50)
   --home L          SITL home as lat,lng,alt,hdg (default 35.2345,129.0789,10,0)
@@ -102,6 +107,7 @@ while [ $# -gt 0 ]; do
         --out)          OUT=$2; shift 2 ;;
         --opts)         OPTS=$2; shift 2 ;;
         --gimbal-home)  GIMBAL_HOME=1; shift ;;
+        --gimbal-mode)  GIMBAL_MODE=$2; shift 2 ;;
         --fb-mode)      FB_MODE=$2; shift 2 ;;
         --fb-rate)      FB_RATE=$2; shift 2 ;;
         --home)         HOME_LOC=$2; shift 2 ;;
@@ -172,6 +178,18 @@ fi
 mkdir -p "$OUT" || exit 1
 rm -f "$OUT"/*.log "$OUT"/*.fifo
 
+# CAN_D1_PNU_MODE and the fake's --mode are the same decision, so they come from one
+# variable.  An unknown name stops the run: a silent fallback would configure the firmware
+# for one mode and the motors for another, which is the one mismatch the protocol note
+# calls undefined behaviour.
+case "$GIMBAL_MODE" in
+    mit)    GIMBAL_MODE_NUM=0 ;;
+    posvel) GIMBAL_MODE_NUM=1 ;;
+    vel)    GIMBAL_MODE_NUM=2 ;;
+    *)      echo "--gimbal-mode must be mit, posvel or vel (got '$GIMBAL_MODE')" >&2
+            exit 1 ;;
+esac
+
 # ---- the parameters -----------------------------------------------------------------
 PARM=$OUT/pnu_all3.parm
 cat > "$PARM" <<ENDOFPARM
@@ -180,7 +198,7 @@ CAN_P1_DRIVER    1
 CAN_D1_PROTOCOL  15
 CAN_D1_PNU_OPTS  $OPTS
 CAN_D1_PNU_HOME  $GIMBAL_HOME
-CAN_D1_PNU_MODE  0
+CAN_D1_PNU_MODE  $GIMBAL_MODE_NUM
 CAN_D1_PNU_MSTID 0
 MNT1_TYPE        15
 LOG_DISARMED     1
@@ -259,7 +277,8 @@ exec 8<>"$OUT/sar.fifo"
 exec 9<>"$OUT/pmu.fifo"
 
 echo "--- starting the fakes on $IFACE ---"
-"$TOOLS/fake_gimbal.py" --interface "$IFACE" --fb-mode "$FB_MODE" --fb-rate "$FB_RATE" \
+"$TOOLS/fake_gimbal.py" --interface "$IFACE" --mode "$GIMBAL_MODE" \
+    --fb-mode "$FB_MODE" --fb-rate "$FB_RATE" \
     $VFLAG < "$OUT/gimbal.fifo" 2>&1 | stamp > "$OUT/gimbal.log" &
 "$TOOLS/fake_sar.py" --interface "$IFACE" --counter 777000 \
     $VFLAG < "$OUT/sar.fifo" 2>&1 | stamp > "$OUT/sar.log" &
