@@ -60,46 +60,124 @@ ATT source older than 40 ms an automatic observation termination, which needs at
 loudly which trigger mode it is using, every time it starts and in every status line, for exactly
 this reason.
 
-## GIMBAL-002 - the homing parameters are provisional and unmeasured
+## GIMBAL-002 - homing must be redesigned for Pos-Vel, and its values are unmeasured
 
 | | |
 |---|---|
-| **Status** | OPEN. `CAN_Dn_PNU_HOME` defaults to **0** and must stay there until this is done |
+| **Status** | OPEN, **rewritten 2026-11-24** for the Pos-Vel decision. `CAN_Dn_PNU_HOME` defaults to **0** and must stay there |
 | **Component** | `libraries/AP_PNUGimbal/AP_PNUGimbal_Homing.cpp`, `AP_PNU_CAN` parameters |
-| **Versions** | step 1d implemented in 5.1.14 |
-| **Related** | `GIMBAL-001` (homing needs feedback), `CHANGELOG.md` V5.1.14, V5.1.23 |
+| **Versions** | the MIT sequence shipped in 5.1.14; the Pos-Vel sequence is **unimplemented** |
+| **Related** | `GIMBAL-005` (the mode change), `GIMBAL-006` (the torque limit), `GIMBAL-007` (origin validity), `GIMBAL-001` (homing needs feedback), `CHANGELOG.md` V5.1.14, V5.1.23 |
 
-**Description and impact.** The Appendix 1 endpoint search deliberately drives a bulky SAR
-payload into three sets of mechanical hard stops **with the mechanical clamp disabled** - the
-encoder is relative, so the clamp protects nothing until the zero is found. During homing the
-only thing protecting the payload is the low `kp` and the bounded feed-forward torque. That makes
-MIT mode mandatory and makes it the single most load-bearing fact in the design.
+**Why it was rewritten.** The Appendix 1 endpoint search deliberately drives a bulky SAR payload
+into three sets of mechanical hard stops **with the mechanical clamp disabled** - the encoder is
+relative, so the clamp protects nothing until the zero is found. In MIT the host bounded that push
+directly: `tau_stall = HKD x HVEL`, a number the operator chose. **Pos-Vel removes that bound.**
+The cascade's torque is not settable from the CAN frame at all, and a persistent position error at
+a stop winds the velocity PI integral up until an internal limit is reached. The sustained contact
+torque is therefore whatever the drive's configured output limit is - see `GIMBAL-006`.
+
+**The approach primitive changes** from an MIT velocity command to a **feedback-gated position
+ramp**: the commanded angle advances at `PNU_HVEL` but is never allowed to lead the measured angle
+by more than `PNU_HLEAD`.
+
+> The ramp bounds commanded lead and arrival energy. **It is not a torque bound**, and it must
+> never be documented as one. An earlier draft of this design claimed stop torque was
+> `following_error x Kp_position`; that is wrong for a cascaded loop and was withdrawn
+> 2026-11-24. The torque bound is the independently verified drive-side output limit, and
+> nothing else.
+
+**An endpoint candidate is no longer angle-only.** Appendix 1 item 4 says the fault codes are
+emergency stop conditions and not endpoint criteria, which remains true - but *torque feedback* is
+not a fault code, and a stall with no torque behind it is not contact. All of the following are
+required, evaluated only on a **new feedback sample**:
+
+| # | Condition |
+|:--:|---|
+| 1 | no drive fault on any axis - Overload `0xE`, Overcurrent `0xA`, comms loss `0xD` or any non-enabled code **aborts first** |
+| 2 | feedback valid and fresh on every axis |
+| 3 | the phase is an active search toward the endpoint |
+| 4 | the ramp is leash-limited - the command wanted to advance and was held back by the measurement |
+| 5 | angle variation within `PNU_HDLT` across the trailing `PNU_HSTL` ms **and** at least 3 new samples |
+| 6 | torque magnitude at or above `PNU_HTTH` percent of **that axis'** verified output limit, across the trailing `PNU_HTMS` ms, at least 3 new samples, with hysteresis, ending on this sample |
+| 7 | torque directed along the search - **only** when `PNU_HOPT` bit 0 says the sign convention has been verified |
+
+**Interval overlap.** `HTMS <= HSTL`, and the torque window is the *trailing* part of the
+stationary window, ending on the current sample. An angle excursion beyond `HDLT` re-arms windows
+5 and 6; a torque sample below the release threshold re-arms 6 only. Requiring the torque window
+to end **now** is what rejects an isolated spike - a spike early in a long stationary window cannot
+satisfy a trailing window.
+
+**Contact exposure is bounded from first suspicion, not from confirmation.** One clock, started on
+the first new sample where the ramp is leash-limited and motion has stalled, cleared only by phase
+exit, abort, or the leash disengaging for three consecutive new samples. **A torque dropout or an
+angle fluctuation inside the stop region does not clear it.**
+
+| Path | Commanded contact duration |
+|---|---|
+| Confirmed endpoint | bounded by `PNU_HCMAX`; typically about `HSTL` plus one sample interval |
+| Confirmation not obtained | exactly `PNU_HCMAX`, then abort through the existing safe-stop path |
+| Any drive fault | immediate abort, no wait |
+
+`HCMAX` bounds **what the FC commands, not what the drive does.** Actual torque release after the
+abort depends on integrator behaviour nobody has measured - `GIMBAL-006`.
+
+**Backoff is a measured-departure test, not a torque test.** Accelerating away from a stop
+legitimately demands high torque in the opposite direction, so an absolute-magnitude gate would
+reject correct behaviour. The primary condition stays what it already is - the measured position
+has moved at least 2 percent of nominal travel from the phase-start angle. Any further
+confirmation uses torque *direction* after settling, and only where the sign convention has been
+verified. The reapproach must satisfy the full candidate test independently, then agree with the
+first approach within `PNU_HRTOL`.
+
+**The travel check must stop using `PNU_MARG`.** `VALIDATE` currently bounds the low side by
+`2 x (mech - MARG)` - 50 deg on a 60 deg axis - which is the *operating* range and contradicts
+`PNU_HTOL`'s own documented meaning ("how far the measured stop-to-stop travel may differ from
+twice the mechanical limit"). The band must come from `HTOL` alone, about nominal travel of
+**60 / 60 / 40 deg** for roll / pitch / yaw - which `2 x MRLL/MPIT/MYAW` already gives with the
+shipped 30/30/20 defaults, so no limit parameter changes. If measured stop compliance eats more
+than `HTOL` on the low side, the answer is **two tolerances, not one loose one**: widening a
+symmetric band also blunts the over-reading check, which is the only runtime detector of a PMAX
+mismatch.
+
+**These checks are evidence, not a guarantee.** Endpoint reconfirmation and travel validation
+detect obstructions that are stable across two approaches and that displace the endpoint by more
+than the tolerance. They do not detect a snag that yields under sustained load, one that recurs
+identically on both approaches, or one positioned such that the measured travel still lands in
+band.
 
 **Bench tuning order. Each one makes the next safe to try.**
 
 | # | Parameter | Default | How to get the real value |
 |:--:|---|---|---|
-| 1 | `PNU_HKD`, `PNU_HVEL` | 0.5, 10 deg/s | **Stall torque is HKD x HVEL (rad/s).** Pick the gentlest push that still reaches a stop against the payload's own friction. Start low and raise HKD; do NOT raise HVEL to get there, because that raises impact energy as well as torque |
-| 2 | `PNU_HDLT`, `PNU_HSTL` | 0.1 deg, 1000 ms | Log an axis creeping into a stop and read the residual motion. Too small and encoder noise means a stall is never detected; too large and the axis is called stopped while still creeping. **The dwell is the only value PNU has settled** |
-| 3 | `PNU_HRTOL` | 0.5 deg | Approach one stop twice by hand and measure the spread. Must stay below the 2% backoff - 1.2 deg on a 60 deg axis, 0.8 on 40 - or the second approach starts inside the tolerance and proves nothing. `init()` rejects it if not |
-| 4 | `PNU_HTOL` | 3 deg | Measure stop-to-stop travel a few times with the SAR fitted. **Stop compliance under a heavy payload may consume most of 3 degrees on its own**, so this is the one most likely to need raising - but raising it blunts the obstruction check |
-| 5 | `PNU_HKP` | 5 | Holding stiffness for the idle axes and the move to the midpoint. Enough to stop the payload sagging, no more |
+| 1 | `PNU_TLRL`, `TLPT`, `TLYW` | **0** | Not tunable here at all - these mirror the verified drive output limits from commissioning. `0` refuses homing on purpose. See `GIMBAL-006` |
+| 2 | `PNU_HLEAD` | 0.5 deg | Smallest lead that still drives the axis into firm contact against the payload's own friction. Must exceed `HDLT` or the leash sits inside the stationary threshold |
+| 3 | `PNU_HVEL` | 10 deg/s | Approach speed. Keep it low - it sets impact energy, and **it no longer sets stall torque**. Do not raise it to make homing finish faster |
+| 4 | `PNU_HDLT`, `PNU_HSTL` | 0.1 deg, 1000 ms | Log an axis creeping into a stop and read the residual motion. **The dwell is the only value PNU has settled** |
+| 5 | `PNU_HTMS`, `PNU_HTTH` | 200 ms, 80 percent | `HTMS` cannot be chosen until the feedback rate is measured - `GIMBAL-001`. At 10 Hz, 200 ms is two samples, which cannot reject a spike. `HTTH` starts at 80 and is a bench value, never calculated from `TMAX` or a catalog peak |
+| 6 | `PNU_HCMAX` | 2000 ms | The shortest total contact that tolerates feedback jitter. **This is an exposure window, not a timeout to be tuned up** |
+| 7 | `PNU_HRTOL` | 0.5 deg | Approach one stop twice by hand and measure the spread. Must stay below the 2 percent backoff or the second approach starts inside the tolerance and proves nothing. `init()` rejects it if not |
+| 8 | `PNU_HTOL` | 3 deg | Measure stop-to-stop travel a few times with the SAR fitted. Stop compliance under a heavy payload may consume most of 3 deg on its own |
+
+`PNU_HKD` and `PNU_HKP` are **retained and unchanged**, because `PNU_MODE` still offers MIT and
+that path is written and unit-tested. Only the approach primitive dispatches on mode; the phase
+machine is shared. No parameter index is reused or removed.
 
 **Run the first homing with the SAR mass fitted but the aircraft restrained**, and watch the
-statustexts: each axis reports its measured travel and midpoint before it zeroes, which is the
-number that tells you whether the geometry is what everyone thinks it is.
+statustexts: each axis reports its measured travel and midpoint before the offset is latched,
+and each endpoint should report its **peak torque and achieved sample count** - which is the only
+cross-check that `PNU_TL*` was entered correctly, and the only way to tune `HTTH` and `HTMS`.
 
 **Also set `PNU_DRLL` / `DPIT` / `DYAW` before the first homing run**, and check them the cheap
 way: command a small positive angle on one axis in RUN and confirm the payload moves the way the
 mount convention says it should. Getting one wrong means that axis stabilises *into* the
 disturbance rather than against it.
 
-**Verification results so far.** SITL only. The rehearsal against the fake gimbal on 2026-10-30
-ran the sequence end to end - roll travel 60.6 deg, pitch 60.6, yaw 40.5, each midpoint -0.1,
-`HOMING -> ALIGN -> RUN` in 40 s - and showed the modelled stop compliance consuming **0.6 deg of
-`PNU_HTOL`'s 3 deg default** before any real-world asymmetry. That de-risks the run and
-**measures none of the five values above**; the compliance figure is a test knob in the fake, not
-a measurement of this mount.
+**Verification results so far.** SITL only, and **against the MIT sequence that is being
+replaced.** The rehearsal against the fake gimbal on 2026-10-30 ran the MIT sequence end to end -
+roll travel 60.6 deg, pitch 60.6, yaw 40.5, each midpoint -0.1, `HOMING -> ALIGN -> RUN` in 40 s -
+and showed the modelled stop compliance consuming 0.6 deg of `PNU_HTOL`'s 3 deg default. **None of
+that evidence transfers to the Pos-Vel sequence**, which has never run anywhere.
 
 ## GIMBAL-004 - seven things the CubeMars manual does not specify
 
@@ -125,6 +203,290 @@ the skeleton's **100** for the same reason - nothing has said what rate the chos
 4. **Universal commands in velocity mode.** They are DLC 8 on an ID whose ordinary command is
    DLC 4, and the manual gives no example. **This is the single most likely thing to be wrong.**
 5. **Zero-setting persistence** and what clearing a fault actually recovers - both unspecified.
+
+## GIMBAL-005 - the motors move to Pos-Vel mode, and the FC is not ready for it
+
+| | |
+|---|---|
+| **Status** | OPEN. Design decided by PNU **2026-11-24**; no code written. `CAN_Dn_PNU_MODE` still defaults to **0** (MIT) |
+| **Component** | `libraries/AP_PNUGimbal/`, `libraries/AP_Mount/AP_Mount_PNUGimbal.cpp`, `AP_PNU_CAN` parameters |
+| **Versions** | the Pos-Vel wire format has existed since 5.1.13 and has never been commanded |
+| **Related** | `GIMBAL-002` (homing), `GIMBAL-006` (the torque limit), `GIMBAL-007` (origin validity), `GIMBAL-004` (unspecified timing), `GIMBAL-005a` (the plan) |
+
+**The decision and why.** Bench testing **from the vendor PC utility**, separate from the FC,
+found that MIT mode needs the torque offset and velocity retuned continuously against varying
+gains or the axis flutters and oscillates. Pos-Vel runs a cascaded position / velocity / current
+loop inside the drive, which is close to ArduPilot's own attitude controller and removes that
+interaction. The flutter was therefore never produced by this firmware - our MIT encoder and our
+`PNU_HKD`/`HKP` defaults were not in the loop - so this is evidence about MIT with the utility's
+gain set, not proof that MIT is unusable from here. PNU accepted that and chose Pos-Vel anyway, on
+the grounds that chasing the distinction costs bench time the change avoids.
+
+**The mode is device configuration.** It is written by the PC utility and the motor is
+power-cycled; the manual documents no runtime mode-switch command (protocol note sec 9.5).
+`CAN_Dn_PNU_MODE` only tells this backend which command format to use, and a host/device mismatch
+is undefined behaviour. **There is therefore no hybrid**: homing cannot run in MIT and flight in
+Pos-Vel within one power cycle, which is what forces the `GIMBAL-002` redesign.
+
+**What already works.** Setting `PNU_MODE = 1` today produces well-formed frames on
+`0x101`-`0x10F`: `command_id()`, `encode_pos_vel()`, the DLC, the `Mode::POS_VEL` branch of
+`send_motion()` and the fake gimbal's `decode_posvel()` are all written, and
+`EncodePosVelPublishedVectors` pins the encoder against the manual's own sec 8 vectors. The whole
+protocol-free layer - lifecycle, mechanical clamp, slew limiter, `_axis_dir`, ALIGN seeding,
+feedback timeout, arming interlock - needs no change at all. That is the layering paying off.
+
+**What is broken.** `AP_Mount_PNUGimbal.cpp` sets `target.velocity_rads = 0.0f` and nothing ever
+changes it, and `send_motion()` encodes `fabsf(target.velocity_rads)` into D4-D7. **Every Pos-Vel
+frame would therefore carry a speed limit of 0.0 rad/s.** Protocol note sec 5 calls that field a
+maximum absolute travel speed and defines no zero case.
+`seed_commanded_from_feedback()` assigns a default-constructed target, so even the ALIGN seed
+carries zero. This single line is why the mount would not move, and it needs a parameter source -
+`CAN_Dn_PNU_PVEL`.
+
+**Two speed limits end up in series.** `PNU_SLEW` bounds how fast the FC's *command* moves;
+the new field bounds how fast the *motor* moves. Set the motor limit below the slew rate and the
+motor silently lags the command with no FC-side symptom; set it above and the FC's limiter binds
+and the motor field does nothing. Both still earn their place - the slew limiter is what makes the
+first target after ALIGN safe, and it survives a motor-side misconfiguration - but which one is
+intended to bind must be written down.
+
+**What the parameters mean afterwards.**
+
+| Parameter | In MIT | In Pos-Vel |
+|---|---|---|
+| `PNU_PMAX` | scales commands **and** feedback | **feedback only** - the Pos-Vel position field is raw float32 |
+| `PNU_VMAX` | scales commands **and** feedback | **feedback only** - the speed-limit field is raw float32 |
+| `PNU_TMAX` | scales the feed-forward torque **and** feedback | **feedback only** - and see `GIMBAL-006` for why that makes it a resolution knob |
+| `PNU_KPMAX`, `PNU_KDMAX` | encoding limits for the gain fields | **nothing on the wire.** `protocol_init()` still requires both `> 0` or it refuses to start, which is now misleading and should become MIT-conditional |
+
+**A new silent failure mode.** In MIT a `PMAX` mismatch rescales commands and feedback together,
+so the mount moves wrongly *and* reports wrongly. In Pos-Vel the command goes out correctly as a
+float and **only the reading is mis-scaled**: the mount goes exactly where it was told while
+reporting the wrong angle. That is harder to notice, it feeds the mechanical clamp and step 3f's
+`0x404`, and the only runtime detector of it is the homing travel check - which does not run while
+`PNU_HOME` is 0.
+
+**One thing gets safer.** `send_universal()` sends DLC 8 on `command_id(_mode, id)`, so in Pos-Vel
+the universal commands go out on `0x101`-`0x10F` with the **same** DLC as the ordinary command.
+`GIMBAL-004` item 4 calls velocity mode's DLC-8-on-a-DLC-4-id "the single most likely thing to be
+wrong"; Pos-Vel does not have that problem. Still unacknowledged and still unverified.
+
+**A small pre-existing gap found while analysing this.** Status codes the sec 7 table does not list
+(`0x2`-`0x7`, `0xF`) are deliberately not treated as faults. In HOMING that is safe -
+`status_is_enabled()` is false for them, so `run_homing()` aborts - but the RUN branch faults only
+on `!valid` or `status_is_fault()`, so an unknown code is reported once at CRITICAL severity and
+then operated through. Worth closing while this area is open.
+
+### GIMBAL-005a - the implementation plan, Stages 0-6
+
+Design decided by PNU 2026-11-24. **The stage breakdown below is drafted, not approved, and
+nothing has started.** Stages 0-2 carry no Pos-Vel dependency and are safe to apply now; stage 5
+must not begin until the `GIMBAL-006` commissioning answers exist, because several of them change
+its logic rather than only its constants.
+
+| Stage | Content | Status |
+|---|---|---|
+| **0** | **Safety fixes, independent of Pos-Vel.** Refuse ALIGN when the origin is invalid and the vehicle is armed; invalidate the origin on any post-homing feedback loss; treat unlisted status codes as faults in RUN; gate `homing_stalled()` on a changed `frame_cnt` so one sample is not counted many times | **NOT STARTED** |
+| **1** | **A gimbal dataflash record** - per axis position, velocity, **torque**, status, freshness and `frame_cnt`. Prerequisite for tuning `HTTH` and `HTMS` at all, and the same record step 3f needs | **NOT STARTED** |
+| **2** | **Scripted-feedback mode in the fake gimbal** - console or script control of per-axis position, torque and status with the kinematic model frozen. Plus the `impedance_torque()` fix and `--mode` plumbing in `run_all3.sh` | **NOT STARTED** |
+| **3** | **Pos-Vel in RUN.** `CAN_Dn_PNU_PVEL`, used by `send_motion()`'s `POS_VEL` branch; the `KPMAX`/`KDMAX` check becomes MIT-conditional. Makes the mount commandable in mode 1 for the first time | **NOT STARTED** |
+| **4** | **The host-side midpoint offset.** `_mid_offset_rad[]`, applied once in `set_target()` and once in `get_feedback()`; **the mechanical clamp relocates to the mount frame**; round-trip identity tests | **NOT STARTED** |
+| **5** | **Pos-Vel homing** - `GIMBAL-002`. Leashed ramp, the seven-condition candidate test, the single exposure clock and `HCMAX`, revised backoff, the `HTOL`-only travel band, offset latch, `ZERO` phase removed | **NOT STARTED, gated on `GIMBAL-006`** |
+| **Docs** | Appendix 1 items 2, 4 and 5 of `PNUGimbal_CAN_Protocol_Type_CubeMars.md` - **PNU-owned, on the critical path and not ours**; then `README.md` section 8, the known-good set including the motor-side configuration, and `CHANGELOG.md` with a version bump | **NOT STARTED** |
+
+**Why stage 0 goes first.** Those four items are defects in the firmware as it stands, they are
+small, and they are reviewable without the homing rewrite in the way. One of them - the armed path
+in `run_state_machine()` - lets an unhomed mount reach RUN with `healthy()` true, which
+`GIMBAL-007` explains.
+
+**Why stage 4 is separated from stage 5.** The clamp relocation is the quietest failure in the
+whole change: `set_target()` currently clamps to `+/-_mech_limit_rad` *after* the direction
+conversion, which silently assumes motor zero is the midpoint. With an offset that assumption is
+false, and getting it wrong moves the clamp off-centre by the offset while everything still
+appears to work. It deserves its own review and its own test.
+
+**Nothing in stages 3-5 may be enabled by default.** `PNU_MODE` stays 0, `PNU_HOME` stays 0 and
+`PNU_TL*` stay 0 until the hardware says otherwise.
+
+## GIMBAL-006 - the drive output torque limit is the safety bound and the FC cannot verify it
+
+| | |
+|---|---|
+| **Status** | OPEN. **Blocks `GIMBAL-005a` stage 5.** Commissioning prerequisite, not firmware work |
+| **Component** | vendor PC utility configuration; `AP_PNU_CAN` parameters `TLRL`/`TLPT`/`TLYW` |
+| **Versions** | n/a - the dependency is created by the Pos-Vel decision of 2026-11-24 |
+| **Related** | `GIMBAL-002`, `GIMBAL-005`, `RISK - a PMAX mismatch does not fail`, `GIMBAL-001` (feedback rate) |
+
+**The exposure.** With MIT gone, the only thing bounding sustained contact torque at a mechanical
+stop is a **drive-side output limit set in the PC utility**. There is no documented CAN readback of
+any drive setting - not the mode, not the encoding ranges, not the current limit. So the entire
+safety case for Pos-Vel homing rests on a value the FC cannot read, cannot verify and cannot
+enforce.
+
+**What commissioning must establish, with the SAR antenna installed under representative
+conditions.** High controller gains with a deliberately low output torque limit is the intended
+combination: the antenna sees substantial aerodynamic drag, so disturbance rejection needs gain,
+while the stops and payload structure need the contact bounded. "High gains" means validated
+stable gains, not the largest configurable values.
+
+1. **A verified continuous output current / torque limit that remains effective while the motor is
+   stalled with a persistent position error.** This is the safety case; everything else is
+   contingent on it.
+2. **Whether the utility's Overcurrent setting is a continuous limiter or a fault-trip
+   threshold.** The sec 7 status table lists `0xA` Overcurrent as a *fault code*, which is at
+   least consistent with a trip rather than a limit. **Settle this with CubeMars directly.** If
+   no separate continuous limiter exists, the torque bound does not exist and stop-based homing
+   should not proceed.
+3. **Torque feedback validated as an instrument** - actual versus estimated, units, scaling against
+   `PNU_TMAX`, update rate, noise amplitude (which sizes the hysteresis), and behaviour near the
+   limit. Clipping or non-monotonicity there makes an 80 percent threshold unreachable or early.
+4. **That one limit setting suits both normal operation and homing.** See the conflict below.
+5. **Integrator release** - timing after saturation; whether reversing the target reverses torque
+   promptly; and whether commanding the present angle, disable/enable, or **ceasing transmission**
+   clears integral state. None of the three is documented. Specifically: **what the drive does
+   after a homing abort, when the FC stops transmitting while an axis is pressed on a stop** -
+   `allow_transmit()` returns false in FAULT once the disable has gone out, so the FC goes silent
+   in exactly that situation.
+
+**The conflict, named explicitly. It is not a control conflict.** The output limit is a ceiling,
+not a demand: in normal ground operation the drive is unsaturated, so a high ceiling costs nothing,
+and in flight it is what rejects drag. Homing happens on the ground with no airflow. One setting
+therefore serves both *control* requirements.
+
+> The conflict is **structural**, and exists if and only if the minimum limit required for
+> acceptable disturbance rejection exceeds what the stops and payload structure can absorb
+> **continuously for `PNU_HCMAX`**.
+
+If it resolves against us: reinforce the stops; or shrink the exposure (`HCMAX`, `HTMS`, `HSTL` to
+the minimum the measured feedback rate supports); or abandon stop-based homing for an external
+reference - a mechanical pin, an index pulse, or a commissioning-time zero against an absolute
+reference. **Reject a two-configuration workaround** (low limit for homing, high for flight): it
+needs two utility sessions and two power cycles per flight, and the FC cannot tell which
+configuration is loaded.
+
+**How the FC gets the number anyway.** `CAN_Dn_PNU_TLRL` / `TLPT` / `TLYW` are **operator-entered
+mirrors** of the commissioned values, per axis because the utility is configured per motor and the
+three axes carry different loads. `TMAX` is protocol scaling and is a different thing; the two must
+never be conflated. What can be done about an unverifiable parameter:
+
+- **`init()` rejects `TL > TMAX`** - above it the feedback field saturates before the threshold can
+  be observed, so homing could only ever fail at `HCMAX`, and it would fail mysteriously.
+- **`0` refuses homing**, like `PNU_HOME`. A plausible default for a number obtainable only from
+  commissioning is worse than no default.
+- **Announce each axis' limit and derived absolute threshold once per boot**, because the value is
+  unverifiable and silence is the failure mode `PNU-ISSUE(D6)` exists to remove.
+- **Report the peak torque and achieved sample count at every endpoint confirmation.** Over three
+  axes and two directions that is six independent samples of what the drive actually produces at
+  saturation - the nearest thing to a readback that exists.
+
+**What cannot be mitigated.** A `TL*` entered **lower** than the true drive setting makes the 80
+percent threshold easier to reach, so endpoints confirm early, at a torque above what the operator
+believes. **This fails in the unsafe direction and no FC-side check catches it.** It belongs in the
+commissioning procedure as a two-person check, and it is accepted here as a named risk.
+
+**Torque resolution.** The 12-bit feedback field spans `-TMAX .. +TMAX`, so one step is
+`2 x TMAX / 4095` - about **0.00488 N.m** at the shipped `TMAX = 10`. At a low output limit that
+matters:
+
+| Verified limit | 80 percent threshold | Counts at `TMAX = 10` |
+|---|---|---|
+| 1.0 N.m | 0.80 | 164 |
+| 0.5 N.m | 0.40 | 82 |
+| 0.2 N.m | 0.16 | 33 |
+| 0.1 N.m | 0.08 | **16** |
+
+**`TMAX` is itself configurable in the utility** (protocol note sec 4), and in Pos-Vel it scales
+nothing but feedback. So set the torque encoding range to roughly **twice the verified output
+limit**, and `PNU_TMAX` to match: the threshold then lands near 819 counts however low the limit
+is. The 2x headroom matters - the range must still cover transients above the limit, including
+backoff acceleration and whatever excursion produces an Overload, or those saturate exactly when
+they are most interesting. This carries the standard hazard: a `TMAX`/utility mismatch rescales
+every reading silently.
+
+**Torque feedback is currently never logged.** `README.md` section 10.7 is explicit -
+`AP_PNUGimbal_Feedback` is populated per axis on every accepted frame and **nothing consumes it**.
+`HTTH` and `HTMS` cannot be tuned from a log that does not exist, which is why the gimbal record is
+stage 1 of the plan and not a follow-up.
+
+## GIMBAL-007 - the origin is lost on any reboot, and an armed FC can reach RUN without one
+
+| | |
+|---|---|
+| **Status** | OPEN. Contains a **live defect** in the firmware as it stands - `GIMBAL-005a` stage 0 |
+| **Component** | `libraries/AP_PNUGimbal/AP_PNUGimbal_Backend.cpp` - `run_state_machine()`, `check_feedback_timeout()` |
+| **Versions** | the armed path has been present since 5.1.14 |
+| **Related** | `GIMBAL-002`, `GIMBAL-005`, `CONFIRMED - the gimbal zero does not persist` |
+
+**Confirmed, not assumed.** PNU confirmed on 2026-11-24 that the motor's zero reference must be
+established again after startup, and that a zero established during a previous boot must never be
+treated as valid. An FC reboot additionally loses the software midpoint offset, which lives in RAM.
+**Either a motor reboot or an FC reboot therefore invalidates the homing result**, and normal
+operation must stay inhibited until homing has run again.
+
+| Event | Origin | Required response |
+|---|---|---|
+| FC reboot | lost | `_homed_this_boot` is false with RAM - already correct, homing re-runs |
+| Motor disable / enable | **lost** | clear the offset and `_homed_this_boot` |
+| Motor reboot | **lost** | clear the offset and `_homed_this_boot` |
+| Encoder reference changed in the utility | lost | covered - `PNU_MAINT` latches until reboot |
+
+The source comment that says *"the encoder zero lives in the drive and survives a disable/enable,
+only removing power loses it"* is **contradicted by this confirmation** and must be corrected,
+because `run_state_machine()` reasons from it when it sends a re-initialised mount to ALIGN rather
+than HOMING.
+
+**THE DEFECT.** `run_state_machine()`, INIT branch:
+
+```cpp
+const bool armed = hal.util->get_soft_armed();
+if (_homing_enabled && !_homed_this_boot && !armed) {
+    set_state(State::HOMING, "all axes enabled");
+} else if (_homing_enabled && armed) {
+    GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "PNUGimbal: homing skipped, vehicle is armed");
+    set_state(State::ALIGN, "armed, homing skipped");
+}
+```
+
+A fault cleared in flight routes an **unhomed** mount to ALIGN and then RUN, where `healthy()`
+returns true, mount targets are accepted and the mechanical clamp is referenced to an origin that
+does not exist. The existing comment justifies this as an `ARMING_SKIPCHK` bit 16 escape hatch,
+which was defensible while origin persistence was merely assumed. With the loss confirmed it is the
+condition PNU explicitly forbids, and it is reachable today with `PNU_HOME = 1`. **Fix it
+independently of Pos-Vel.**
+
+**Detection mechanisms, and what each one cannot do.**
+
+| Mechanism | Detects a motor reboot? | Limit |
+|---|---|---|
+| **Feedback timeout** (`FB_TIMEOUT_MS`, 500 ms) | **yes, primarily** - a power-on cycle far exceeds it | gives no cause; a bus glitch is indistinguishable |
+| Status transition to `0x0` disabled | unlikely | protocol note sec 1: motors are **enabled at power-up**, so it reads `0x1` to `0x1` |
+| `frame_cnt` discontinuity | no | an FC-side counter; a motor reboot does not reset it |
+| Position discontinuity | **weak evidence only** | a reboot re-establishes zero at the present position, so the reported angle jumps toward 0 - but the **absence** of a jump proves nothing |
+
+The asymmetry is the whole point: **a discontinuity is evidence of loss; its absence is not evidence
+of validity.** A recovered angle close to the previous one is explicitly insufficient.
+
+**The resulting policy.** Because no mechanism distinguishes a reboot from a bus glitch, the only
+sound rule is the conservative one:
+
+> **Any feedback invalidation on any axis after homing has completed invalidates the origin.**
+> Clear the offset, clear `_homed_this_boot`, enter the existing fault path. **Never re-home
+> automatically**, in flight or otherwise. Recovery is operator-initiated through
+> `request_clear_errors()` and only reaches HOMING on the ground, disarmed.
+
+**The operational cost, stated so nobody meets it by surprise.** A feedback gap longer than 500 ms
+in flight ends gimbal stabilisation for the remainder of that flight. That is the correct trade - a
+bogus origin under a heavy payload is worse than no stabilisation - and it is accepted here
+deliberately. If a bench session later establishes that the drive has a power-on signature, the
+rule can be narrowed; it cannot be narrowed on the evidence available now.
+
+**Open decision: what holds the payload afterwards.** FAULT disables the motors, which leaves a
+heavy SAR payload unsupported in flight - and the manual does not define what an enabled motor with
+no outstanding command does either. The alternative is a degraded hold state: motors enabled, each
+axis commanded to the angle it held at invalidation (origin-free, because it is relative), mount
+targets refused, `healthy()` false. PNU's instruction is to handle the condition consistently with
+existing fault handling, which points at FAULT; the payload-support argument points at the hold
+state. **This is a safety decision for PNU and is the one to escalate first.**
 
 ## SAR-001 - `0x404` carries no measured attitude
 
@@ -1220,19 +1582,27 @@ quantity:
 Set the range tolerance too tight and every boot aborts; too loose and a partially obstructed
 axis passes, and the aircraft flies with a reduced range the mechanical clamp does not know about.
 
-## ASSUMPTION - the gimbal zero does not persist across a power cycle
+**In Pos-Vel mode the failure becomes asymmetric and harder to see** - `GIMBAL-005`. The position
+and speed-limit fields are raw float32, so a mismatch no longer touches the command: the mount goes
+exactly where it was told **while reporting the wrong angle**. Feedback is still packed and still
+scaled by `PMAX`, so the clamp and step 3f's `0x404` are fed a lie that nothing contradicts. The
+travel check below remains the only runtime detector, and it does not run while `PNU_HOME` is 0.
 
-**Assume it never does.** The drives use a relative incremental encoder and the manual does not
-state persistence either way, so the safe assumption is the pessimistic one. Three consequences:
+## CONFIRMED - the gimbal zero does not persist across a power cycle
+
+**Confirmed by PNU 2026-11-24 as a hardware operating characteristic.** It was recorded here as a
+pessimistic assumption until then; it is now a fact, and the one-hour bench test it used to call
+for is no longer needed. The motor's zero reference must be established again after startup, and a
+zero established during a previous boot must never be treated as valid. Consequences:
 
 - **HOMING runs on every boot**, so it is on the critical path to being flight-ready and arming
   must be blocked until it completes - `healthy()` returns false in every state but RUN.
 - **At power-up the encoder reads 0 wherever the mount happens to be sitting**, so the boot
   feedback angle is meaningless as an absolute angle.
 - Therefore **the mechanical-limit clamp protects nothing until homing completes**.
-
-This is **a one-hour bench test** - home, power cycle, read the angle - and it changes whether
-homing is a startup step or a commanded action. It has not been done.
+- **A motor reboot during an FC session invalidates the origin exactly as a power cycle does**, and
+  so does an FC reboot, which loses the host-side offset with RAM. Whether the FC can *detect*
+  either is a separate and much weaker question - `GIMBAL-007`.
 
 ## EXPECTED BEHAVIOUR, not a defect - stabilisation will saturate in normal flight
 
@@ -1464,6 +1834,12 @@ Five protocol facts worth not rediscovering, all from
    demultiplexer. The prose claims eight bits; its own table does not.
 5. **Position feedback must be read through an unsigned intermediate.** The manual's `int16_t`
    example misrepresents every value at or above 0x8000, which is half the travel.
+6. **The status field is an encoded value, not independent bits.** `D0`'s upper nibble carries one
+   of nine defined codes, so **a drive that is both overloaded and overcurrent can report only one
+   of them**, and `enabled` cannot co-occur with a fault in the same frame. That makes fault
+   precedence structural rather than a matter of check ordering - but it also means the FC can
+   never see two conditions at once. Codes the table does not list are reported by their raw value
+   rather than guessed at.
 
 ## SITL facts that are not aircraft facts
 
