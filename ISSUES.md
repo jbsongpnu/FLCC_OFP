@@ -414,9 +414,10 @@ stable gains, not the largest configurable values.
 2. **Whether the utility's Overcurrent setting is a continuous limiter or a fault-trip
    threshold.** The sec 7 status table lists `0xA` Overcurrent as a *fault code*, which is at
    least consistent with a trip rather than a limit. **Settle this with CubeMars directly.** If
-   no separate continuous limiter exists, the torque bound does not exist and stop-based homing
-   should not proceed. **A bench observation of 2026-12-06 is recorded after this list; it does
-   not answer this item.**
+   no separate continuous limiter exists, then **no verified, configurable, mechanically safe
+   continuous torque bound has been established**, and stop-based homing must not proceed on the
+   assumption that one exists. **A bench observation of 2026-12-06 is recorded after this list; it
+   does not answer this item.**
 3. **Torque feedback validated as an instrument** - actual versus estimated, units, scaling against
    `PNU_TMAX`, update rate, noise amplitude (which sizes the hysteresis), and behaviour near the
    limit. Clipping or non-monotonicity there makes an 80 percent threshold unreachable or early.
@@ -468,14 +469,24 @@ USB connection, and `3` discards the log on the next boot if the vehicle never a
 `GIMBAL-009` for what the two log streams do and do not capture, and for why the status code
 matters beyond measurement.
 
-**The conflict, named explicitly. It is not a control conflict.** The output limit is a ceiling,
-not a demand: in normal ground operation the drive is unsaturated, so a high ceiling costs nothing,
-and in flight it is what rejects drag. Homing happens on the ground with no airflow. One setting
-therefore serves both *control* requirements.
+**The conflict, named explicitly.** A single drive output limit has to satisfy **two different
+requirements at once**: enough authority to reject aerodynamic disturbance on the SAR antenna in
+flight, and little enough contact energy that pressing an axis against a mechanical stop during
+homing is safe for the stops and the payload structure. **Whether one value can satisfy both is
+unverified.** Establishing that compatibility is part of what commissioning has to deliver, and it
+cannot be assumed.
+
+The limit is a ceiling rather than a demand, so while the drive is unsaturated a higher ceiling
+costs nothing in control terms. **That is not the same as the two requirements being compatible.**
+Homing deliberately drives the axis into saturation, which is precisely where the ceiling stops
+being a ceiling and becomes the contact force. Earlier wording in this issue - that this is "not a
+control conflict", and that "one setting therefore serves both control requirements" - understated
+that and **is withdrawn**.
 
 > The conflict is **structural**, and exists if and only if the minimum limit required for
 > acceptable disturbance rejection exceeds what the stops and payload structure can absorb
-> **continuously for `PNU_HCMAX`**.
+> **continuously for `PNU_HCMAX`**. **Which of the two it is cannot be decided from anything
+> measured so far.**
 
 If it resolves against us: reinforce the stops; or shrink the exposure (`HCMAX`, `HTMS`, `HSTL` to
 the minimum the measured feedback rate supports); or abandon stop-based homing for an external
@@ -484,10 +495,21 @@ reference. **Reject a two-configuration workaround** (low limit for homing, high
 needs two utility sessions and two power cycles per flight, and the FC cannot tell which
 configuration is loaded.
 
-**How the FC gets the number anyway.** `CAN_Dn_PNU_TLRL` / `TLPT` / `TLYW` are **operator-entered
-mirrors** of the commissioned values, per axis because the utility is configured per motor and the
-three axes carry different loads. `TMAX` is protocol scaling and is a different thing; the two must
-never be conflated. What can be done about an unverifiable parameter:
+**How the FC gets the number anyway. EVERYTHING IN THIS SUBSECTION IS `GIMBAL-005a` STAGE 5
+DESIGN AND NONE OF IT IS IMPLEMENTED.** `CAN_Dn_PNU_TLRL` / `TLPT` / `TLYW` **do not exist in the
+firmware today**, and neither do `PNU_HCMAX`, `PNU_HTMS` or `PNU_HTTH`. `AP_PNU_CAN` currently
+defines 31 parameters at indices 1-31, ending at `PVEL`, with no `TL*` among them.
+
+**What is implemented today**, for contrast: the MIT-era homing set `HOME` (18), `HVEL` (19),
+`HKD` (20), `HKP` (21), `HSTL` (22), `HDLT` (23), `HTOL` (24), `HRTOL` (25) and `MARG` (26), with
+`PNU_HOME = 0` refusing homing by default; the encoding limits `PMAX` (8), `VMAX` (9), `TMAX` (12);
+and the RUN-path behaviour described in `GIMBAL-009`. **No torque-limit parameter, no torque
+threshold and no endpoint torque check exists in any shipped build.**
+
+The rest of this subsection is the planned design. `TLRL` / `TLPT` / `TLYW` would be
+**operator-entered mirrors** of the commissioned values, per axis because the utility is configured
+per motor and the three axes carry different loads. `TMAX` is protocol scaling and is a different
+thing; the two must never be conflated. What stage 5 could do about an unverifiable parameter:
 
 - **`init()` rejects `TL > TMAX`** - above it the feedback field saturates before the threshold can
   be observed, so homing could only ever fail at `HCMAX`, and it would fail mysteriously.
@@ -516,20 +538,31 @@ matters:
 | 0.1 N.m | 0.08 | **16** |
 
 **`TMAX` is itself configurable in the utility** (protocol note sec 4), and in Pos-Vel it scales
-nothing but feedback. So set the torque encoding range to roughly **twice the verified output
-limit**, and `PNU_TMAX` to match: the threshold then lands near 819 counts however low the limit
-is. The 2x headroom matters - the range must still cover transients above the limit, including
-backoff acceleration and whatever excursion produces an Overload, or those saturate exactly when
-they are most interesting. This carries the standard hazard: a `TMAX`/utility mismatch rescales
-every reading silently.
+nothing but feedback. **As an optional future optimisation - not a required parameter change and
+not a prerequisite for anything** - the torque encoding range could be narrowed to roughly **twice
+the verified output limit**, with `PNU_TMAX` matched to it, so that an 80 percent threshold lands
+near 819 counts however low the limit is. The 2x headroom is what keeps transients above the limit
+on scale, including backoff acceleration and whatever excursion produces an Overload. **Nothing
+requires this, and it must not be attempted before a limit has been verified**, since there is
+nothing yet to size it against. It also carries the standard hazard: a `TMAX`/utility mismatch
+rescales every reading silently, and `PNU_TMAX` is already load-bearing for the Pos-Vel feedback
+path.
+
+**Two configurations are in play and they are not the same thing.** The **firmware defaults** are
+`PMAX = 12.5`, `VMAX = 200 rad/s`, `TMAX = 10 N.m` (`AP_PNU_CAN.cpp` indices 8, 9, 12). The **bench
+configuration in use as of 2026-12-06** is `PMAX = 1.2 rad`, `VMAX = 3 rad/s`, `TMAX = 10 N.m`. The
+FC parameters and the utility settings must agree on whichever is in use; the protocol note records
+that the manual is inconsistent about whether the velocity field is rad/s or rev/s. **Neither set
+contains a verified output torque limit** - `TMAX` is an encoding range, as its own parameter
+description says.
 
 **Torque feedback is logged as of `GIMBAL-005a` stage 1**, 2026-12-06 - the `GIMB` record's `Trq`
 column, `README.md` section 10.5.1. It was decoded on every accepted frame and consumed by nothing
 until then, which is why the record was stage 1 of the plan and not a follow-up. **That makes the
 instrument exist; it does not make the number trustworthy.** `Trq` is scaled by `CAN_Dn_PNU_TMAX`,
-so a mismatch against the drive mis-scales it silently, and `HTTH` is a fraction of `PNU_TL*` -
-a commissioning value with no CAN readback. The log can show what the FC decoded. It cannot show
-what the motor produced.
+so a mismatch against the drive mis-scales it silently, and the planned `HTTH` would be a fraction
+of the planned `PNU_TL*` - a commissioning value with no CAN readback, and neither parameter
+exists yet. The log can show what the FC decoded. It cannot show what the motor produced.
 
 ## GIMBAL-007 - the origin is lost on any reboot, and an armed FC can reach RUN without one
 
@@ -705,7 +738,7 @@ re-homing in flight.
 |---|---|
 | **Status** | OPEN. **Policy decision required before any code change.** No firmware change is proposed here |
 | **Component** | `AP_PNUGimbal_Backend::run_state_machine()` RUN branch; `AP_PNUGimbal_CubeMars::status_is_fault()`, `status_str()` |
-| **Versions** | behaviour present since V5.1.28 (`47de7290b2`), which made every non-`0x1` status fault deliberately; origin invalidation added by `b25ad80c2a` |
+| **Versions** | `0xA` has faulted RUN since **V5.1.13** (`aae225b5c6`); **V5.1.31** `819da6a1d6` broadened the test to every non-`0x1` code; **V5.1.31** `b25ad80c2a` added the origin invalidation. See the verified history below |
 | **Related** | `GIMBAL-006` (the unverified torque bound), `GIMBAL-007` (origin invalidation on disable), `GIMBAL-008` (FAULT cannot be cleared), `GIMBAL-001` (feedback rate) |
 
 ### Confirmed firmware behaviour - read from source, not inferred
@@ -729,10 +762,27 @@ calls `invalidate_origin()` - so the origin is discarded and `_homed_this_boot` 
 `GIMBAL-008` there is **no production fault-clear interface**, so the mount stays down until a
 reboot. **The chain** from a reported fault through FAULT, disable and origin loss was verified on
 real firmware by SITL case `S0-11`. **The absence of any debounce** is established by reading the
-source, not by that test, which injected a persistent status rather than a single frame.
+source, not by that test, which injected a persistent status rather than a single frame - see
+`S9-1` under "Pending verification" below.
 
-This behaviour was a deliberate fix, not an oversight: a motor reporting a code this driver has no
-model for is not known to be holding the payload, and the previous behaviour flew on through it.
+### Version history - verified against the tree, not assumed
+
+An earlier revision of this issue dated the whole behaviour to the stage 0 work and cited the wrong
+commit. Corrected:
+
+| Version | Commit | What changed |
+|---|---|---|
+| **V5.1.13** | `aae225b5c6` | The lifecycle state machine lands. RUN already faults on `status_is_fault()`, which **already lists `0xA`**, and the FAULT arm already calls `queue_enable(false)`, which loops over all three axes. **A single `0xA` frame has taken RUN to FAULT and disabled every axis since this version.** |
+| **V5.1.31** | `819da6a1d6` | `GIMBAL-005a` stage 0. The RUN test is broadened from `status_is_fault()` to `!status_is_enabled()`, so `0x0` disabled and the undefined codes `0x2`-`0x7` and `0xF` fault as well. **This did not change the handling of `0xA`** or of any of the seven listed fault codes. |
+| **V5.1.31** | `b25ad80c2a` | `GIMBAL-007` residual fix. The FAULT arm also calls `invalidate_origin()`. **The origin loss is the genuinely new part of this chain**, and the only part introduced on 2026-12-06. |
+
+`47de7290b2`, cited in the first revision, is a different stage 0 commit - "refuse RUN without a
+valid origin" - and is not the origin of this policy. **The version was not bumped for any of the
+three 2026-12-06 commits**; all of them sit at `PNU_OFP V5.1.31`.
+
+The 2026-12-06 broadening was a deliberate fix, not an oversight: a motor reporting a code this
+driver has no model for is not known to be holding the payload, and the previous behaviour flew on
+through it. But the `0xA` case this issue is really about predates it by eighteen versions.
 
 ### Unverified - real motor fault semantics
 
@@ -749,9 +799,20 @@ display the status feedback:
    actively harmful. A single `status_is_fault()` verdict for all of them is probably wrong, and
    probably wrong in both directions.
 
-**This is coupled to `GIMBAL-006`.** The current behaviour was tolerable while the drive was
-assumed to limit its own output. `GIMBAL-006` item 2 is unverified, so the exposure cannot even be
-sized yet.
+### Two separate behaviours that must not be conflated
+
+| | What it is | Status |
+|---|---|---|
+| **Motor-driver torque behaviour during a fault** | What the CubeMars drive itself does to its output when it reports a non-`0x1` code - whether it keeps producing torque, folds back, freewheels or latches off, and whether it holds the axis or drops it | **UNVERIFIED.** Not observable in the vendor utility, which does not display status at all. No CubeMars motor has produced a status code for this project |
+| **FC fault response** | What `AP_PNUGimbal` does on receiving that code - FAULT, all-axis disable, origin invalidation, no recovery before reboot | **CONFIRMED FROM SOURCE**, and partly from SITL case `S0-11` |
+
+The FC response is fully known and the drive behaviour is entirely unknown, so **the combined
+physical outcome is unknown**: the FC commanding a disable says nothing about whether the drive was
+already holding, already slipping, or already off. Reasoning about payload safety requires both
+halves, and only one is in hand.
+
+**This is coupled to `GIMBAL-006`.** The FC's response was tolerable while the drive was assumed to
+limit its own output. `GIMBAL-006` item 2 is unverified, so the exposure cannot even be sized yet.
 
 ### Future policy alternatives - none selected
 
@@ -769,6 +830,22 @@ latch, and whether torque continues, would be a guess at safety-critical logic.
 this behaviour is exercised in flight, not after. Evidence for 1-4 is to be gathered on the bench,
 with the FC attached and logging, alongside the `GIMBAL-006` commissioning measurements. Flight
 exposure is not a means of collecting it.
+
+### Pending verification - NOT EXECUTED
+
+| Case | Setup | Expected | Status |
+|---|---|---|---|
+| **S9-1** | Reach RUN with a valid origin and feedback flowing. Inject **exactly one** feedback frame carrying `0xA` on one axis, with the **immediately following frame back at `0x1`** | `RUN -> FAULT (fault reported)`; `queue_enable(false)` for **all three** axes; `origin lost (motors disabled), homing required`; `_homed_this_boot` cleared; no recovery without a reboot | **PENDING. NOT RUN.** No result is claimed |
+
+**S9-1 is not S0-11.** `S0-11` injected a **persistent** fault status and confirmed the chain; it
+does not demonstrate that a **single** frame is sufficient. That currently rests on reading the
+source - there is no counter and no debounce in the RUN branch - and S9-1 is what would confirm it
+on real firmware.
+
+**A harness gap blocks it today.** The fake gimbal's console offers `fault AXIS CODE` and
+`clear [AXIS]`, which set and clear a **sticky** status. **There is no way to emit a one-frame
+status pulse**, so S9-1 needs a new fake-gimbal capability before it can run. That capability is
+tooling, not firmware, and is not proposed here.
 
 ### What the existing logs do and do not capture
 
