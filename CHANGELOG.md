@@ -21,6 +21,101 @@ A feature exercised only in SITL is **not** hardware-verified. Entries say so ex
 
 ---
 
+## Tools, 2026-12-06 - scripted feedback for the fake gimbal (no version bump)
+
+**`GIMBAL-005a` stage 2. No firmware change** - nothing under `libraries/` or `ArduCopter/`
+is touched, so the aircraft is byte-identical to the stage 0 commits. This is the tooling
+that stage 0's validation was deferred to, plus one simulator bug that would have made that
+validation worthless.
+
+**Changes**
+
+- **The fake gimbal no longer reports `TMAX` as its torque.** `gimbal_model.py` returned
+  `limits.t_max` for every non-MIT command, reasoning that the cascaded loops' torque is
+  not host-visible and `t_max` was the honest bound. It is not a bound - it is the
+  **encoding range**, the one number `GIMBAL-006` says a torque threshold must never be
+  derived from. Under `GIMBAL-002`'s mandatory torque corroboration an axis would have
+  reported 10 N.m from the first tick, so an 80 percent condition was satisfied before it
+  touched anything and a Pos-Vel homing rehearsal would have gone green while testing
+  nothing. It had never fired because the fake has never been run in a non-MIT mode.
+  A non-MIT axis now reports near zero running free and `DEFAULT_STALL_TORQUE_NM` once held
+  against something, settable with `--stall-torque` or the `stall-torque` console command.
+  The default **0.1 N.m** sits near the MIT path's 0.087 N.m at the shipped homing
+  defaults, so changing `CAN_Dn_PNU_MODE` does not silently change how hard the fake leans
+  on its stops.
+- **Scripted feedback.** `freeze [AXIS]` stops the kinematics and hands position, velocity
+  and torque to the console; `thaw` gives them back. New `vel AXIS DEG_S` and
+  `torque AXIS NM`, plus `--freeze` at startup. A frozen axis still decodes commands, still
+  counts them and still sends feedback - it reports exactly what the test said. No extra
+  plumbing was needed to script it: `run_all3.sh say gimbal torque roll 0.85` already
+  reaches the console through the FIFO.
+- **`run_all3.sh --gimbal-mode mit|posvel|vel`** sets `CAN_D1_PNU_MODE` **and** the fake's
+  `--mode` from one variable. They had agreed by luck before - the parameter was hardcoded
+  `0` and the fake defaulted to `mit` - and the fake drops every frame whose mode bits do
+  not match, so a mismatch looks exactly like a dead motor. An unknown name now aborts the
+  run instead of configuring one side of the bus and not the other.
+
+**Correction to the entry below, 2026-12-06**
+
+The stage 0 entry and commit `47de7290b2` both say the armed-and-unhomed path was
+"reachable today with `PNU_HOME = 1`". **That was wrong.** Reaching it needs the mount to
+re-enter INIT while armed and unhomed, and the only route into INIT after boot is
+`request_clear_errors()` - which has **no caller anywhere in the tree**. The branch was
+unreachable in the shipped firmware; the fix is **defensive rather than corrective**. The
+hazard returns the moment a fault-clear trigger is added, so nothing about the fix changes -
+only the claim about reachability. Recorded as **`GIMBAL-008`**, which also covers the two
+further consequences: FAULT is terminal until a power cycle, and `PNU_HOME = 0`'s documented
+remedy of setting the zero by hand has nothing to set it with.
+
+**What the fake can and cannot do, audited 2026-12-06**
+
+| Capability | State |
+|---|---|
+| Arbitrary status-code injection, per axis | **yes** - `fault AXIS CODE`, any nibble |
+| Controlled feedback rate | **yes** - `fb periodic N`, `per-command`, `off`; **global, not per axis** |
+| Feedback dropout and recovery | **yes but global** - `silent` / `resume` / `fb off`. There is **no per-axis dropout** |
+| Scripted position, velocity and torque | **yes, new** - `freeze` plus `pos` / `vel` / `torque` |
+| Simulated motor reboot | **partial** - the gap and the status are reachable, the encoder re-zero is not: `set_zero()` has no console command |
+| Single-shot feedback, one frame on demand | **no** |
+
+**Verification**
+
+- **Unit test.** 137 tests pass across `Tools/pnu/sitl_can/`, six of them new, including the
+  explicit regression test for the `TMAX` false green. `flake8` clean on the directory,
+  `bash -n run_all3.sh` clean.
+- **The stage 0 integration matrix has NOT been run.** It is written down, it needs a
+  `vcan0` SITL session, and two of its eight cases are blocked on `GIMBAL-008`.
+- `homing_stalled()`'s sample gating was verified **by source reading, not by execution**: a
+  tick with no new frame returns false and mutates no state, and `frame_cnt` is incremented
+  on every accepted frame regardless of payload, so a new frame carrying an unchanged
+  encoder position is correctly counted as a new sample.
+
+**Known Limitations**
+
+- **Nothing here is evidence about a CubeMars drive.** The stall torque is a simulator
+  abstraction - there is no position loop, no velocity PI and no integrator anywhere in
+  `gimbal_model.py` - and the step to it has **no time constant**, deliberately, because the
+  real drive's wind-up takes a time nobody has measured. `PNU_HTMS` cannot be tuned here.
+- **One matrix case was withdrawn during review, and it found a residual gap.** S0-4 was
+  to be the benign counterpart of the armed-and-unhomed case: a fault recovered while armed
+  with the origin still valid. No such case exists - every entry into FAULT queues a motor
+  disable, and a disable invalidates the origin. That exposed what `GIMBAL-007` now records
+  as a residual gap: `invalidate_origin()` fires only on feedback loss, so a status fault
+  with feedback still flowing leaves `_homed_this_boot` set although the disable destroyed
+  the origin. Nothing consumes that stale flag today **only** because `GIMBAL-008` makes
+  INIT unreachable. The two mask each other and the `GIMBAL-007` gap must be closed first,
+  or in the same change. **Not fixed here** - stage 2 adds no firmware.
+- **A frozen axis ignores its own enable and status.** `step()` returns before the
+  enabled/status checks, so `fault AXIS CODE` on a frozen axis will not zero its reported
+  velocity the way it does on a live one. That is correct for scripted mode - the console
+  owns the state - but it is a trap worth knowing.
+- **No per-axis dropout and no single-shot feedback**, so some stage 0 and stage 5 cases can
+  only be approximated. Listed above rather than implemented, pending direction.
+- Stage 0 and stage 2 are **implemented, not verified**. No CubeMars motor has ever turned,
+  and the real C++ state machine has still never run against any of this.
+
+---
+
 ## Firmware, 2026-12-06 - the mount refuses to run without a valid origin (no version bump)
 
 **`GIMBAL-005a` stage 0.** Three commits, one logical change each, every one building on its own.

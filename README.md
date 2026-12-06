@@ -296,15 +296,21 @@ Unlike step 3f, most of this is code in this repository. Stages 0-2 carry no Pos
 and can start now; stage 5 cannot start until the `GIMBAL-006` commissioning answers exist,
 because several of them change its logic rather than only its constants.
 
-| Stage | Content | Blocked on |
+| Stage | Content | Status |
 |---|---|---|
-| **0** | Safety fixes that stand alone - the armed path that lets an unhomed mount reach RUN, origin invalidation on feedback loss, unlisted status codes in RUN, sample gating in `homing_stalled()` | nothing |
-| **1** | A gimbal dataflash record carrying torque, which `HTTH` and `HTMS` cannot be tuned without | nothing |
-| **2** | Scripted-feedback mode in the fake gimbal, so the endpoint logic has somewhere honest to run | nothing |
-| **3** | Pos-Vel in RUN - `CAN_Dn_PNU_PVEL`, and the speed-limit field that is currently always 0 | nothing |
-| **4** | The host-side midpoint offset, and relocating the mechanical clamp it invalidates | stage 3 |
-| **5** | Pos-Vel homing - `GIMBAL-002` | **`GIMBAL-006`** |
-| **Docs** | Appendix 1 items 2, 4 and 5 of the CubeMars protocol note | **PNU** |
+| **0** | Safety fixes that stand alone - the armed path that lets an unhomed mount reach RUN, origin invalidation on feedback loss, unlisted status codes in RUN, sample gating in `homing_stalled()` | **IMPLEMENTED 2026-12-06**, build only. **SITL verification outstanding** |
+| **1** | A gimbal dataflash record carrying torque, which `HTTH` and `HTMS` cannot be tuned without | not started |
+| **2** | Scripted-feedback mode in the fake gimbal, so the endpoint logic has somewhere honest to run | **IMPLEMENTED 2026-12-06**, unit test only. **The stage 0 matrix has not been run** |
+| **3** | Pos-Vel in RUN - `CAN_Dn_PNU_PVEL`, and the speed-limit field that is currently always 0 | not started |
+| **4** | The host-side midpoint offset, and relocating the mechanical clamp it invalidates | not started, after stage 3 |
+| **5** | Pos-Vel homing - `GIMBAL-002` | not started, gated on **`GIMBAL-006`** |
+| **Docs** | Appendix 1 items 2, 4 and 5 of the CubeMars protocol note | not started, **PNU-owned** |
+
+**Implementation complete is not verification complete.** Stages 0 and 2 are written, built
+and unit-tested; **neither has been exercised against the real C++ state machine**, because
+that needs a `vcan0` SITL run and the stage 0 integration matrix has not been run. Two of
+the four stage 0 fixes cannot be reached in SITL at all until `GIMBAL-008` is resolved -
+nothing in the tree can clear a FAULT, so the mount can never re-enter INIT.
 
 **Nothing in stages 3-5 may be enabled by default.** `CAN_Dn_PNU_MODE` stays 0, `PNU_HOME` stays
 0 and the proposed `PNU_TL*` torque limits stay 0 until hardware says otherwise.

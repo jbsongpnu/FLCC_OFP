@@ -309,11 +309,38 @@ lands.
 |---|---|---|
 | **0** | **Safety fixes, independent of Pos-Vel.** Refuse ALIGN when the origin is invalid and the vehicle is armed; invalidate the origin on any post-homing feedback loss; treat unlisted status codes as faults in RUN; gate `homing_stalled()` on a changed `frame_cnt` so one sample is not counted many times | **DONE 2026-12-06** in three commits. **Build only** - validation waits for stage 2 |
 | **1** | **A gimbal dataflash record** - per axis position, velocity, **torque**, status, freshness and `frame_cnt`. Prerequisite for tuning `HTTH` and `HTMS` at all, and the same record step 3f needs | **NOT STARTED** |
-| **2** | **Scripted-feedback mode in the fake gimbal** - console or script control of per-axis position, torque and status with the kinematic model frozen. Plus the `impedance_torque()` fix and `--mode` plumbing in `run_all3.sh`. **Also carries stage 0's validation**, which is why it is not merely tooling | **NOT STARTED** |
+| **2** | **Scripted-feedback mode in the fake gimbal** - console or script control of per-axis position, torque and status with the kinematic model frozen. Plus the `impedance_torque()` fix and `--mode` plumbing in `run_all3.sh`. **Also carries stage 0's validation**, which is why it is not merely tooling | **IMPLEMENTED 2026-12-06**, unit test only. **The stage 0 matrix has not been run** - see the gaps below |
 | **3** | **Pos-Vel in RUN.** `CAN_Dn_PNU_PVEL`, used by `send_motion()`'s `POS_VEL` branch; the `KPMAX`/`KDMAX` check becomes MIT-conditional. Makes the mount commandable in mode 1 for the first time | **NOT STARTED** |
 | **4** | **The host-side midpoint offset.** `_mid_offset_rad[]`, applied once in `set_target()` and once in `get_feedback()`; **the mechanical clamp relocates to the mount frame**; round-trip identity tests | **NOT STARTED** |
 | **5** | **Pos-Vel homing** - `GIMBAL-002`. Leashed ramp, the seven-condition candidate test, the single exposure clock and `HCMAX`, revised backoff, the `HTOL`-only travel band, offset latch, `ZERO` phase removed | **NOT STARTED, gated on `GIMBAL-006`** |
 | **Docs** | Appendix 1 items 2, 4 and 5 of `PNUGimbal_CAN_Protocol_Type_CubeMars.md` - **PNU-owned, on the critical path and not ours**; then `README.md` section 8, the known-good set including the motor-side configuration, and `CHANGELOG.md` with a version bump | **NOT STARTED** |
+
+**The stage 0 verification matrix. NOT YET RUN.** Base:
+`run_all3.sh --opts 3 --gimbal-mode mit --fb-mode periodic --fb-rate 50`, watching
+`gimbal.log` and the statustexts. Every case drives the real C++ state machine.
+
+| # | Fix | Action | Expected | State |
+|---|---|---|---|---|
+| S0-1 | origin | `--gimbal-home`, reach RUN, `say gimbal silent`, wait > 500 ms | `feedback lost after N frames` x3, **`origin lost (feedback lost), homing required`**, `RUN -> FAULT` | ready |
+| S0-2 | origin | then `say gimbal resume` | feedback returns, mount **stays** FAULT, **no** automatic re-home | ready |
+| S0-3 | armed | armed via `ARMING_SKIPCHK` bit 16, unhomed, clear the fault | `armed and not homed - mount refused`, `INIT -> FAULT` | **blocked, `GIMBAL-008`** |
+| S0-4 | armed | *was: homed, then armed, then fault and clear, expecting ALIGN* | - | **WITHDRAWN** - see below |
+| S0-5 | status | `say gimbal fault roll 0` in RUN | `roll axis not enabled (status 0x0)`, `RUN -> FAULT` | ready |
+| S0-6 | status | `say gimbal fault pitch 3` in RUN | `pitch axis not enabled (status 0x3)` - the undefined code | ready |
+| S0-7 | status | `say gimbal fault yaw A` in RUN | `yaw axis fault reported (status 0xa)` - regression, listed codes unchanged | ready |
+| S0-8 | samples | homing at `--fb-rate 5`, compared against `--fb-rate 50` | same endpoints and travel, no early endpoint at the low rate | ready |
+| S0-9 | samples | `--param` with `CAN_D1_PNU_HSTL 100`, `--fb-rate 3` | the stall is declared at the **frame** boundary near 333 ms, not the **tick** boundary near 100 ms - a difference the pre-`c99f88122b` code could not produce | ready |
+| S0-10 | regression | boot with `PNU_HOME=0`, the shipped default | `PNU_HOME=0, zero not found` then ALIGN -> RUN, unchanged | ready |
+
+**S0-4 is withdrawn because it has no valid instance.** It was meant to be the benign
+counterpart to S0-3 - a fault recovered while armed, with the origin still good. There is
+no such case. **Every entry into FAULT queues a motor disable**, a disable invalidates the
+origin, and so no fault can be recovered from with a demonstrably valid origin. What the
+firmware would currently *do* in that situation is governed by the residual gap in
+`GIMBAL-007`, not by a legitimate recovery path, and the case must not be written as if a
+pass were the correct outcome.
+
+Eight of the ten are runnable the moment a `vcan0` exists. S0-3 needs `GIMBAL-008`.
 
 **Why stage 0 went first.** Those four items were defects in the firmware as it stood, they are
 small, and they are reviewable without the homing rewrite in the way. One of them - the armed path
@@ -455,12 +482,27 @@ treated as valid. An FC reboot additionally loses the software midpoint offset, 
 **Either a motor reboot or an FC reboot therefore invalidates the homing result**, and normal
 operation must stay inhibited until homing has run again.
 
-| Event | Origin | Required response |
-|---|---|---|
-| FC reboot | lost | `_homed_this_boot` is false with RAM - already correct, homing re-runs |
-| Motor disable / enable | **lost** | clear the offset and `_homed_this_boot` |
-| Motor reboot | **lost** | clear the offset and `_homed_this_boot` |
-| Encoder reference changed in the utility | lost | covered - `PNU_MAINT` latches until reboot |
+| Event | Origin | Required response | Implemented? |
+|---|---|---|---|
+| FC reboot | lost | `_homed_this_boot` is false with RAM, homing re-runs | **yes**, and always was |
+| Motor reboot | **lost** | clear the offset and `_homed_this_boot` | **yes** - surfaces as feedback loss, `47de7290b2` |
+| Motor disable / enable | **lost** | clear the offset and `_homed_this_boot` | **NO** - see the residual gap below |
+| Encoder reference changed in the utility | lost | `PNU_MAINT` latches until reboot | **yes**, and always was |
+
+**RESIDUAL GAP, recorded 2026-12-06 and deliberately not fixed in stage 0.**
+`invalidate_origin()` has exactly one call site - `check_feedback_timeout()`. So the origin
+is discarded when an axis stops reporting, and **not** when it is merely disabled. That
+matters because **every entry into FAULT queues a motor disable**: `set_state()`'s
+`MAINTENANCE`/`FAULT` arm calls `queue_enable(false)`, and `allow_transmit()` keeps the
+driver talking just long enough to flush it. A status fault with feedback still flowing -
+`fault roll A` on the bench, an overcurrent in the air - therefore disables the motors,
+which invalidates the origin, while `_homed_this_boot` stays set.
+
+**Nothing currently consumes that stale flag**, because the only route back to INIT is the
+uncallable `request_clear_errors()` - `GIMBAL-008`. The two issues mask each other, and
+closing `GIMBAL-008` without closing this one would open the hazard stage 0 exists to
+prevent: a cleared fault leading to ALIGN and then RUN on an origin the disable destroyed.
+**Close this one first, or in the same change.**
 
 The source comment that says *"the encoder zero lives in the drive and survives a disable/enable,
 only removing power loses it"* is **contradicted by this confirmation** and must be corrected,
@@ -483,7 +525,16 @@ A fault cleared in flight routes an **unhomed** mount to ALIGN and then RUN, whe
 returns true, mount targets are accepted and the mechanical clamp is referenced to an origin that
 does not exist. The existing comment justifies this as an `ARMING_SKIPCHK` bit 16 escape hatch,
 which was defensible while origin persistence was merely assumed. With the loss confirmed it is the
-condition PNU explicitly forbids, and it was reachable with `PNU_HOME = 1`.
+condition PNU explicitly forbids.
+
+**CORRECTION, 2026-12-06.** This entry and commit `47de7290b2` both said the path was
+"reachable today with `PNU_HOME = 1`". **That was wrong.** Reaching it needs the mount to
+re-enter INIT while armed and unhomed, and the only route into INIT after boot is
+`request_clear_errors()` - which has **no caller anywhere in the tree** (`GIMBAL-008`). So
+the branch was unreachable in the shipped firmware, the fix is **defensive rather than
+corrective**, and it cannot be exercised in SITL until a fault-clear trigger exists. The
+hazard it guards against is real and returns the moment such a trigger is added; nothing
+about the fix changes. Only the claim about reachability does.
 
 **FIXED in `47de7290b2`, 2026-12-06.** The chain is reordered rather than guarded, because the old
 ordering also mislabelled the benign case - a mount that had homed and was then armed was told
@@ -525,6 +576,55 @@ axis commanded to the angle it held at invalidation (origin-free, because it is 
 targets refused, `healthy()` false. PNU's instruction is to handle the condition consistently with
 existing fault handling, which points at FAULT; the payload-support argument points at the hold
 state. **This is a safety decision for PNU and is the one to escalate first.**
+
+## GIMBAL-008 - FAULT cannot be cleared, and the zero cannot be set by hand
+
+| | |
+|---|---|
+| **Status** | OPEN. Found 2026-12-06 while preparing the `GIMBAL-005a` stage 0 SITL matrix |
+| **Component** | `libraries/AP_PNUGimbal/AP_PNUGimbal_Backend.{h,cpp}` - `request_clear_errors()`, `request_zero()` |
+| **Versions** | present since 5.1.13 |
+| **Related** | `GIMBAL-002`, `GIMBAL-007`, `GIMBAL-005a` stages 0 and 2 |
+
+**Both operator actions are public, both are documented as the operator's route, and
+neither has any production caller.** Not a MAVLink handler, not a parameter, not an
+auxiliary function, not the mount layer, not a test. The only references in the tree are
+the declaration, the definition and one comment that names `request_clear_errors()` as the
+way out of FAULT.
+
+```
+grep -rn "request_clear_errors\|request_zero" --include=*.cpp --include=*.h .
+```
+
+returns their declaration, their definition and one comment. No MAVLink command, no
+parameter, no auxiliary function and no mount-layer call reaches either.
+
+**Four consequences.**
+
+1. **FAULT is terminal until a power cycle.** `run_state_machine()` says both terminal
+   states are "terminal until something explicitly clears them. FAULT is left by
+   `request_clear_errors()`" - which nothing calls. A gimbal that faults stays faulted.
+2. **`PNU_HOME = 0` has no remedy.** That path warns "zero not found - limits are
+   relative" and the design says the zero "has to be set by hand". There is nothing to set
+   it with. This matters directly to `GIMBAL-002` option 1, which proposed leaving homing
+   off and setting the zero manually - that option does not currently exist.
+3. **It made `GIMBAL-007`'s armed-and-unhomed branch unreachable**, because the only route
+   back into INIT is through the uncalled function. See the correction in that entry.
+4. **Two of the four stage 0 fixes cannot be reached in SITL**, which is why the stage 0
+   integration matrix is blocked on this rather than on the fake gimbal.
+
+**It masks a second defect, and the order of fixing matters.** `GIMBAL-007` records a
+residual gap: entering FAULT disables the motors, which invalidates the origin, but
+`invalidate_origin()` only fires on feedback loss, so `_homed_this_boot` can survive a
+status fault that destroyed the origin. Nothing consumes that stale flag today **only**
+because this issue makes INIT unreachable. **Closing this issue alone would open that
+hazard.** Close the `GIMBAL-007` gap first, or in the same change.
+
+**What a trigger would look like** - a design decision, not taken here. A MAVLink
+`MAV_CMD_`, an auxiliary function, or a write-one-shot parameter are all plausible; the
+arming interlock and the `MAINTENANCE` latch both have to keep working whichever is chosen,
+and a clear that can be issued in flight needs the same scrutiny `GIMBAL-007` gave to
+re-homing in flight.
 
 ## SAR-001 - `0x404` carries no measured attitude
 
