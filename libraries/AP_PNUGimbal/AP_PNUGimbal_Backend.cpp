@@ -310,8 +310,14 @@ void AP_PNUGimbal_Backend::run_state_machine(void)
                 report_axis_fault(axis, "feedback lost");
                 return;
             }
-            if (status_is_fault(_axis[axis].feedback.status)) {
-                report_axis_fault(axis, "fault reported");
+            // ANYTHING THAT IS NOT ENABLED FAULTS HERE, not only the codes sec 7's table
+            // lists.  A motor reporting 0x0 disabled is not holding the payload, and a code
+            // the table does not define is a drive doing something this driver has no model
+            // for.  Flying on through either of those because status_is_fault() happens to
+            // return false was a gap rather than a decision.
+            if (!status_is_enabled(_axis[axis].feedback.status)) {
+                report_axis_fault(axis, status_is_fault(_axis[axis].feedback.status)
+                                        ? "fault reported" : "not enabled");
                 return;
             }
         }
