@@ -144,7 +144,8 @@ itself flown**. See `CHANGELOG.md` and `GCS-005`.
 **V5.1.30** makes the logs readable and fixes the one column that was wrong. `README.md`
 sections 9 and 10 now document **every PNU dataflash record field by field** - the twelve
 PMU and ECU records, the three SAR records, and what `MNT` and `MSG` do and do not say
-about the gimbal, which writes no record of its own. Writing that down found three defects
+about the gimbal, which at that version wrote no record of its own - `GIMB` arrived with
+`GIMBAL-005a` stage 1, section 10.5.1. Writing that down found three defects
 in the records themselves. **`SARN.Seq` logged the sequence counter rather than the byte
 packed into `0x404` B6**, so every row read one higher than the wire - an off-by-one in the
 single column a dispute with Lumir over a missing bundle would be settled on; `_att_seq_tx`
@@ -292,15 +293,15 @@ retuned continuously against varying gains or the axis flutters. The mode is wri
 utility and the motor is power-cycled, so there is no runtime switch and **no hybrid**: homing
 cannot run in MIT and flight in Pos-Vel within one power cycle.
 
-Unlike step 3f, most of this is code in this repository. **Stages 0 and 2 are done**; stage 1
-carries no Pos-Vel dependency and can start now; stage 5 cannot start until the `GIMBAL-006`
+Unlike step 3f, most of this is code in this repository. **Stages 0, 1 and 2 are done**; stage
+3 carries no further dependency and can start now; stage 5 cannot start until the `GIMBAL-006`
 commissioning answers exist, because several of them change its logic rather than only its
 constants.
 
 | Stage | Content | Status |
 |---|---|---|
 | **0** | Safety fixes that stand alone - the armed path that lets an unhomed mount reach RUN, origin invalidation on feedback loss, unlisted status codes in RUN, sample gating in `homing_stalled()` | **IMPLEMENTED and SITL-VERIFIED 2026-12-06** - 8 of 8 executable acceptance cases pass against the real C++ state machine. **No hardware verification** |
-| **1** | A gimbal dataflash record carrying torque, which `HTTH` and `HTMS` cannot be tuned without | not started |
+| **1** | A gimbal dataflash record carrying torque, which `HTTH` and `HTMS` cannot be tuned without | **IMPLEMENTED and SITL-VERIFIED 2026-12-06** - `GIMB`, section 10.5.1. **No hardware verification** |
 | **2** | Scripted-feedback mode in the fake gimbal, so the endpoint logic has somewhere honest to run | **DONE 2026-12-06.** It did its job: the stage 0 matrix ran against it and found a residual gap in stage 0 itself |
 | **3** | Pos-Vel in RUN - `CAN_Dn_PNU_PVEL`, and the speed-limit field that is currently always 0 | not started |
 | **4** | The host-side midpoint offset, and relocating the mechanical clamp it invalidates | not started, after stage 3 |
@@ -441,6 +442,7 @@ evidence.**
 | Scheduler unchanged by the two new records: 20 long loops, 3332 us max, identical to V5.1.27 | 2026-11-11 |
 | `GIMBAL-005a` stage 0: all 8 executable acceptance cases of the 10 written, on the real C++ state machine. Origin discarded at **57.500 s**, exactly `FB_TIMEOUT_MS`; status `0x0` and the undefined `0x3` now fault; homing identical at 50, 5 and 3 Hz feedback. S0-3 blocked by `GIMBAL-008`, S0-4 withdrawn | 2026-12-06 |
 | `GIMBAL-007` origin-invalidation gap: S0-11 fails before the fix and passes after; `origin lost` still prints exactly once when both triggers fire, and zero times on a mount that never homed | 2026-12-06 |
+| `GIMBAL-005a` stage 1 `GIMB`: 46.1 Hz per axis, 42 B/row, **5.82 kB/s**. Injected 0.85 N.m logged as **0.8474**, inside one 12-bit step; raw status `0x3` preserved; a dropout saturates `Age` and freezes `FCnt`; the whole Appendix 1 phase sequence readable from the record. Main loop 399.8 Hz and `PM.MaxT` 3332 us, both unchanged | 2026-12-06 |
 
 ### Verified by build and unit test only
 
@@ -1168,12 +1170,13 @@ sender is still in the log. It is the only record of who sent one.
 and ground stations differ - Mission Planner is 190, KGCS need not be - so a filter would be
 invented rather than specified. `SYS` *is* enforced, against `MAV_GCS_SYSID`: see GCS-002.
 
-### 10.5 The gimbal writes no record of its own
+### 10.5 `MNT` is the command chain, `GIMB` is the motor
 
-`AP_PNUGimbal_Backend`, `AP_PNUGimbal_CubeMars` and `AP_PNUGimbal_Homing` contain **no call
-to `AP::logger()` anywhere**. The only dataflash record touching the gimbal is the standard
-ArduPilot `MNT`, written by the mount front end, and **both halves of it come from the same
-command chain**. The CubeMars encoder feedback reaches it nowhere.
+Until `GIMBAL-005a` stage 1 the gimbal wrote no record of its own, and the only dataflash
+record touching it was the standard ArduPilot `MNT`. **`GIMB` now carries the measured
+state of all three axes** - section 10.5.1 - but `MNT` is unchanged and still has to be read
+for what it is, because **both halves of it come from the same command chain** and the
+CubeMars encoder feedback reaches it nowhere.
 
 | `MNT` field | What it holds for this mount | Frame |
 |---|---|---|
@@ -1207,6 +1210,71 @@ NaN** - the target type is still `RATE`.
 Read correctly, `DRoll` against `Roll` is what makes step 1b provable from a log with no
 motors connected: the difference **is** the AHRS stabilisation correction the FC computed.
 What no `MNT` row can show is whether a motor went anywhere near it.
+
+#### 10.5.1 `GIMB` - the measured state of each axis
+
+**One row per axis per sample**, written by `AP_PNUGimbal_Backend::log_feedback()` from the
+CAN driver thread. The three axes arrive in separate CAN frames at independent times, so
+they get separate rows rather than one wide row that would force a shared timestamp none of
+them has.
+
+| Field | Type | Unit | Meaning |
+|---|---|---|---|
+| `TimeUS` | u64 | us | **log-write time**, not CAN reception time - see the timestamp note below |
+| `I` | u8 | instance | axis: **0 roll, 1 pitch, 2 yaw** |
+| `Pos` | float | deg | measured angle, **motor frame** |
+| `Cmd` | float | deg | **last position actually transmitted**, motor frame. `NaN` before the first one and in velocity mode |
+| `Vel` | float | deg/s | measured rate, motor frame |
+| `Trq` | float | N.m | measured torque, scaled by `CAN_Dn_PNU_TMAX` |
+| `Stat` | u8 | - | **raw** status nibble, not normalised: `0x0` disabled, `0x1` enabled, `0x8`-`0xE` the sec 7 faults, anything else undefined |
+| `Age` | u16 | ms | now minus `feedback.last_update_ms`. **65535 means saturated or never valid** |
+| `TxA` | u16 | ms | now minus the time `Cmd` was transmitted. **65535 means nothing has been sent** |
+| `FCnt` | u32 | - | accepted feedback frames for this axis since boot |
+| `New` | u8 | - | 1 if this row carries feedback the previous **emitted** row did not |
+| `Val` | u8 | - | `feedback.valid` - 0 once the 500 ms timeout has fired |
+| `St` | u8 | - | lifecycle: **0 INIT, 1 HOMING, 2 ALIGN, 3 RUN, 4 MAINTENANCE, 5 FAULT** |
+| `HPh` | u8 | - | homing phase: 0 SEEK_CW, 1 BACKOFF_CW, 2 RESEEK_CW, 3 SEEK_CCW, 4 BACKOFF_CCW, 5 RESEEK_CCW, 6 VALIDATE, 7 GOTO_MID, 8 SETTLE, 9 ZERO, 10 VERIFY |
+| `HAx` | u8 | instance | the axis homing is currently working on |
+
+**42 bytes per row**, three rows per sample, at a fixed divisor of 2 on the driver tick.
+Nominally 50 Hz; **measured 46.1 Hz per axis**, because the driver thread achieves about
+90 Hz rather than its nominal 100 - the same nominal-versus-measured gap `PNUCAN-001`
+records. **5.82 kB/s, about 10.5 MB per 30 minutes**, measured.
+
+**Six things to know before reading one.**
+
+1. **Every measured column is in the MOTOR frame.** No `CAN_Dn_PNU_DRLL`/`DPIT`/`DYAW`
+   direction and no midpoint offset is applied, because this is what the state machine and
+   the homing detector actually decide on. Multiply by the configured direction to read it
+   in the mount's convention.
+2. **`TimeUS` is when the row was written, not when the frame arrived.** `Age` is measured
+   from `last_update_ms`, which `handle_frame()` sets when it *processes* the frame. The
+   driver already receives a hardware `rx_time_us` in `AP_PNU_CAN::rx_spin()` and discards
+   it; plumbing that through would change `handle_frame()`'s signature for the PMU and the
+   SAR too, so it was deferred. The error is bounded by one RX drain.
+3. **`Cmd` and `Pos` are asynchronous and are not a tracking pair.** `Cmd` is as old as
+   `TxA` says and `Pos` as old as `Age` says. In any state that does not transmit -
+   MAINTENANCE, FAULT, or RUN before the first target - `Cmd` holds its last value
+   unchanged while `TxA` grows without bound. A dropout run reached `TxA` = 8824 ms.
+4. **`Cmd` is the pre-encoding float, and "transmitted" means the CAN interface accepted
+   the frame.** Not an acknowledgement, not arbitration success, and not confirmation that
+   a motor received or acted on anything - the GLII protocol has no acknowledgement at all.
+   The motor receives the quantised field, 16 bits over +-`PNU_PMAX` in MIT.
+5. **`New` is not a write-success indicator.** A non-critical `Write()` is dropped when the
+   logger buffer is full, and that happens after `New` is decided - so a row that never
+   reaches the file still advances the counter it is compared against. **When rows are
+   missing, `FCnt` deltas are authoritative and `New` is not.**
+6. **`HPh` and `HAx` mean nothing outside HOMING.** They are only ever written by
+   `homing_set_phase()`, so on any row with `St != 1` they hold whatever the last homing
+   run left behind - `SEEK_CW` and axis 0 if it never ran, `VERIFY` and axis 2 after a
+   successful one. `St` is always meaningful.
+
+**What `GIMB` cannot establish.** Inter-frame jitter: `FCnt` deltas give the achieved rate
+over any window, which is what `GIMBAL-001` needs measured, but the distribution inside that
+window is a `candump` question on a bench. And `Trq` is only as true as `CAN_Dn_PNU_TMAX` is
+- a mismatch against the drive mis-scales it in exactly the silent way `GIMBAL-005` records.
+`PNU_HTMS` cannot be chosen until `GIMBAL-001` measures the real feedback rate, nor
+`PNU_HTTH` until `GIMBAL-006` commissions `PNU_TL*`.
 
 ### 10.6 Statustext is the gimbal's real log
 
@@ -1255,10 +1323,11 @@ carry no numbers that can be plotted, lose anything past 50 characters, and depe
 being open at the moment they are emitted - which, for homing, means `LOG_DISARMED`. It is
 the same gap that `V5.1.25` closed for `SARS` and the PMU records, still open on the gimbal.
 
-### 10.7 Decoded, timestamped, and never logged
+### 10.7 What `AP_PNUGimbal_Feedback` holds
 
-`AP_PNUGimbal_Feedback` is populated per axis on every accepted CAN frame and **nothing
-consumes it**. Each of the three axes already holds:
+`AP_PNUGimbal_Feedback` is populated per axis on every accepted CAN frame. It was decoded,
+timestamped and consumed by nothing at all until `GIMBAL-005a` stage 1; **`GIMB` now carries
+every member of it** - section 10.5.1. Each of the three axes holds:
 
 | Member | Meaning |
 |---|---|
@@ -1269,10 +1338,11 @@ consumes it**. Each of the three axes already holds:
 | `last_update_ms` `frame_cnt` `valid` | Freshness, accepted-frame count, and whether the axis has ever reported |
 
 This is the same data step 3f needs for `SARN.AFlg` and `0x404`, and it is why GIMBAL-001
-blocks that step: **if the motors answer only when commanded rather than streaming, the
-driver needs a keep-alive and step 3f's 40 ms budget has to be re-derived.** Until that is
-measured on real hardware, neither a gimbal record nor a populated `AFlg` can be specified
-honestly - no CubeMars motor has ever turned.
+still blocks that step: **if the motors answer only when commanded rather than streaming, the
+driver needs a keep-alive and step 3f's 40 ms budget has to be re-derived.** `GIMB` is now the
+instrument for measuring that - `FCnt` deltas give the achieved rate - but it measures the
+*fake* until a motor is connected, and **no CubeMars motor has ever turned.** A populated
+`AFlg` still cannot be specified honestly.
 
 ### 10.8 Records that look like gimbal records and are not
 

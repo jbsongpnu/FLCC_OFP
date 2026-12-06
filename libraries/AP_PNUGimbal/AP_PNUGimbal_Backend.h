@@ -63,6 +63,16 @@
 // HOMING: slack added to every derived phase timeout, for the time a drive takes to react.
 #define AP_PNUGIMBAL_HOMING_SLACK_MS     (2000U)
 
+// GIMB LOGGING RATE, as a divisor of the driver tick.  2 gives 50 Hz per axis, which is
+// above the 25 Hz that step 3f's 40 ms ATT_FRESH budget would need and well above any
+// feedback rate the fake has been run at.  It is a CONSTANT and not a parameter by
+// decision D2 of the stage 1 design: the only time anybody changes it is commissioning,
+// and a parameter would cost an index and a reboot for that.
+//
+// It is a divisor rather than a period so that the rows land on the same ticks as the
+// transmit, which is what makes Cmd meaningful - see note_position_sent().
+#define AP_PNUGIMBAL_LOG_DIVISOR     (AP_PNU_CAN_LOOP_HZ / 50U)
+
 // Rate limit for this layer's warnings.  Deliberately one limiter per cause: a 2026-10-14
 // lesson from the camera path is that several permanent warnings sharing one limiter crowd
 // out genuine faults.
@@ -201,6 +211,24 @@ protected:
     const AP_PNUGimbal_Target &commanded(uint8_t axis) const { return _axis[axis].commanded; }
     bool commanded_valid(uint8_t axis) const { return _axis[axis].target_valid; }
 
+    // Record the position a protocol backend has just put on the wire, for GIMB's Cmd
+    // column.  Called ONLY after a successful send_frame(), and only by a mode that
+    // carries a position field - so Cmd is "the last position actually transmitted",
+    // never "the latest value prepared".  Velocity mode carries no position and must not
+    // call this; GIMB then logs NaN, which is the honest answer.
+    //
+    // TWO LIMITS ON WHAT "TRANSMITTED" MEANS HERE.
+    //   - send_frame() returning true is THE CAN INTERFACE ACCEPTING THE FRAME FOR
+    //     TRANSMISSION.  It is not an acknowledgement, not arbitration success and
+    //     certainly not confirmation that a motor received or acted on anything.  The
+    //     GLII protocol has no acknowledgement at all (sec 3, sec 9.6).
+    //   - @position_rad is the PRE-ENCODING float.  What the motor receives is the
+    //     quantised field - 16 bits over +-PNU_PMAX in MIT, float32 in position/velocity -
+    //     so Cmd is what the host meant, not the exact number on the wire.
+    //
+    // This is logging state and nothing reads it for control.
+    void note_position_sent(uint8_t axis, float position_rad);
+
     // Drop to FAULT, naming the reason.  Called from a protocol backend when it decodes a
     // fault status, so the transition happens on the frame rather than a tick later.
     void report_axis_fault(uint8_t axis, const char *reason);
@@ -260,6 +288,9 @@ private:
     void seed_commanded_from_feedback(void);
     void check_feedback_timeout(void);
     void invalidate_origin(const char *reason);
+#if HAL_LOGGING_ENABLED
+    void log_feedback(uint32_t tick);
+#endif
     bool all_axes_enabled(void) const;
     void report_rejected_target(uint8_t axis);
 
@@ -296,6 +327,17 @@ private:
     float _slew_rate_rads = 0.0f;        // 0 means no limit
     uint32_t _slew_last_us = 0;          // advance_commanded()'s previous call
     bool _slew_last_valid = false;       // false until there is an interval to measure
+
+    // GIMB.  Command side: what went out and when, per axis.  _last_sent_valid stays
+    // false until a position-carrying frame has actually been sent for that axis, so a
+    // mount that has never transmitted logs NaN rather than a plausible zero.
+    float _last_sent_rad[AP_PNUGIMBAL_NUM_AXES] = {};
+    uint32_t _last_sent_ms[AP_PNUGIMBAL_NUM_AXES] = {};
+    bool _last_sent_valid[AP_PNUGIMBAL_NUM_AXES] = {};
+
+    // the frame_cnt each axis had when it was last logged, so a row can say whether it
+    // carries a NEW sample or repeats the one before it
+    uint32_t _logged_fb_cnt[AP_PNUGIMBAL_NUM_AXES] = {};
 
     uint32_t _rejected_target_cnt = 0;
     uint32_t _last_rejected_target_warn_ms = 0;

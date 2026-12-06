@@ -56,6 +56,12 @@ The driver was written assuming autonomous feedback.
 keep-alive, and **step 3f's 40 ms `ATT_FRESH` budget has to be re-derived** - ICD 14.7 makes an
 ATT source older than 40 ms an automatic observation termination, which needs at least 25 Hz.
 
+**`GIMB` is now the instrument for measuring this.** `GIMBAL-005a` stage 1 logs a per-axis
+`FCnt`, so the achieved feedback rate is a difference between two rows over any window, and `Age`
+and `Val` show a dropout directly. What it still cannot give is inter-frame jitter, and what it
+measures today is **the fake**: no CubeMars motor has ever turned, so the trigger question - do
+the motors report on their own or only in answer to a command - is untouched by it.
+
 **One consequence is already closed.** Because the rate is unknown and the driver tick is not, any
 detector that counted ticks as observations was reading the same sample repeatedly. `homing_stalled()`
 did exactly that until `c99f88122b` (2026-12-06) gated it on `feedback.frame_cnt`. That removes the
@@ -308,7 +314,7 @@ lands.
 | Stage | Content | Status |
 |---|---|---|
 | **0** | **Safety fixes, independent of Pos-Vel.** Refuse ALIGN when the origin is invalid and the vehicle is armed; invalidate the origin on any post-homing feedback loss; treat unlisted status codes as faults in RUN; gate `homing_stalled()` on a changed `frame_cnt` so one sample is not counted many times | **DONE 2026-12-06** in three commits, **SITL-verified 2026-12-06** - 8 of 8 runnable scenarios pass against the real C++ state machine |
-| **1** | **A gimbal dataflash record** - per axis position, velocity, **torque**, status, freshness and `frame_cnt`. Prerequisite for tuning `HTTH` and `HTMS` at all, and the same record step 3f needs | **NOT STARTED** |
+| **1** | **A gimbal dataflash record** - per axis position, velocity, **torque**, status, freshness and `frame_cnt`. Prerequisite for tuning `HTTH` and `HTMS` at all, and the same record step 3f needs | **DONE 2026-12-06.** `GIMB`, 15 fields, 42 B/row, 46.1 Hz per axis measured. SITL-verified; **no hardware** |
 | **2** | **Scripted-feedback mode in the fake gimbal** - console or script control of per-axis position, torque and status with the kinematic model frozen. Plus the `impedance_torque()` fix and `--mode` plumbing in `run_all3.sh`. **Also carries stage 0's validation**, which is why it is not merely tooling | **DONE 2026-12-06** in three commits. It did its job: the stage 0 matrix ran on 2026-12-06 and found the `GIMBAL-007` residual gap on real firmware |
 | **3** | **Pos-Vel in RUN.** `CAN_Dn_PNU_PVEL`, used by `send_motion()`'s `POS_VEL` branch; the `KPMAX`/`KDMAX` check becomes MIT-conditional. Makes the mount commandable in mode 1 for the first time | **NOT STARTED** |
 | **4** | **The host-side midpoint offset.** `_mid_offset_rad[]`, applied once in `set_target()` and once in `get_feedback()`; **the mechanical clamp relocates to the mount frame**; round-trip identity tests | **NOT STARTED** |
@@ -473,16 +479,19 @@ backoff acceleration and whatever excursion produces an Overload, or those satur
 they are most interesting. This carries the standard hazard: a `TMAX`/utility mismatch rescales
 every reading silently.
 
-**Torque feedback is currently never logged.** `README.md` section 10.7 is explicit -
-`AP_PNUGimbal_Feedback` is populated per axis on every accepted frame and **nothing consumes it**.
-`HTTH` and `HTMS` cannot be tuned from a log that does not exist, which is why the gimbal record is
-stage 1 of the plan and not a follow-up.
+**Torque feedback is logged as of `GIMBAL-005a` stage 1**, 2026-12-06 - the `GIMB` record's `Trq`
+column, `README.md` section 10.5.1. It was decoded on every accepted frame and consumed by nothing
+until then, which is why the record was stage 1 of the plan and not a follow-up. **That makes the
+instrument exist; it does not make the number trustworthy.** `Trq` is scaled by `CAN_Dn_PNU_TMAX`,
+so a mismatch against the drive mis-scales it silently, and `HTTH` is a fraction of `PNU_TL*` -
+a commissioning value with no CAN readback. The log can show what the FC decoded. It cannot show
+what the motor produced.
 
 ## GIMBAL-007 - the origin is lost on any reboot, and an armed FC can reach RUN without one
 
 | | |
 |---|---|
-| **Status** | OPEN **only for the payload-hold decision**, which is still owed by PNU. The armed-and-unhomed defect is fixed in `47de7290b2` and the residual gap in the working tree, both SITL-verified 2026-12-06 |
+| **Status** | OPEN **only for the payload-hold decision**, which is still owed by PNU. The armed-and-unhomed defect is fixed in `47de7290b2` and the residual gap in `b25ad80c2a`, both SITL-verified 2026-12-06 |
 | **Component** | `libraries/AP_PNUGimbal/AP_PNUGimbal_Backend.cpp` - `run_state_machine()`, `check_feedback_timeout()` |
 | **Versions** | the armed path has been present since 5.1.14 |
 | **Related** | `GIMBAL-002`, `GIMBAL-005`, `CONFIRMED - the gimbal zero does not persist` |

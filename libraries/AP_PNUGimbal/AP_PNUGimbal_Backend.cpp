@@ -3,6 +3,7 @@
 #if AP_PNUGIMBAL_ENABLED
 
 #include <AP_HAL/AP_HAL.h>
+#include <AP_Logger/AP_Logger.h>
 #include <AP_Math/AP_Math.h>
 #include <GCS_MAVLink/GCS.h>
 
@@ -176,6 +177,12 @@ void AP_PNUGimbal_Backend::update(uint32_t tick)
     if (allow_transmit()) {
         transmit(tick);
     }
+
+#if HAL_LOGGING_ENABLED
+    // LAST, so that Cmd reflects whatever transmit() just put on the wire rather than
+    // the tick before it.  Logging only - nothing above this line reads anything it writes.
+    log_feedback(tick);
+#endif
 }
 
 void AP_PNUGimbal_Backend::set_state(State state, const char *reason)
@@ -631,6 +638,119 @@ bool AP_PNUGimbal_Backend::healthy(void) const
     }
     return true;
 }
+
+void AP_PNUGimbal_Backend::note_position_sent(uint8_t axis, float position_rad)
+{
+    if (axis >= AP_PNUGIMBAL_NUM_AXES) {
+        return;
+    }
+    _last_sent_rad[axis] = position_rad;
+    _last_sent_ms[axis] = AP_HAL::millis();
+    _last_sent_valid[axis] = true;
+}
+
+#if HAL_LOGGING_ENABLED
+// ---------------------------------------------------------------------------
+// GIMB : the measured state of each axis, which nothing in this project could see before.
+//
+// WHY THIS RECORD EXISTS.  AP_PNUGimbal_Feedback has been decoded and timestamped on every
+// accepted frame since 5.1.13 and NOTHING CONSUMED IT.  The only dataflash record touching
+// the gimbal was MNT, and both halves of MNT come from the same command chain - DRoll
+// against Roll is the AHRS correction the FC computed, not a tracking error, and no MNT row
+// can show whether a motor went anywhere near it.  Torque in particular has no other home,
+// and GIMBAL-002's endpoint test cannot be tuned without it.
+//
+// IT IS PERIODIC, NOT PER FRAME, and that is a deliberate trade.  Logging inside
+// handle_frame() would give exact arrival times, but it would put a logger call inside the
+// RX drain's 24-frame / 1500 us budget - work that could push a frame past the budget and
+// change what the driver does, which stage 1 is not allowed to do.  Worse, a non-critical
+// Write() is DROPPED when the logger buffer is full, so a missing row would be
+// indistinguishable from a missing frame and any rate derived from the log would be wrong
+// with no way to tell.  Periodic rows cannot lie that way: FCnt carries the true count
+// whatever the logger did with the rows, and New says outright whether this row carries a
+// sample the previous one did not.
+//
+// What it therefore CANNOT give is inter-frame jitter.  FCnt deltas give the achieved rate
+// over any window, which is what GIMBAL-001 needs measured; the distribution within that
+// window is a candump question on a bench, not an FC log question.
+//
+// TimeUS IS LOG-WRITE TIME, NOT CAN RECEPTION TIME.  Age is measured from
+// feedback.last_update_ms, which handle_frame() sets when it PROCESSES the frame - the
+// driver already receives a hardware rx_time_us in AP_PNU_CAN::rx_spin() and discards it.
+// Plumbing that through would change handle_frame()'s signature for the PMU and the SAR
+// too, so decision D3 deferred it.  The error is bounded by one RX drain.
+//
+// EVERY MEASURED COLUMN IS IN THE MOTOR FRAME - decision D1.  No CAN_Dn_PNU_DRLL/DPIT/DYAW
+// direction and no midpoint offset is applied, because this is what the state machine and
+// the homing detector actually decide on.  Multiply by the configured direction to read it
+// in the mount's convention.
+// ---------------------------------------------------------------------------
+void AP_PNUGimbal_Backend::log_feedback(uint32_t tick)
+{
+    if ((tick % AP_PNUGIMBAL_LOG_DIVISOR) != 0) {
+        return;
+    }
+
+    const uint32_t now_ms = AP_HAL::millis();
+    const uint64_t now_us = AP_HAL::micros64();
+
+    for (uint8_t axis = 0; axis < AP_PNUGIMBAL_NUM_AXES; axis++) {
+        const AP_PNUGimbal_Feedback &fb = _axis[axis].feedback;
+
+        // NEW SAMPLE OR A REPEAT?  frame_cnt is incremented on every accepted frame
+        // regardless of payload, so a frame carrying an unchanged angle still counts -
+        // which is the same rule homing_stalled() judges by.
+        //
+        // New says ONLY that this row carries feedback the previously EMITTED row did
+        // not.  It is NOT a dataflash write-success indicator: a non-critical Write() is
+        // dropped when the buffer is full, and the drop happens after this decision, so a
+        // row that never reaches the file still moves _logged_fb_cnt.  When rows are
+        // missing from a log, FCnt deltas are authoritative and New is not.
+        const bool is_new = (fb.frame_cnt != _logged_fb_cnt[axis]);
+        _logged_fb_cnt[axis] = fb.frame_cnt;
+
+        // ages saturate rather than wrap: an axis that has never reported would otherwise
+        // show a plausible small number computed from last_update_ms = 0
+        const uint16_t fb_age_ms = fb.valid ? (uint16_t)MIN(now_ms - fb.last_update_ms,
+                                                            (uint32_t)UINT16_MAX)
+                                            : UINT16_MAX;
+        const uint16_t tx_age_ms = _last_sent_valid[axis]
+                                   ? (uint16_t)MIN(now_ms - _last_sent_ms[axis],
+                                                   (uint32_t)UINT16_MAX)
+                                   : UINT16_MAX;
+
+        // Cmd and Pos in one row are NOT a synchronised pair and must not be read as one.
+        // Cmd is as old as TxA says, Pos as old as Age says, and in any state that does not
+        // transmit - MAINTENANCE, FAULT, or RUN before the first target - Cmd holds its
+        // last value unchanged while TxA grows without bound.
+        //
+        // St is always meaningful.  HPh AND HAx ARE NOT: they are only ever written by
+        // homing_set_phase(), so outside HOMING they hold whatever the last homing run
+        // left behind - SEEK_CW and axis 0 if it never ran, VERIFY and axis 2 after a
+        // successful one.  Read them only on rows where St == 1.
+        AP::logger().Write("GIMB",
+                           "TimeUS,I,Pos,Cmd,Vel,Trq,Stat,Age,TxA,FCnt,New,Val,St,HPh,HAx",
+                           "s#ddkt-ss-----#",
+                           "F-0000-CC------",
+                           "QBffffBHHIBBBBB",
+                           now_us,
+                           axis,
+                           degrees(fb.position_rad),
+                           _last_sent_valid[axis] ? degrees(_last_sent_rad[axis]) : nanf(""),
+                           degrees(fb.velocity_rads),
+                           fb.torque_nm,
+                           fb.status,
+                           fb_age_ms,
+                           tx_age_ms,
+                           fb.frame_cnt,
+                           (uint8_t)is_new,
+                           (uint8_t)fb.valid,
+                           (uint8_t)_state,
+                           (uint8_t)_homing_phase,
+                           _homing_axis);
+    }
+}
+#endif  // HAL_LOGGING_ENABLED
 
 void AP_PNUGimbal_Backend::report_rejected_target(uint8_t axis)
 {

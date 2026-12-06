@@ -351,7 +351,17 @@ void AP_PNUGimbal_CubeMars::send_motion(uint8_t axis)
         return;
     }
 
-    send_frame(command_id(_mode, _motor_id[axis]), data, dlc);
+    if (!send_frame(command_id(_mode, _motor_id[axis]), data, dlc)) {
+        // a full TX buffer: nothing reached the motor, so nothing is recorded as sent
+        return;
+    }
+
+    // GIMB's Cmd column - what actually went on the wire, not what was prepared.  Velocity
+    // mode carries no position field (sec 6), so it deliberately records nothing and the
+    // log shows NaN.  Logging only; the frame is identical either way.
+    if (_mode != Mode::VEL) {
+        note_position_sent(axis, target.position_rad);
+    }
 }
 
 // ---------------------------------------------------------------------------
