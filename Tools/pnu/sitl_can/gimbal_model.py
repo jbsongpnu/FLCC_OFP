@@ -19,6 +19,14 @@ sequence needs in order to be exercised, and no more:
 Temperatures, currents and fault conditions are NOT simulated.  They are set from the
 console, because a fault that fires on invented physics teaches the wrong lesson.
 
+AND AN AXIS CAN BE FROZEN, which turns the console into the whole physics.  A frozen axis
+keeps whatever position, velocity and torque were scripted into it, answers commands and
+reports feedback as usual, and never integrates.  That exists because the FC logic worth
+testing - a stall that is only a stall when torque backs it up, a torque window that must
+reject an isolated spike, a contact timer that must expire - is logic about a SEQUENCE OF
+SAMPLES, and deriving that sequence from a motion model means testing the model.  Freeze
+the axis and state the sequence instead.
+
 THE MOTION LAW.  MIT mode's conceptual impedance law is
 
     tau = kp * (p_des - p) + kd * (v_des - v) + t_ff
@@ -92,6 +100,9 @@ class Axis(object):
         self.limits = limits
         self.stop_stiffness = stop_stiffness
         self.stall_torque_nm = stall_torque_nm
+
+        # scripted mode: step() does nothing and the console owns the reported state
+        self.frozen = False
 
         if isinstance(travel_deg, tuple):
             low_deg, high_deg = travel_deg
@@ -194,6 +205,12 @@ class Axis(object):
         return 0.0, 0.0
 
     def step(self, dt):
+        if self.frozen:
+            # SCRIPTED.  The console owns position, velocity and torque; the kinematics
+            # must not overwrite them, which is the whole point.  Commands are still
+            # decoded and counted and feedback is still sent, so the driver sees a motor
+            # that answers and reports exactly what the test said it reports.
+            return
         if not self.enabled or self.status not in (icd.STATUS_DISABLED, icd.STATUS_ENABLED):
             self.vel_rads = 0.0
             self.torque_nm = 0.0
@@ -272,7 +289,8 @@ class Axis(object):
                    math.degrees(self.vel_rads), self.torque_nm,
                    math.degrees(self.stop_low), math.degrees(self.stop_high),
                    '' if self.at_stop is None else '  AT %s STOP' % self.at_stop.upper(),
-                   self.cmd_count, self.fb_count))
+                   self.cmd_count, self.fb_count)
+                + ('  FROZEN' if self.frozen else ''))
 
 
 class GimbalModel(object):
@@ -295,3 +313,11 @@ class GimbalModel(object):
     def step(self, dt):
         for axis in self.axes:
             axis.step(dt)
+
+    def freeze(self, frozen, axis=None):
+        '''scripted mode, on one axis or all of them'''
+        for a in (self.axes if axis is None else [axis]):
+            a.frozen = frozen
+
+    def any_frozen(self):
+        return [a.name for a in self.axes if a.frozen]

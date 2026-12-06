@@ -31,7 +31,7 @@ extended, the gimbal is 11-bit standard below `0x300`, the SAR is 11-bit standar
 | `test_pmu_model.py` | 17 tests: the RPM ladder, and every field at the offset `AP_PMUCAN` reads |
 | `test_fake_pmu.py` | 40 tests: RTR dispatch, command decode, the silent trigger, takeoff detection, and the ECU V2.0 payloads decoded back to the ICD's stated values |
 | `test_fake_sar.py` | 29 tests: heartbeat framing, command responses, the navigation bundle, and the ids checked against both the ICD and `AP_PNUSAR.h` |
-| `test_fake_gimbal.py` | 25 tests: the codec against the manual's own vectors, the model, the stops, scripted feedback |
+| `test_fake_gimbal.py` | 29 tests: the codec against the manual's own vectors, the model, the stops, scripted feedback |
 | `test_mav_tap.py` | 10 tests: MAVLink2 framing, and TM50 read in wire order |
 
 There is no `sar_model.py`. In 3b the device has almost no behaviour - it beats once a
@@ -345,6 +345,9 @@ before trusting any rate seen here.
 | `clear [AXIS]` | back to Enabled/Disabled, as the universal clear-errors would |
 | `temp AXIS DRIVER MOTOR` | set the two signed int8 temperatures |
 | `pos AXIS DEG` | teleport an axis, to start a run from somewhere awkward |
+| `vel AXIS DEG_S` | set the reported rate - **frozen axes only**, the next tick overwrites it otherwise |
+| `torque AXIS NM` | set the reported torque - **frozen axes only**; this is the one a torque-corroborated endpoint test needs |
+| `freeze [AXIS]` / `thaw [AXIS]` | scripted mode on or off, one axis or all three |
 | `travel AXIS LOW HIGH` | **move the mechanical stops at runtime** - the way to make homing fail on purpose |
 | `stiffness X` | stop stiffness in Nm/rad across all axes |
 | `stall-torque NM` | what a **non-MIT** axis reports while leaning on a stop. A test knob, not `TMAX` and not the drive's output limit |
@@ -353,6 +356,31 @@ before trusting any rate seen here.
 | `quit` | exit |
 
 `kill -USR1 <pid>` toggles silence, as with the other two.
+
+### Scripted feedback - when the model is the wrong instrument
+
+`freeze` stops the kinematics on an axis and hands position, velocity and torque to the
+console. The axis still decodes commands, still counts them and still sends feedback - it
+simply reports exactly what you told it to.
+
+**Why that is not laziness about modelling.** The FC logic worth testing here is logic
+about a *sequence of samples*: a stall that only counts once torque backs it up, a torque
+window that must reject an isolated spike, a contact timer that must expire, a feedback
+gap that must invalidate the origin. Deriving those sequences from a motion model means
+the test is really testing the model - and this model has no mass, no cascade and no
+integrator, because `PNUGimbal_CAN_Protocol_Type_CubeMars.md` sec 5 says the drive's
+torque is not host-visible and nobody has measured the real one. Freezing the axis and
+stating the sequence tests the firmware instead.
+
+```sh
+Tools/pnu/sitl_can/run_all3.sh say gimbal freeze roll
+Tools/pnu/sitl_can/run_all3.sh say gimbal pos roll 29.8
+Tools/pnu/sitl_can/run_all3.sh say gimbal torque roll 0.85     # above an 80% threshold
+Tools/pnu/sitl_can/run_all3.sh say gimbal torque roll 0.02     # ...and a dropout
+```
+
+No extra plumbing is needed for that: `say` writes to the device's console FIFO, so every
+command above is reachable from a script.
 
 ### What the gimbal model is, and is not
 

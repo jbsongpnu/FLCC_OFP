@@ -27,9 +27,15 @@ in 0x400-0x7FF, so each process filters in the kernel for its own frames.
     sudo ip link add vcan0 type vcan && sudo ip link set vcan0 up
     Tools/pnu/sitl_can/fake_gimbal.py --interface vcan0
 
+SCRIPTED FEEDBACK.  "freeze" stops the kinematics on an axis and hands position, velocity
+and torque to the console, so a test can state the exact sequence of samples the driver
+will see instead of coaxing one out of a motion model.  That is what makes timing logic -
+a stall that must be corroborated by torque, a window that must reject a spike, a contact
+timer that must expire - testable without pretending to model a drive nobody has measured.
+
 Console commands on stdin: status, axes, fault AXIS CODE, clear [AXIS], temp AXIS D M,
-pos AXIS DEG, travel AXIS LOW HIGH, stiffness X, stall-torque NM,
-fb per-command|periodic N|off,
+pos AXIS DEG, vel AXIS DEG_S, torque AXIS NM, freeze [AXIS], thaw [AXIS],
+travel AXIS LOW HIGH, stiffness X, stall-torque NM, fb per-command|periodic N|off,
 silent, resume, help, quit.  SIGUSR1 toggles silence, for scripted tests.
 
 AP_FLAKE8_CLEAN
@@ -69,7 +75,7 @@ class FakeGimbal(object):
                  motor_ids=DEFAULT_MOTOR_IDS,
                  travel_deg=DEFAULT_TRAVEL_DEG, limits=None,
                  stop_stiffness=DEFAULT_STOP_STIFFNESS,
-                 stall_torque_nm=DEFAULT_STALL_TORQUE_NM,
+                 stall_torque_nm=DEFAULT_STALL_TORQUE_NM, frozen=False,
                  fb_mode='per-command', fb_rate=0.0, verbose=False):
         self.interface = interface
         self.verbose = verbose
@@ -84,6 +90,8 @@ class FakeGimbal(object):
         self.master_id = master_id
         self.model = GimbalModel(motor_ids, travel_deg, limits, stop_stiffness,
                                  stall_torque_nm)
+        if frozen:
+            self.model.freeze(True)
 
         self.fb_mode = fb_mode
         self.fb_rate = fb_rate
@@ -276,6 +284,12 @@ class FakeGimbal(object):
             self.set_temp(args)
         elif cmd == 'pos':
             self.set_pos(args)
+        elif cmd == 'vel':
+            self.set_vel(args)
+        elif cmd == 'torque':
+            self.set_torque(args)
+        elif cmd in ('freeze', 'thaw'):
+            self.set_frozen(cmd == 'freeze', args)
         elif cmd == 'travel':
             self.set_travel(args)
         elif cmd == 'stiffness':
@@ -294,9 +308,12 @@ class FakeGimbal(object):
             self.running = False
         elif cmd == 'help':
             self.log('status | axes | fault AXIS CODE | clear [AXIS] | temp AXIS D M | '
-                     'pos AXIS DEG | travel AXIS LOW HIGH | stiffness X | '
-                     'stall-torque NM | '
+                     'pos AXIS DEG | vel AXIS DEG_S | torque AXIS NM | '
+                     'freeze [AXIS] | thaw [AXIS] | travel AXIS LOW HIGH | '
+                     'stiffness X | stall-torque NM | '
                      'fb per-command|periodic N|off | silent | resume | quit')
+            self.log('    freeze hands position, velocity and torque to the console - '
+                     'script the samples instead of deriving them')
         else:
             self.log('unknown command "%s", try help' % cmd)
 
@@ -349,6 +366,54 @@ class FakeGimbal(object):
         axis.vel_rads = 0.0
         self.log('%s moved to mech %+.2f deg (reports %+.2f deg)'
                  % (axis.name, math.degrees(axis.pos_rad), math.degrees(axis.reported_rad())))
+
+    def set_vel(self, args):
+        '''set the reported rate.  Only meaningful on a frozen axis - see set_torque()'''
+        axis = self._axis_args(args, 2, 'vel AXIS DEG_S')
+        if axis is None:
+            return
+        axis.vel_rads = math.radians(float(args[1]))
+        self.log('%s now reports %+.2f deg/s%s'
+                 % (axis.name, math.degrees(axis.vel_rads), self._unfrozen_note(axis)))
+
+    def set_torque(self, args):
+        '''set the reported torque directly.
+
+           This is the one the endpoint logic needs.  A stall that has to be corroborated
+           by sustained torque cannot be tested by moving an axis into a stop and hoping
+           the model produces the right number - the model has no cascade and the real
+           drive's wind-up has a time constant nobody has measured.  Freeze the axis and
+           state the torque, sample by sample.'''
+        axis = self._axis_args(args, 2, 'torque AXIS NM')
+        if axis is None:
+            return
+        axis.torque_nm = float(args[1])
+        self.log('%s now reports %+.4f Nm%s'
+                 % (axis.name, axis.torque_nm, self._unfrozen_note(axis)))
+        if abs(axis.torque_nm) > axis.limits.t_max:
+            self.log('    beyond +/-TMAX (%.1f Nm) - the feedback field will SATURATE, '
+                     'which is what a TL > TMAX misconfiguration looks like' % axis.limits.t_max)
+
+    def _unfrozen_note(self, axis):
+        if axis.frozen:
+            return ''
+        return '  (NOT frozen - the next tick overwrites this; "freeze %s" first)' % axis.name
+
+    def set_frozen(self, frozen, args):
+        '''scripted mode on or off'''
+        axis = None
+        if args:
+            axis = self.model.axis_by_name(args[0])
+            if axis is None:
+                self.log('no axis "%s" - try roll, pitch or yaw' % args[0])
+                return
+        self.model.freeze(frozen, axis)
+        which = 'every axis' if axis is None else axis.name
+        if frozen:
+            self.log('%s FROZEN - position, velocity and torque are now yours; commands '
+                     'are still decoded and feedback still goes out' % which)
+        else:
+            self.log('%s thawed - the kinematic model owns the state again' % which)
 
     def set_stall_torque(self, args):
         if not args:
@@ -409,12 +474,14 @@ class FakeGimbal(object):
     def summary(self):
         received = ', '.join('0x%03X x%u' % (can_id, count)
                              for can_id, count in sorted(self._rx_counts.items())) or 'nothing'
+        frozen = self.model.any_frozen()
         return ('mode %s  master id 0x%03X  feedback %s  silent=%s  TX %u\n'
                 '            wrong-mode frames %u, unknown motor ids %u\n'
+                '            frozen (scripted): %s\n'
                 '            received: %s'
                 % (icd.MODE_NAMES[self.mode], self.master_id, self.describe_fb(),
                    self.silent, self._tx_frames, self._bad_mode_seen,
-                   self._unknown_id_seen, received))
+                   self._unknown_id_seen, ', '.join(frozen) or 'none', received))
 
     # ---- main loop ----------------------------------------------------------------
     def run(self):
@@ -430,6 +497,10 @@ class FakeGimbal(object):
                  '(sec 1, sec 9.6).' % self.describe_fb())
         self.log('    This is an ASSUMPTION, not a measurement.  Bench the real motors '
                  'before trusting any rate seen here.')
+        if self.model.any_frozen():
+            self.log('SCRIPTED MODE: %s frozen.  The kinematics are off and the console '
+                     'owns position, velocity and torque.'
+                     % ', '.join(self.model.any_frozen()))
 
         period = 1.0 / TICK_HZ
         last = time.monotonic()
@@ -487,6 +558,8 @@ def main():
     parser.add_argument('--stall-torque', type=float, default=DEFAULT_STALL_TORQUE_NM,
                         help='Nm a non-MIT axis reports on a stop; a TEST KNOB, not TMAX '
                              'and not the drive output limit - see GIMBAL-006')
+    parser.add_argument('--freeze', action='store_true',
+                        help='start with every axis in scripted mode, kinematics off')
     parser.add_argument('--fb-mode', default='per-command',
                         choices=('per-command', 'periodic', 'off'),
                         help='what triggers a feedback frame - UNSPECIFIED by the manual')
@@ -507,7 +580,7 @@ def main():
     gimbal = FakeGimbal(args.interface, mode=modes[args.mode], master_id=args.master_id,
                         motor_ids=motor_ids, travel_deg=args.travel, limits=limits,
                         stop_stiffness=args.stop_stiffness,
-                        stall_torque_nm=args.stall_torque,
+                        stall_torque_nm=args.stall_torque, frozen=args.freeze,
                         fb_mode=args.fb_mode, fb_rate=args.fb_rate, verbose=args.verbose)
 
     signal.signal(signal.SIGUSR1, lambda *_: gimbal.set_silent(not gimbal.silent))

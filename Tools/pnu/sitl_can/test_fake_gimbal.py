@@ -354,7 +354,7 @@ def test_the_encoder_zero_is_meaningless_until_it_is_set():
 # ---------------------------------------------------------------------------
 
 # ---------------------------------------------------------------------------
-# the torque a non-MIT axis reports
+# scripted feedback, and the torque a non-MIT axis reports
 # ---------------------------------------------------------------------------
 
 def posvel_drive(axis, target_deg, v_limit_degs, seconds, dt=0.01):
@@ -391,6 +391,77 @@ def test_the_stall_torque_knob_sets_what_a_non_mit_stop_reports():
     posvel_drive(roll, 60.0, 20.0, 5.0)
     assert roll.at_stop == 'high'
     assert near(roll.torque_nm, 2.5, 1e-9)
+
+
+def test_a_frozen_axis_reports_exactly_what_was_scripted():
+    model = GimbalModel()
+    roll = model.axes[0]
+    model.freeze(True, roll)
+
+    roll.pos_rad = math.radians(12.5)
+    roll.vel_rads = math.radians(-3.0)
+    roll.torque_nm = 0.42
+
+    # a command that would otherwise drive it hard into its stop
+    posvel_drive(roll, 60.0, 200.0, 5.0)
+
+    assert near(math.degrees(roll.pos_rad), 12.5, 1e-9)
+    assert near(math.degrees(roll.vel_rads), -3.0, 1e-9)
+    assert near(roll.torque_nm, 0.42, 1e-9)
+
+    out = icd.decode_feedback(roll.feedback(), LIMITS)
+    assert near(out['position_rad'], math.radians(12.5), 1e-3)
+    assert near(out['torque_nm'], 0.42, 0.02)
+
+
+def test_a_frozen_axis_still_answers_commands():
+    """scripted does not mean deaf - the driver must still see a motor that replies"""
+    gimbal = make_gimbal()
+    gimbal.model.freeze(True)
+    roll = gimbal.model.axes[0]
+    roll.pos_rad = math.radians(7.0)
+
+    payload = icd.encode_mit(0.0, math.radians(10.0), 0.0, 0.5, 0.0, LIMITS)
+    gimbal.handle_frame(frame(icd.command_id(icd.MODE_MIT, ROLL_ID), payload))
+
+    assert len(gimbal.sent) == 1, 'a frozen axis still answers'
+    assert roll.cmd_count == 1, 'and still counts the command'
+    gimbal.model.step(0.5)
+    assert near(math.degrees(roll.pos_rad), 7.0, 1e-9), 'but does not move'
+
+
+def test_thawing_hands_the_axis_back_to_the_model():
+    model = GimbalModel()
+    roll = model.axes[0]
+    model.freeze(True)
+    posvel_drive(roll, 20.0, 50.0, 1.0)
+    assert near(math.degrees(roll.pos_rad), 0.0, 1e-9)
+
+    model.freeze(False)
+    posvel_drive(roll, 20.0, 50.0, 1.0)
+    assert near(math.degrees(roll.pos_rad), 20.0, 0.5)
+
+
+def test_the_console_scripts_position_velocity_and_torque():
+    gimbal = make_gimbal()
+    roll = gimbal.model.axes[0]
+
+    gimbal.do_command('freeze roll')
+    assert roll.frozen
+    assert gimbal.model.any_frozen() == ['roll'], 'freeze AXIS must not freeze the others'
+
+    gimbal.do_command('pos roll 11')
+    gimbal.do_command('vel roll -4')
+    gimbal.do_command('torque roll 0.33')
+    assert near(math.degrees(roll.pos_rad), 11.0, 1e-9)
+    assert near(math.degrees(roll.vel_rads), -4.0, 1e-9)
+    assert near(roll.torque_nm, 0.33, 1e-9)
+
+    gimbal.do_command('stall-torque 1.25')
+    assert all(near(a.stall_torque_nm, 1.25, 1e-9) for a in gimbal.model.axes)
+
+    gimbal.do_command('thaw')
+    assert gimbal.model.any_frozen() == []
 
 
 def test_the_dlcs_and_universal_bytes_match_the_firmware_header():
