@@ -30,9 +30,9 @@ Current status and plan are in `README.md`; the version-by-version record is in 
 
 | | |
 |---|---|
-| **Status** | OPEN. **Blocks step 3f**, and therefore 3g. **Stage C1 communication detection is VERIFIED on three GL60 II motors** (2026-12-08): each answered a `Pos-Vel(0, 0)` probe with status `0x1`. **That is detection, not operation** - the feedback RATE is still unmeasured, which is the part of this issue that blocks 3f, and `C-7`'s RUN blackout is unresolved. Stage B is implemented and its premise is DISPROVED on hardware. **C2 is designed and recorded, not implemented**; automatic Zero Setting remains prohibited |
+| **Status** | OPEN. **Blocks step 3f**, and therefore 3g. Status by part: C1 initial communication detection **HARDWARE VERIFIED**; cold-start reproducibility **HARDWARE VERIFIED for the 2026-12-07 test**; sustained feedback communication **NOT YET VERIFIED on hardware** - implemented and SITL-tested 2026-12-07, never measured on a drive; stage C2 RUN operation **NOT IMPLEMENTED**; stage 5 Pos-Vel homing **NOT IMPLEMENTED**. The feedback RATE remains unmeasured and is what blocks 3f. Automatic Zero Setting remains prohibited |
 | **Component** | `libraries/AP_PNUGimbal/AP_PNUGimbal_Backend.cpp`, `AP_PNUGimbal_CubeMars.{h,cpp}` |
-| **Versions** | present since 5.1.13; exposed by the fake gimbal 2026-10-30; stage B instrumentation added 2026-12-07 and stage C1 commissioning 2026-12-08, both within V5.1.31 |
+| **Versions** | present since 5.1.13; exposed by the fake gimbal 2026-10-30; stage B instrumentation 2026-12-07, stage C1 commissioning 2026-12-08, C1 hardening (D1-D3) 2026-12-07, all within V5.1.31 |
 | **Related** | `SAR-001`, `GIMBAL-004`, `GIMBAL-006` (bench evidence capture), `GIMBAL-009` (log coverage), `CHANGELOG.md` V5.1.23 |
 
 **Description and impact.** `AP_PNUGimbal_Backend` treats feedback as a stream and faults when
@@ -1515,6 +1515,8 @@ prints `position UNCALIBRATED, stops not protected` at every boot, and it means 
 Four, in descending order of consequence. **None is implemented.**
 
 **D1. One answered probe is accepted as a pass, and one frame is not evidence of a link.**
+**FIXED 2026-12-07** - see "Stage C1 hardening" below. The text below is the diagnosis as
+written; the fix separates `DETECTED` from `VERIFIED` and adds a worst-gap bound.
 `comm_judge()` returns DETECTED on the first probe that comes back enabled, and the bench run
 shows what that means in practice: the entire verified evidence base for three drives was
 **three frames**, in roughly 150 ms. A drive that answers once and then stops - the `C-7`
@@ -1526,7 +1528,8 @@ with three healthy axes the run ends about 120 ms after the first detection, far
 timeout window - and require N answered probes rather than one, N >= 5. The 1000 ms axis budget
 already allows ten probes; nothing needs to get slower except the success path.
 
-**D2. A successful run ends in FAULT, where `request_zero()` is permitted.** The gate on
+**D2. A successful run ends in FAULT, where `request_zero()` is permitted.** **FIXED
+2026-12-07** by locking the zero out of a FAULT reached through C1, `MAINTENANCE` untouched. The gate on
 `request_zero()` is `MAINTENANCE` or `FAULT`, and C1 makes `FAULT` a **routine** end state for
 the first time. Combined with Q3's persistence finding, an operator reaching for a zero to
 "fix" the uncalibrated positions above would silently and possibly permanently redefine the
@@ -1536,9 +1539,11 @@ name the axis and be confirmed twice. Not a C1 regression - the gate predates it
 what makes it reachable by accident.
 
 **D3. The post-run warning storm, above.** Low severity, high nuisance, and it masks the one
-signal that would indicate a real mid-run failure.
+signal that would indicate a real mid-run failure. **FIXED 2026-12-07**, severity and wording
+only, and only on a successful run.
 
-**D4. C1 cannot be repeated without a reboot.** `FAULT` is terminal until
+**D4. C1 cannot be repeated without a reboot.** **NOT FIXED, BY DECISION 2026-12-07** - no
+automatic reinitialisation and no new recovery path; a reboot remains the intended method. `FAULT` is terminal until
 `request_clear_errors()`, which `GIMBAL-008` records as having no caller anywhere in the tree.
 So each commissioning attempt costs a full FC reboot plus `GDLY`. Acceptable for commissioning;
 it will not be acceptable for C2's motion tests, which will want to be repeatable.
@@ -1736,16 +1741,253 @@ first surprise** - the value of this sequence is entirely in stopping early.
 
 #### Safety-critical blockers before C2 may be written
 
-1. **D1** - one frame is not a verified link. A dwell and a minimum answered count are
-   prerequisites, not refinements.
-2. **The cold-drive question.** If the drive only answers after prior Pos-Vel traffic, C2's
-   premise is false on a real cold boot.
+1. ~~**D1** - one frame is not a verified link.~~ **IMPLEMENTED 2026-12-07**, and **not yet
+   verified on hardware**: the sustained window has only ever run against the fake gimbal.
+   A bench run is a C2 prerequisite, and its worst-gap figure is the first real measurement of
+   how reliably these drives answer.
+2. ~~**The cold-drive question.**~~ **SETTLED 2026-12-07** - a full motor power cycle produced
+   the same result on all three axes.
 3. **No origin, and no homing in Pos-Vel mode.** Two of three axes are currently outside their
    configured clamp, so a correct C2 would move the payload on its first command.
 4. **`GIMBAL-006` is unchanged** - no verified torque bound exists, and a speed limit is not one.
 5. **The feedback rate is still unmeasured**, which is the original `GIMBAL-001` blocker and the
    thing C1 did not close.
 
+### Stage C1 cold-start bench result, 2026-12-07 - VERIFIED, and a correction
+
+**VERIFIED BENCH OBSERVATION.** All three GL60 II drives **power-cycled**, unchanged stage C1
+firmware, `GDLY = 12000`, commissioning starting at `t = 12410 ms`, disarmed.
+
+| Axis | Motor id | Verdict | Status | Reported position | Probes / answers |
+|---|---|---|---|---|---|
+| roll | 3 | DETECTED | `0x1` | -31.1 deg | 1 / 1 |
+| pitch | 2 | DETECTED | `0x1` | +17.1 deg | 1 / 1 |
+| yaw | 1 | DETECTED | `0x1` | +35.4 deg | 1 / 1 |
+
+`C1 COMPLETE (all axes detected)`, `COMMISSION -> FAULT`, all three then `disabled (0x0)`, then
+`feedback lost after 4 frames` on each axis. No Zero Setting, no RUN.
+
+**The cold-start question is settled and is no longer a stage C1 blocker.** The previous
+section raised the possibility that these drives only answer after having received a Pos-Vel
+command since power-up, which would have made C1's premise conditional on prior bench traffic.
+A full motor power cycle produced the same result on all three axes. **The sequence works from
+cold.**
+
+#### CORRECTION - what the status-message order does and does not establish
+
+The previous section's reconstruction table attributed one feedback frame each to `CLEAR`, to
+`ENABLE` and to the probe, and concluded that "the drive answers every command frame addressed
+to it". **That conclusion is withdrawn.** It was inferred from the ORDER of GCS statustexts and
+from three frame counts, and statustext ordering cannot establish a command-to-response
+relationship: the messages are queued, the FC sends three commands per axis within about 30 ms,
+and `report_status_change()` is edge triggered on whatever the next frame happens to carry.
+
+What the observations actually support, and no more:
+
+| Claim | Status |
+|---|---|
+| A `Pos-Vel(0, 0)` probe is answered, from cold, with status `0x1` | **VERIFIED**, three drives, two runs |
+| The drive emits at least one frame reporting `0x0` before the probe answer | **VERIFIED** - something arrives early reporting disabled |
+| **That early frame was caused by `CLEAR`, or by `ENABLE`** | **NOT ESTABLISHED.** Consistent with the ordering, not proved by it |
+| The drive answers every command frame addressed to it | **WITHDRAWN** |
+
+**The stage B result stands and is not discarded.** 3 `CLEAR` plus 150 `ENABLE` frames,
+`tx_success = 156`, `rx_received = 0`: on that run, on corrected wiring, the universal commands
+produced no feedback whatsoever. It remains valid evidence and it remains in conflict with the
+`0x0` frames seen here. **The difference is UNRESOLVED.**
+
+#### Position-reference persistence - supporting evidence, not proof
+
+| Axis | 2026-12-08 run | 2026-12-07 cold-start run | Difference |
+|---|---|---|---|
+| roll | -31.1 deg | -31.1 deg | 0.0 |
+| pitch | +17.2 deg | +17.1 deg | 0.1 |
+| yaw | +35.3 deg | +35.4 deg | 0.1 |
+
+The second run followed a **full motor power cycle**, and the reported angles came back within
+one tenth of a degree. That is **supporting evidence that the drive's position reference
+survives a power cycle**, consistent with Q3.
+
+**It is not proof of permanent Zero Setting storage semantics.** The gimbal was not deliberately
+moved between the runs, so an encoder that simply reports its absolute shaft angle from a
+factory reference would produce the same table. What would distinguish them: move an axis by
+hand between power cycles and see whether the reported angle follows the shaft. Until that is
+done, the zero is treated as **potentially persistent and safety-critical** - which is what D2
+below acts on.
+
+#### What would settle the stage B / C1 difference, if it is worth settling
+
+The question is narrow: **which command causes the first feedback frame.** Two ways to answer
+it, in order of preference:
+
+1. **A CAN analyser capture, no firmware change.** Listen-only on the bus through one
+   commissioning run and read the frame order directly. This is the right tool and it costs
+   nothing in flash.
+2. **If an analyser is not available**, a temporary build that logs the millisecond of each
+   transmitted command alongside `GCMI.FCnt`. `GCMI` already carries `FCnt` per axis at 50 Hz;
+   adding the transmit timestamps would be enough to attribute each frame. **This is not worth
+   shipping** - the question is diagnostic, not operational.
+
+**C1's operational purpose does not depend on the answer.** The sequence produces valid,
+enabled feedback from cold on all three axes, which is what commissioning needed. The
+attribution question matters only to how the drive is modelled, and `GIMBAL-004` is where that
+belongs.
+
+### Stage C1 hardening implemented, 2026-12-07 - D1, D2 and D3
+
+Implemented in the working tree, built for CubeOrangePlus, unit tested and SITL tested.
+**D4 is deliberately unchanged**: FAULT stays terminal, there is no new recovery path, and a
+reboot remains the way to repeat commissioning.
+
+#### D1 - detection and verification are now separate
+
+**The problem the cold-start run made concrete.** Every axis passed on `1 probe / 1 answer`.
+Three frames, in about 150 ms, were the entire evidence base for three drives that will have to
+answer a 100 Hz command stream in RUN. A drive that answers once and dies passed identically.
+
+**COMM_DETECTED** - `CommState::DETECTED`, logged as `GCMI.CSt = 4`. Unchanged criteria: one
+frame arriving after a probe went out, `feedback.valid`, status nibble `0x1`, no fault code.
+It now announces itself as `C1 <axis> detected ... verifying` and **starts the next axis
+immediately**; it no longer completes the run.
+
+**COMM_VERIFIED** - `CommState::VERIFIED`, logged as `GCMI.CSt = 6`, appended for the same
+reason `State::STANDBY` and `State::COMMISSION` were. Every one of these must hold:
+
+| Criterion | Constant | Value |
+|---|---|---|
+| Answers that passed every check, counted from the probing baseline | `AP_PNUGIMBAL_COMM_MIN_ANSWERS` | **5** |
+| Elapsed since detection | `AP_PNUGIMBAL_COMM_VERIFY_MS` | **500 ms** |
+| **Worst** feedback age seen since detection | `AP_PNUGIMBAL_COMM_MAX_AGE_MS` | **<= 250 ms** |
+| Status still `0x1`, no fault code | `status_is_enabled()`, `status_is_fault()` | every tick |
+| `feedback.valid` never lost | `AP_PNUGIMBAL_FB_TIMEOUT_MS` | 500 ms, unchanged |
+| Probe period | `AP_PNUGIMBAL_PROBE_PERIOD_MS` | 100 ms, unchanged |
+
+**Both the count and the window are required.** A drive answering faster than the probe period
+cannot shorten the window; a slow one cannot pass on duration alone.
+
+**The worst gap, not the frame count, is the check that matters.** An axis can be answering on
+the tick it is judged, have more answers than it needs, and still have been silent for 400 ms
+inside its window. `_comm_max_age_ms` records the worst age seen and the bound is **tighter
+than the feedback timeout on purpose** - which is also why `FAILED_QUIET` is a backstop that
+the shipped constants prevent from firing, rather than the usual failure path. SITL confirms
+it: a silenced axis fails at `worst gap 251 ms`, not at the 500 ms timeout.
+
+**Sustained verification without a premature completion, and without tripling the run.** Axes
+start in order, but every axis in `DETECTED` or `VERIFIED` is probed and judged **every tick**,
+so roll verifies while pitch is still being detected. The run completes only when **all three**
+axes are `VERIFIED` at the same time. An axis that has already verified is held to exactly the
+same standard for the rest of the run - SITL shows roll verifying at `+503 ms` and then failing
+at `+791 ms` when the bus was silenced, which is the behaviour a premature pass would hide.
+
+**Bounded total duration.**
+
+| Bound | Constant | Value |
+|---|---|---|
+| Detection, per axis, from its CLEAR | `AP_PNUGIMBAL_COMM_AXIS_MS` | 1000 ms, unchanged |
+| Verification, per axis, from detection | `AP_PNUGIMBAL_COMM_VERIFY_MAX_MS` | 2000 ms |
+| **The whole run**, from `enter_commission()` | `AP_PNUGIMBAL_COMM_TOTAL_MS` | **5100 ms** |
+
+The last is the sum of the worst arrangement of the others plus a tick, and a unit test pins
+that relationship. It exists so that no future arrangement of partial failures can leave
+`COMMISSION` transmitting indefinitely. A healthy three-axis run takes about **630 ms**.
+
+**None of this measures a rate.** Five answers to a 10 Hz probe says nothing about ICD 14.7's
+40 ms `ATT_FRESH` budget, which needs better than 25 Hz measured end to end. That remains
+`GIMBAL-001`'s open question and still blocks step 3f.
+
+#### D2 - a FAULT reached through C1 refuses a zero-setting request
+
+`request_zero()`'s gate was `MAINTENANCE` or `FAULT`. C1 made `FAULT` a **routine** end state
+for the first time, and C1 ends by printing three uncalibrated motor angles - so an operator
+reaching for a zero to tidy them up is the obvious next move, and the evidence above says that
+zero may be permanent.
+
+The policy moved into a pure `zero_allowed(state, locked_by_commission, reason)`:
+
+| State | Before | After |
+|---|---|---|
+| `MAINTENANCE` | allowed | **allowed, unchanged** - this is where zeroing is meant to happen |
+| `FAULT`, not reached through C1 | allowed | allowed, unchanged |
+| `FAULT`, reached through C1 | allowed | **refused**: `zero refused, FAULT came from C1 - reboot first` |
+| anything else | refused | refused, unchanged |
+
+The lock latches for the rest of the boot, because `FAULT` is terminal and the reason this run
+reached it does not stop being true. `comm_finish()` announces it on both a pass and a failure.
+
+**`request_zero()` has no caller anywhere in the tree** (`GIMBAL-008`), so this cannot be
+reached from SITL or a GCS. Making the policy pure is what makes it testable at all, and two
+unit tests now exercise every row of that table - including that `MAINTENANCE` is **not**
+locked out, which would otherwise have removed the only sanctioned way to set a zero.
+
+#### D3 - the expected silence after a successful run
+
+After a successful C1 the probe stops and the motors are disabled, so a drive that answers only
+what it is asked sends nothing, and 500 ms later `check_feedback_timeout()` reports a loss on
+every axis. Correct behaviour, reported as a warning at the exact moment nothing went wrong.
+
+**Only the severity and the wording change, and only on a successful run in FAULT.**
+
+| Situation | Message |
+|---|---|
+| Successful C1, state is `FAULT` | `INFO`: `<axis> feedback stopped after N frames, expected` |
+| **Failed** C1 | `WARNING`: `<axis> feedback lost after N frames`, unchanged |
+| RUN, ALIGN, HOMING, INIT, STANDBY, MAINTENANCE | `WARNING`, unchanged |
+
+**Nothing else is suppressed in any state** - `feedback.valid`, `timeout_reported`,
+`invalidate_origin()`, the frame counters and the `GIMB` record are untouched. And **RUN's
+feedback-loss fault does not come through this function at all**: `run_state_machine()`'s `RUN`
+arm faults on `!feedback.valid` and on any non-enabled status every tick, independently of this
+message. SITL confirms both halves - the successful run reports `INFO ... expected` and the
+failed runs still report `WARN ... feedback lost`.
+
+#### Verification of the hardening
+
+- **Build**: CubeOrangePlus **1,748,924 B** flash used (+908 against the C1 commit),
+  **217,152 B** free. SITL copter clean, no warnings.
+- **Unit test**: 38 gtests in `test_pnugimbal_backend`, **9 new**: 7 for `comm_verify_judge`,
+  the constant relationships and the appended `CommState`, and 2 for `zero_allowed`.
+- **SITL**, fake gimbal `--fb-mode posvel-only`:
+
+| Case | Result |
+|---|---|
+| Three healthy axes | roll/pitch/yaw `VERIFIED 5 answers in 500/500/511 ms, worst gap 101/102/103 ms`; `C1 COMPLETE (all axes verified)` at **+630 ms** |
+| An axis that answers once then dies | `roll FAILED verify - feedback gap too long (1 answers, worst gap 251 ms)` - it would have passed before the hardening |
+| A 300 ms gap, then recovery | `roll FAILED verify - feedback gap too long (worst gap 253 ms)` - the drive was answering again when judged |
+| A **verified** axis silenced later | roll `VERIFIED` at +503 ms, then `FAILED verify` at +791 ms |
+| One motor on the bus | `roll VERIFIED, 10 probes 10 answers`; `pitch FAILED - no feedback`; yaw never started |
+| Missing pitch / wrong Master ID / wrong motor id | bounded failures at 1000 ms, unchanged |
+| Faulted drive (`0xA`) / answers but never `0x1` | `drive reported a fault` / `answered but never ENABLED`, unchanged |
+| Arming | normal arm refused `Arm: Mount: not healthy`; forced arm ends the run with `C1 FAILED (armed)` |
+| D3 messages | successful run `INFO ... expected`; failed runs `WARN ... feedback lost` |
+| Stage B `GDLY`/`GPRB` | 150 universals over the 5 s INIT, `INIT -> FAULT` at 5.004 s |
+| Normal operation | `INIT -> ALIGN -> RUN (command seeded from measured)` |
+| Python | 140 tests in `Tools/pnu/sitl_can/` |
+
+#### Updated bench procedure
+
+The parameters and preconditions of the C1 procedure above are unchanged. What changes is what
+to expect and what to capture.
+
+```text
+PNUGimbal: C1 commissioning, Pos-Vel(0,0) probe, no zero-set, no RUN
+PNUGimbal: C1 needs 5 answers over 500 ms per axis to VERIFY
+PNUGimbal: C1 roll: CLEAR+ENABLE requested (id 3)
+PNUGimbal: C1 roll detected st 0x1 pos <actual>deg, verifying
+...pitch, yaw...
+PNUGimbal: C1 roll VERIFIED 5 answers in 5xx ms, worst gap xxx ms
+...pitch, yaw...
+PNUGimbal: C1 COMPLETE (all axes verified) - motors now disabled
+PNUGimbal: zero-set locked out, reboot to clear
+PNUGimbal: <axis> feedback stopped after N frames, expected
+```
+
+**Read the worst-gap figure, not just the verdict.** On SITL it is 101-103 ms, one probe
+period. On hardware anything materially above that is the first measurement anyone has of how
+reliably these drives answer, and it is the number that matters for C2. Capture
+`@SYS/can0_stats.txt` and the `GCMI` records - `MxA` carries the worst gap per axis.
+
+**A one-motor bench still ends FAILED**, with the one motor `VERIFIED` and the next axis
+`FAILED - no feedback`. That is the correct result; read the per-axis lines.
 ## GIMBAL-002 - homing must be redesigned for Pos-Vel, and its values are unmeasured
 
 | | |

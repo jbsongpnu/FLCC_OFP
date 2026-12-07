@@ -43,8 +43,9 @@ const char *AP_PNUGimbal_Backend::comm_state_str(CommState state)
     case CommState::CLEARING: return "clearing";
     case CommState::ENABLING: return "enabling";
     case CommState::PROBING:  return "probing";
-    case CommState::DETECTED: return "DETECTED";
+    case CommState::DETECTED: return "detected";
     case CommState::FAILED:   return "FAILED";
+    case CommState::VERIFIED: return "VERIFIED";
     }
     return "?";
 }
@@ -693,6 +694,37 @@ AP_PNUGimbal_Backend::comm_judge(bool fb_valid, bool new_frame, bool enabled, bo
     return CommVerdict::WAIT;
 }
 
+AP_PNUGimbal_Backend::VerifyVerdict
+AP_PNUGimbal_Backend::comm_verify_judge(bool fb_valid, bool enabled, bool fault,
+                                        uint32_t answers, uint32_t elapsed_ms,
+                                        uint32_t max_age_ms)
+{
+    // Losing validity outright is reported separately from a gap, because they are
+    // different drives: one stopped, the other is answering unreliably.
+    if (!fb_valid) {
+        return VerifyVerdict::FAILED_QUIET;
+    }
+    if (fault || !enabled) {
+        return VerifyVerdict::FAILED_STATUS;
+    }
+    // THE WORST GAP, NOT THE CURRENT ONE.  An axis can look perfectly healthy on the tick
+    // it is judged and still have gone silent for 400 ms inside the window.  Counting
+    // frames cannot see that; this is the check that can.
+    if (max_age_ms > AP_PNUGIMBAL_COMM_MAX_AGE_MS) {
+        return VerifyVerdict::FAILED_GAP;
+    }
+    if ((answers >= AP_PNUGIMBAL_COMM_MIN_ANSWERS) &&
+        (elapsed_ms >= AP_PNUGIMBAL_COMM_VERIFY_MS)) {
+        return VerifyVerdict::VERIFIED;
+    }
+    // BOTH conditions above are required, so a drive answering faster than the probe
+    // period cannot shorten the window and a slow one cannot pass on duration alone.
+    if (elapsed_ms >= AP_PNUGIMBAL_COMM_VERIFY_MAX_MS) {
+        return VerifyVerdict::FAILED_SLOW;
+    }
+    return VerifyVerdict::WAIT;
+}
+
 void AP_PNUGimbal_Backend::enter_commission(void)
 {
     const uint32_t now_ms = AP_HAL::millis();
@@ -706,15 +738,23 @@ void AP_PNUGimbal_Backend::enter_commission(void)
         _comm_seen_any[axis] = false;
         _comm_fail[axis] = nullptr;
         _probe_due[axis] = false;
+        _comm_detected_ms[axis] = 0;
+        _comm_max_age_ms[axis] = 0;
         // NOTHING IS COMMANDED DURING COMMISSIONING.  allow_motion() is false in this
         // state so send_motion() cannot run anyway; this makes it true of the data as
         // well as of the control flow.
         _axis[axis].target_valid = false;
     }
 
+    _comm_started_ms = now_ms;
+
     GCS_SEND_TEXT(MAV_SEVERITY_INFO,
                   "PNUGimbal: C1 commissioning, %s probe, no zero-set, no RUN",
                   "Pos-Vel(0,0)");
+    GCS_SEND_TEXT(MAV_SEVERITY_INFO,
+                  "PNUGimbal: C1 needs %u answers over %u ms per axis to VERIFY",
+                  (unsigned)AP_PNUGIMBAL_COMM_MIN_ANSWERS,
+                  (unsigned)AP_PNUGIMBAL_COMM_VERIFY_MS);
 
     comm_begin_axis(0, now_ms);
 }
@@ -798,22 +838,92 @@ void AP_PNUGimbal_Backend::run_commission(uint32_t now_ms)
         return;
     }
 
+    // A CAP ON THE WHOLE RUN, not only on each axis.  Every per-axis path below is bounded,
+    // so this cannot normally fire; it exists so that no future arrangement of partial
+    // failures can leave COMMISSION transmitting indefinitely.
+    if ((now_ms - _comm_started_ms) > AP_PNUGIMBAL_COMM_TOTAL_MS) {
+        comm_finish(false, "commissioning timeout");
+        return;
+    }
+
     // ---- keep every detected axis alive, and watch how fresh it actually is ----------
     // The period is a REQUEST, not a guarantee: the driver thread can be late and a send
     // can be refused.  So freshness is judged from feedback.valid, which
     // check_feedback_timeout() maintains from the frame's own arrival time.
+    uint8_t verified = 0;
     for (uint8_t axis = 0; axis < AP_PNUGIMBAL_NUM_AXES; axis++) {
-        if (_comm[axis] != CommState::DETECTED) {
+        const CommState cs = _comm[axis];
+        if ((cs != CommState::DETECTED) && (cs != CommState::VERIFIED)) {
             continue;
         }
-        if (!_axis[axis].feedback.valid) {
-            comm_set(axis, CommState::FAILED);
-            _comm_fail[axis] = "went quiet after detection";
-            comm_finish(false, "feedback lost");
-            return;
-        }
+
+        // Probe first, account second, judge last, so the judgement sees this tick's frame.
         comm_schedule_probe(axis, now_ms);
         IGNORE_RETURN(comm_account(axis));
+
+        const AP_PNUGimbal_Feedback &fb = _axis[axis].feedback;
+        if (fb.valid) {
+            const uint32_t age_ms = now_ms - fb.last_update_ms;
+            if (age_ms > _comm_max_age_ms[axis]) {
+                _comm_max_age_ms[axis] = age_ms;
+            }
+        }
+
+        // ONE JUDGEMENT FOR BOTH STATES.  An axis that has already verified is held to the
+        // same standard for the rest of the run - it keeps being probed, so it keeps having
+        // to answer, and it cannot die quietly while the last axis is still being detected.
+        // Its answer count and elapsed time only grow, so the judge simply keeps returning
+        // VERIFIED until something goes wrong.
+        const bool fault = fb.valid && status_is_fault(fb.status);
+        const VerifyVerdict verdict =
+            comm_verify_judge(fb.valid, status_is_enabled(fb.status), fault,
+                              _comm_valid[axis], now_ms - _comm_detected_ms[axis],
+                              _comm_max_age_ms[axis]);
+
+        switch (verdict) {
+        case VerifyVerdict::WAIT:
+            continue;
+
+        case VerifyVerdict::VERIFIED:
+            verified++;
+            if (cs == CommState::DETECTED) {
+                comm_set(axis, CommState::VERIFIED);
+                GCS_SEND_TEXT(MAV_SEVERITY_INFO,
+                              "PNUGimbal: C1 %s VERIFIED %u answers in %u ms, worst gap %u ms",
+                              axis_name(axis), (unsigned)_comm_valid[axis],
+                              (unsigned)(now_ms - _comm_detected_ms[axis]),
+                              (unsigned)_comm_max_age_ms[axis]);
+            }
+            continue;
+
+        case VerifyVerdict::FAILED_QUIET:
+            _comm_fail[axis] = "went quiet";
+            break;
+        case VerifyVerdict::FAILED_STATUS:
+            _comm_fail[axis] = "stopped reporting ENABLED";
+            break;
+        case VerifyVerdict::FAILED_GAP:
+            _comm_fail[axis] = "feedback gap too long";
+            break;
+        case VerifyVerdict::FAILED_SLOW:
+            _comm_fail[axis] = "too few answers to verify";
+            break;
+        }
+
+        comm_set(axis, CommState::FAILED);
+        GCS_SEND_TEXT(MAV_SEVERITY_CRITICAL,
+                      "PNUGimbal: C1 %s FAILED verify - %s (%u answers, worst gap %u ms)",
+                      axis_name(axis), _comm_fail[axis], (unsigned)_comm_valid[axis],
+                      (unsigned)_comm_max_age_ms[axis]);
+        comm_finish(false, _comm_fail[axis]);
+        return;
+    }
+
+    // COMPLETION MOVED HERE FROM THE DETECTION BRANCH.  Detection starts the next axis;
+    // only sustained verification on every axis ends the run.
+    if (verified == AP_PNUGIMBAL_NUM_AXES) {
+        comm_finish(true, "all axes verified");
+        return;
     }
 
     // ---- the axis under test ---------------------------------------------------------
@@ -869,19 +979,23 @@ void AP_PNUGimbal_Backend::run_commission(uint32_t now_ms)
 
         case CommVerdict::DETECTED:
             comm_set(axis, CommState::DETECTED);
+            _comm_detected_ms[axis] = now_ms;
+            _comm_max_age_ms[axis] = 0;
+            // DETECTION, NOT A PASS.  The wording says so, because the cold-start bench run
+            // showed how little one answered probe is worth.
             GCS_SEND_TEXT(MAV_SEVERITY_INFO,
-                          "PNUGimbal: C1 %s DETECTED st 0x%x pos %.1fdeg %u/%u",
+                          "PNUGimbal: C1 %s detected st 0x%x pos %.1fdeg, verifying",
                           axis_name(axis), (unsigned)state.feedback.status,
-                          (double)degrees(state.feedback.position_rad),
-                          (unsigned)_comm_valid[axis], (unsigned)_comm_probes[axis]);
-            // next axis, or done
+                          (double)degrees(state.feedback.position_rad));
+            // Start the next axis at once and let this one verify alongside it.  Running
+            // the windows in series instead would triple the run for no extra evidence -
+            // every axis is probed every tick regardless of which one is under test.
             for (uint8_t next = 0; next < AP_PNUGIMBAL_NUM_AXES; next++) {
                 if (_comm[next] == CommState::IDLE) {
                     comm_begin_axis(next, now_ms);
                     return;
                 }
             }
-            comm_finish(true, "all axes detected");
             return;
 
         case CommVerdict::FAILED_FAULT:
@@ -909,6 +1023,7 @@ void AP_PNUGimbal_Backend::run_commission(uint32_t now_ms)
 
     case CommState::IDLE:
     case CommState::DETECTED:
+    case CommState::VERIFIED:
     case CommState::FAILED:
         return;
     }
@@ -918,9 +1033,11 @@ void AP_PNUGimbal_Backend::comm_finish(bool ok, const char *reason)
 {
     for (uint8_t axis = 0; axis < AP_PNUGIMBAL_NUM_AXES; axis++) {
         _probe_due[axis] = false;
-        GCS_SEND_TEXT(MAV_SEVERITY_INFO, "PNUGimbal: C1 %s %s, %u probes %u answers%s%s",
+        GCS_SEND_TEXT(MAV_SEVERITY_INFO,
+                      "PNUGimbal: C1 %s %s, %u probes %u answers, worst gap %u ms%s%s",
                       axis_name(axis), comm_state_str(_comm[axis]),
                       (unsigned)_comm_probes[axis], (unsigned)_comm_valid[axis],
+                      (unsigned)_comm_max_age_ms[axis],
                       (_comm_fail[axis] != nullptr) ? " - " : "",
                       (_comm_fail[axis] != nullptr) ? _comm_fail[axis] : "");
     }
@@ -928,6 +1045,15 @@ void AP_PNUGimbal_Backend::comm_finish(bool ok, const char *reason)
     GCS_SEND_TEXT(ok ? MAV_SEVERITY_INFO : MAV_SEVERITY_CRITICAL,
                   "PNUGimbal: C1 %s (%s) - motors now disabled",
                   ok ? "COMPLETE" : "FAILED", reason);
+
+    // D2.  Latched for the rest of the boot: FAULT is terminal, and the reason this run
+    // reached it does not stop being true.  MAINTENANCE is deliberately untouched.
+    _zero_locked_by_commission = true;
+    GCS_SEND_TEXT(MAV_SEVERITY_INFO, "PNUGimbal: zero-set locked out, reboot to clear");
+
+    // D3.  ONLY on a successful run.  A failed one is a real loss of feedback and keeps
+    // the warning it has always had.
+    _commission_silence_expected = ok;
 
     // THE EXISTING SAFE SHUTDOWN, unchanged: set_state(FAULT) invalidates the origin,
     // queues the ALL-AXIS disable and clears every target, and allow_transmit() then
@@ -1202,7 +1328,19 @@ void AP_PNUGimbal_Backend::check_feedback_timeout(void)
         state.feedback.valid = false;
         if (!state.timeout_reported) {
             state.timeout_reported = true;
-            GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "PNUGimbal: %s feedback lost after %u frames",
+            // GIMBAL-001 stage C1, D3.  THE ONLY THING THAT CHANGES IS THE MESSAGE.  After a
+            // SUCCESSFUL commissioning run the probe has stopped and the motors have been
+            // disabled, so silence is the intended outcome and reporting it as a warning
+            // says something went wrong at the moment nothing did.
+            //
+            // Everything else below is untouched in every state - the validity flag, the
+            // origin invalidation, timeout_reported and the GIMB record - and RUN's own
+            // feedback-loss fault does not come through here at all: run_state_machine()'s
+            // RUN arm faults on !feedback.valid every tick, independently of this message.
+            const bool expected = _commission_silence_expected && (_state == State::FAULT);
+            GCS_SEND_TEXT(expected ? MAV_SEVERITY_INFO : MAV_SEVERITY_WARNING,
+                          expected ? "PNUGimbal: %s feedback stopped after %u frames, expected"
+                                   : "PNUGimbal: %s feedback lost after %u frames",
                           axis_name(axis), (unsigned)state.feedback.frame_cnt);
         }
 
@@ -1264,17 +1402,39 @@ void AP_PNUGimbal_Backend::invalidate_origin(const char *reason)
 // Operator actions
 // ---------------------------------------------------------------------------
 
+bool AP_PNUGimbal_Backend::zero_allowed(State state, bool locked_by_commission,
+                                        const char *&reason)
+{
+    // Zero-setting redefines the coordinate system every limit is expressed in, so it is
+    // refused while the mount is being flown.  MAINTENANCE and FAULT are the states where
+    // it cannot surprise anyone.
+    if ((state != State::MAINTENANCE) && (state != State::FAULT)) {
+        reason = "not MAINTENANCE or FAULT";
+        return false;
+    }
+    // GIMBAL-001 stage C1, D2.  A commissioning run ends in FAULT BY DESIGN, which made
+    // FAULT a routine end state for the first time - and FAULT is a state the gate above
+    // would otherwise accept.  C1 has just printed three uncalibrated motor angles, so an
+    // operator reaching for a zero to tidy them up is the obvious next move, and the bench
+    // indicates that zero then survives a motor power cycle.
+    //
+    // MAINTENANCE IS DELIBERATELY UNAFFECTED - it is the state where zeroing is meant to
+    // happen - and so is every FAULT this boot did not reach through commissioning.
+    if ((state == State::FAULT) && locked_by_commission) {
+        reason = "FAULT came from C1, reboot first";
+        return false;
+    }
+    return true;
+}
+
 void AP_PNUGimbal_Backend::request_zero(uint8_t axis)
 {
     if (axis >= AP_PNUGIMBAL_NUM_AXES) {
         return;
     }
-    // Zero-setting redefines the coordinate system every limit is expressed in, so it is
-    // refused while the mount is being flown.  MAINTENANCE and FAULT are the states where
-    // it cannot surprise anyone.
-    if ((_state != State::MAINTENANCE) && (_state != State::FAULT)) {
-        GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "PNUGimbal: zero refused in %s",
-                      state_str(_state));
+    const char *reason = nullptr;
+    if (!zero_allowed(_state, _zero_locked_by_commission, reason)) {
+        GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "PNUGimbal: zero refused, %s", reason);
         return;
     }
     queue_zero(axis);
@@ -1456,11 +1616,14 @@ void AP_PNUGimbal_Backend::log_commission(uint32_t tick)
         const uint16_t age_ms = fb.valid ? (uint16_t)MIN(now_ms - fb.last_update_ms,
                                                          (uint32_t)UINT16_MAX)
                                          : UINT16_MAX;
+        // MxA is the WORST age seen since this axis was detected, which is the evidence a
+        // frame count cannot carry: an axis can be answering on the tick it is logged and
+        // still have been silent for 400 ms inside its verification window.
         AP::logger().Write("GCMI",
-                           "TimeUS,I,CSt,Prb,Vld,FCnt,Age,Stat,Pos",
-                           "s#----s-d",
-                           "F-----C-0",
-                           "QBBIIIHBf",
+                           "TimeUS,I,CSt,Prb,Vld,FCnt,Age,MxA,Stat,Pos",
+                           "s#----ss-d",
+                           "F-----CC-0",
+                           "QBBIIIHHBf",
                            now_us,
                            axis,
                            (uint8_t)_comm[axis],
@@ -1468,6 +1631,7 @@ void AP_PNUGimbal_Backend::log_commission(uint32_t tick)
                            _comm_valid[axis],
                            fb.frame_cnt,
                            age_ms,
+                           (uint16_t)MIN(_comm_max_age_ms[axis], (uint32_t)UINT16_MAX),
                            fb.status,
                            degrees(fb.position_rad));
     }

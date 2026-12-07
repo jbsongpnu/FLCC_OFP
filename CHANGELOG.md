@@ -21,6 +21,83 @@ A feature exercised only in SITL is **not** hardware-verified. Entries say so ex
 
 ---
 
+## Firmware, 2026-12-07 - C1 verifies sustained feedback, not one frame (no version bump)
+
+**`GIMBAL-001` stage C1 hardening: D1, D2 and D3. `GCMI` is still OFF by default and still has
+no path to RUN.** `PNU_OFP V5.1.31` is unchanged.
+
+**Bench first, because it is what prompted this.** All three GL60 II drives **power-cycled**,
+unchanged C1 firmware, `GDLY = 12000`, commissioning from `t = 12410 ms`: roll id 3 at
+-31.1 deg, pitch id 2 at +17.1 deg, yaw id 1 at +35.4 deg, all DETECTED with status `0x1` on
+one probe each, `C1 COMPLETE`, `COMMISSION -> FAULT`, no zero-set, no RUN. **The cold-start
+question is settled** - the sequence works from cold and that is no longer a C1 blocker.
+
+**And a correction.** The previous entry's reconstruction attributed one feedback frame each to
+`CLEAR`, `ENABLE` and the probe and concluded the drive answers every command addressed to it.
+**That conclusion is withdrawn**: it was inferred from GCS statustext ordering, which cannot
+establish a command-to-response relationship. What is verified is that a `Pos-Vel(0, 0)` probe
+is answered from cold with status `0x1`, and that something arrives earlier reporting `0x0`.
+**The stage B result - 150 `ENABLE` frames, `rx_received = 0` - stands and still conflicts with
+that, and the difference is UNRESOLVED.** A listen-only CAN capture would settle it; no
+firmware is being added for a diagnostic question.
+
+**The defect the cold-start run made concrete.** Every axis passed on `1 probe / 1 answer`.
+Three frames, in about 150 ms, were the whole evidence base for three drives that will have to
+answer a 100 Hz command stream in RUN - and a drive that answers once and dies passed
+identically.
+
+**D1 - detection and verification are now separate.** `DETECTED` (`GCMI.CSt = 4`) keeps its
+criteria, announces itself as "verifying" and starts the next axis; it no longer completes the
+run. `VERIFIED` (`CSt = 6`, appended) needs **five answers**, **500 ms** since detection, a
+**worst feedback age of 250 ms or less**, status still `0x1`, and validity never lost.
+
+**The worst gap is the check that matters**, not the frame count: an axis can be answering on
+the tick it is judged and still have been silent for 400 ms inside its window. The bound is
+deliberately tighter than the 500 ms feedback timeout, so a silenced axis fails at `worst gap
+251 ms` rather than waiting for validity to lapse.
+
+Axes still start in order but every detected axis is probed and judged every tick, so roll
+verifies while pitch is being detected; the run completes only when all three are verified at
+once, and an axis that has already verified is held to the same standard for the rest of the
+run. A healthy run takes about **630 ms**; the whole run is capped at **5100 ms**.
+
+**None of this measures a rate.** Five answers to a 10 Hz probe says nothing about ICD 14.7's
+40 ms `ATT_FRESH` budget. That still blocks step 3f.
+
+**D2 - a FAULT reached through C1 refuses a zero.** C1 ends in FAULT by design and prints three
+uncalibrated angles, so reaching for a zero is the obvious next move - and the two bench runs
+agree to within 0.1 deg across a power cycle, which is supporting evidence that the reference
+persists. The policy moved into a pure `zero_allowed()`: `MAINTENANCE` is **unchanged**, a
+FAULT this boot did not reach through C1 is **unchanged**, and a FAULT that did is refused
+until reboot. `request_zero()` has no caller in the tree (`GIMBAL-008`), so unit tests are the
+only thing that can exercise it at all.
+
+**D3 - the expected silence after a successful run.** The probe stops, the motors are disabled,
+and 500 ms later every axis reports a loss. **Only the severity and wording change, and only on
+a successful run in FAULT**: `INFO ... feedback stopped, expected`. A failed run keeps its
+warning, every other state keeps its warning, and the validity flag, origin invalidation,
+counters and `GIMB` record are untouched everywhere. RUN's feedback-loss fault never came
+through this function - it lives in `run_state_machine()`'s RUN arm.
+
+**D4 - unchanged by decision.** FAULT stays terminal, no automatic reinitialisation, no new
+recovery path; a reboot remains the way to repeat commissioning.
+
+**Verification**
+
+- **Build**: CubeOrangePlus 1,748,924 B flash used (+908), 217,152 B free. SITL copter clean.
+- **Unit test**: 38 gtests in `test_pnugimbal_backend`, 9 new - `comm_verify_judge`, the
+  constant relationships, the appended `CommState`, and both rows of the zero gate. 10 in
+  `test_pnugimbal_cubemars`, 12 in `test_pnusar_nav`, 140 Python.
+- **SITL**: three healthy axes verify in 630 ms with a worst gap of 101-103 ms; an axis that
+  answers once then dies now FAILS at `worst gap 251 ms` where it previously passed; a 300 ms
+  gap followed by recovery fails; an already-verified axis silenced later fails; and the
+  one-motor, missing-axis, wrong-Master-ID, wrong-motor-id, faulted-drive, never-enabled,
+  arming, stage B and normal-operation cases are unchanged.
+- **Bench**: the cold-start detection result above. **The sustained-verification window has
+  never run against a real drive** - that is the next bench step and a C2 prerequisite.
+
+---
+
 ## Verification, 2026-12-08 - stage C1 passes on three real GL60 II motors (no version bump)
 
 **No code changed in this entry.** It records a hardware result against the firmware committed

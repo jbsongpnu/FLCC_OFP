@@ -116,6 +116,17 @@ public:
         return comm_judge(fb_valid, new_frame, enabled, fault, seen_any, elapsed_ms,
                           budget_ms);
     }
+
+    static bool zero_ok(State state, bool locked, const char *&reason)
+    {
+        return zero_allowed(state, locked, reason);
+    }
+
+    static VerifyVerdict verify(bool fb_valid, bool enabled, bool fault, uint32_t answers,
+                                uint32_t elapsed_ms, uint32_t max_age_ms)
+    {
+        return comm_verify_judge(fb_valid, enabled, fault, answers, elapsed_ms, max_age_ms);
+    }
 };
 
 static TestBackend &gimbal(void)
@@ -514,6 +525,147 @@ TEST(PNUGimbalCommission, C1_LatchingAMidpointIsStillRefusedHere)
     EXPECT_FALSE(TestBackend::acceptable(AP_PNUGimbal_Backend::State::COMMISSION,
                                          true, true, 12.0f, 30.0f, 12.5f, why));
     EXPECT_STREQ(why, "not homing");
+}
+
+// ---------------------------------------------------------------------------
+// GIMBAL-001 stage C1, D1 : detection is not verification.
+// ---------------------------------------------------------------------------
+
+using Verify = AP_PNUGimbal_Backend::VerifyVerdict;
+
+// what the 2026-12-07 cold-start bench run actually produced, per axis
+static const uint32_t COLD_START_ANSWERS = 1;
+
+TEST(PNUGimbalVerify, D1_TheColdStartEvidenceWouldNotPassNow)
+{
+    // One answered probe is what every axis gave on hardware, and it is exactly the
+    // evidence a drive that answers once and dies would leave behind.
+    EXPECT_EQ(TestBackend::verify(true, true, false, COLD_START_ANSWERS, 0, 0),
+              Verify::WAIT);
+    EXPECT_LT(COLD_START_ANSWERS, AP_PNUGIMBAL_COMM_MIN_ANSWERS);
+}
+
+TEST(PNUGimbalVerify, D1_BothTheCountAndTheWindowAreRequired)
+{
+    // enough answers, too soon: a drive answering faster than the probe period must not
+    // be able to shorten the window
+    EXPECT_EQ(TestBackend::verify(true, true, false, 50,
+                                  AP_PNUGIMBAL_COMM_VERIFY_MS - 1, 0), Verify::WAIT);
+    // long enough, too few: and a slow one must not pass on duration alone
+    EXPECT_EQ(TestBackend::verify(true, true, false, AP_PNUGIMBAL_COMM_MIN_ANSWERS - 1,
+                                  AP_PNUGIMBAL_COMM_VERIFY_MS, 0), Verify::WAIT);
+    // both
+    EXPECT_EQ(TestBackend::verify(true, true, false, AP_PNUGIMBAL_COMM_MIN_ANSWERS,
+                                  AP_PNUGIMBAL_COMM_VERIFY_MS, 0), Verify::VERIFIED);
+}
+
+TEST(PNUGimbalVerify, D1_AGapInsideAHealthyWindowFails)
+{
+    // THE POINT OF TRACKING THE WORST AGE.  This axis is answering on the tick it is
+    // judged, has more answers than it needs and has been at it long enough - and it was
+    // silent for longer than the bound at some point inside the window.
+    EXPECT_EQ(TestBackend::verify(true, true, false, 20,
+                                  AP_PNUGIMBAL_COMM_VERIFY_MS,
+                                  AP_PNUGIMBAL_COMM_MAX_AGE_MS + 1), Verify::FAILED_GAP);
+    // exactly at the bound is still acceptable
+    EXPECT_EQ(TestBackend::verify(true, true, false, 20,
+                                  AP_PNUGIMBAL_COMM_VERIFY_MS,
+                                  AP_PNUGIMBAL_COMM_MAX_AGE_MS), Verify::VERIFIED);
+}
+
+TEST(PNUGimbalVerify, D1_QuietAndWrongStatusAreDistinctFromAGap)
+{
+    // feedback.valid gone: the 500 ms timeout won outright
+    EXPECT_EQ(TestBackend::verify(false, true, false, 20,
+                                  AP_PNUGIMBAL_COMM_VERIFY_MS, 0), Verify::FAILED_QUIET);
+    // answering, but no longer enabled
+    EXPECT_EQ(TestBackend::verify(true, false, false, 20,
+                                  AP_PNUGIMBAL_COMM_VERIFY_MS, 0), Verify::FAILED_STATUS);
+    // answering, enabled, but reporting a fault code
+    EXPECT_EQ(TestBackend::verify(true, true, true, 20,
+                                  AP_PNUGIMBAL_COMM_VERIFY_MS, 0), Verify::FAILED_STATUS);
+    // and losing validity outranks a gap, because the two describe different drives
+    EXPECT_EQ(TestBackend::verify(false, true, false, 20, AP_PNUGIMBAL_COMM_VERIFY_MS,
+                                  AP_PNUGIMBAL_COMM_MAX_AGE_MS + 1), Verify::FAILED_QUIET);
+}
+
+TEST(PNUGimbalVerify, D1_TheWindowGivesUp)
+{
+    EXPECT_EQ(TestBackend::verify(true, true, false, AP_PNUGIMBAL_COMM_MIN_ANSWERS - 1,
+                                  AP_PNUGIMBAL_COMM_VERIFY_MAX_MS - 1, 0), Verify::WAIT);
+    EXPECT_EQ(TestBackend::verify(true, true, false, AP_PNUGIMBAL_COMM_MIN_ANSWERS - 1,
+                                  AP_PNUGIMBAL_COMM_VERIFY_MAX_MS, 0), Verify::FAILED_SLOW);
+    // but a pass still wins on the tick the window expires
+    EXPECT_EQ(TestBackend::verify(true, true, false, AP_PNUGIMBAL_COMM_MIN_ANSWERS,
+                                  AP_PNUGIMBAL_COMM_VERIFY_MAX_MS, 0), Verify::VERIFIED);
+}
+
+TEST(PNUGimbalVerify, D1_TheThresholdsHangTogether)
+{
+    // an axis must survive at least one feedback timeout, or the window proves nothing
+    // that check_feedback_timeout() was not going to find out anyway
+    EXPECT_GE(AP_PNUGIMBAL_COMM_VERIFY_MS, AP_PNUGIMBAL_FB_TIMEOUT_MS);
+    // the gap bound has to be TIGHTER than the timeout, or it can never be the thing that
+    // fires - losing validity would always get there first
+    EXPECT_LT(AP_PNUGIMBAL_COMM_MAX_AGE_MS, AP_PNUGIMBAL_FB_TIMEOUT_MS);
+    // the window must hold enough probe periods to produce the answers it demands
+    EXPECT_GE(AP_PNUGIMBAL_COMM_VERIFY_MS / AP_PNUGIMBAL_PROBE_PERIOD_MS,
+              AP_PNUGIMBAL_COMM_MIN_ANSWERS - 1);
+    // and the whole run must be bounded by the worst arrangement of its parts
+    EXPECT_GE(AP_PNUGIMBAL_COMM_TOTAL_MS,
+              AP_PNUGIMBAL_NUM_AXES * AP_PNUGIMBAL_COMM_AXIS_MS +
+              AP_PNUGIMBAL_COMM_VERIFY_MAX_MS);
+}
+
+TEST(PNUGimbalVerify, D1_VerifiedIsAppendedAndNamed)
+{
+    // GCMI's CSt is a wire format: 0-5 are fixed by logs already recorded on hardware
+    EXPECT_EQ((uint8_t)AP_PNUGimbal_Backend::CommState::DETECTED, 4);
+    EXPECT_EQ((uint8_t)AP_PNUGimbal_Backend::CommState::FAILED, 5);
+    EXPECT_EQ((uint8_t)AP_PNUGimbal_Backend::CommState::VERIFIED, 6);
+    EXPECT_STREQ(AP_PNUGimbal_Backend::comm_state_str(
+                     AP_PNUGimbal_Backend::CommState::VERIFIED), "VERIFIED");
+    EXPECT_STREQ(AP_PNUGimbal_Backend::comm_state_str(
+                     AP_PNUGimbal_Backend::CommState::DETECTED), "detected");
+}
+
+// ---------------------------------------------------------------------------
+// GIMBAL-001 stage C1, D2 : the zero-setting gate.
+//
+// request_zero() has no caller anywhere in the tree (GIMBAL-008), so these are the only
+// thing that exercises the policy at all - it cannot be reached from SITL or a GCS.
+// ---------------------------------------------------------------------------
+
+using Gimbal = AP_PNUGimbal_Backend;
+
+TEST(PNUGimbalZero, D2_OnlyMaintenanceAndFaultEverAllowIt)
+{
+    const char *why = nullptr;
+    EXPECT_TRUE(TestBackend::zero_ok(Gimbal::State::MAINTENANCE, false, why));
+    EXPECT_TRUE(TestBackend::zero_ok(Gimbal::State::FAULT, false, why));
+
+    const Gimbal::State refused[] = {
+        Gimbal::State::INIT, Gimbal::State::HOMING, Gimbal::State::ALIGN,
+        Gimbal::State::RUN, Gimbal::State::STANDBY, Gimbal::State::COMMISSION,
+    };
+    for (const Gimbal::State state : refused) {
+        why = nullptr;
+        EXPECT_FALSE(TestBackend::zero_ok(state, false, why));
+        EXPECT_STREQ(why, "not MAINTENANCE or FAULT");
+    }
+}
+
+TEST(PNUGimbalZero, D2_AFaultThatCameFromCommissioningIsLockedOut)
+{
+    const char *why = nullptr;
+    EXPECT_FALSE(TestBackend::zero_ok(Gimbal::State::FAULT, true, why));
+    EXPECT_STREQ(why, "FAULT came from C1, reboot first");
+
+    // MAINTENANCE is the state where zeroing is MEANT to happen, and the lock must not
+    // reach it - otherwise a commissioning run would take away the only sanctioned way to
+    // set the zero for the rest of the boot.
+    why = nullptr;
+    EXPECT_TRUE(TestBackend::zero_ok(Gimbal::State::MAINTENANCE, true, why));
 }
 
 #endif  // AP_PNUGIMBAL_ENABLED

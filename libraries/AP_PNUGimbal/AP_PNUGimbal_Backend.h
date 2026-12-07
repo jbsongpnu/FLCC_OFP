@@ -96,6 +96,29 @@
 // would be counting the same thing twice.
 #define AP_PNUGIMBAL_COMM_AXIS_MS    (1000U)
 
+// GIMBAL-001 stage C1, D1.  DETECTION IS NOT VERIFICATION.  The 2026-12-07 cold-start bench
+// run passed all three axes on one probe each: three frames, in about 150 ms, for a drive
+// that has to answer a 100 Hz command stream in RUN.  A drive that answers once and dies
+// would have passed identically, which is the one failure mode that matters.
+//
+// So an axis that has answered is held under probe for a sustained window and must keep
+// answering.  The numbers below are a floor chosen to be cheap, not a measurement: five
+// answers is one more than the cold-start run produced in total, and 500 ms is one feedback
+// timeout, so an axis must survive the window that would otherwise have invalidated it.
+//
+// NONE OF THIS MEASURES A RATE.  A 10 Hz probe answered five times says nothing about ICD
+// 14.7's 40 ms ATT_FRESH budget, which needs better than 25 Hz measured end to end.  That
+// is still GIMBAL-001's open question and still blocks step 3f.
+#define AP_PNUGIMBAL_COMM_VERIFY_MS     (500U)    // minimum sustained window, per axis
+#define AP_PNUGIMBAL_COMM_MIN_ANSWERS   (5U)      // counted from the probing baseline
+#define AP_PNUGIMBAL_COMM_MAX_AGE_MS    (250U)    // worst permitted gap: 2.5 probe periods
+#define AP_PNUGIMBAL_COMM_VERIFY_MAX_MS (2000U)   // give up verifying one axis
+// The whole run, from enter_commission().  Three axes may each spend AP_PNUGIMBAL_COMM_AXIS_MS
+// being detected and the last may then spend AP_PNUGIMBAL_COMM_VERIFY_MAX_MS being verified,
+// so this is the sum plus a tick's slack.  It exists so that no arrangement of partial
+// failures can leave COMMISSION running indefinitely.
+#define AP_PNUGIMBAL_COMM_TOTAL_MS      (5100U)
+
 // SLEW LIMITER TIMING.  advance_commanded() measures the interval between its own calls
 // rather than assuming AP_PNU_CAN_LOOP_HZ, so that CAN_Dn_PNU_SLEW means degrees per
 // second whatever the driver thread is actually doing - PNUCAN-001.  Two bounds are
@@ -193,6 +216,11 @@ public:
         PROBING  = 3,   // Pos-Vel probes going out, waiting for an answer
         DETECTED = 4,   // one frame passed every check; this axis joins the probe set
         FAILED   = 5,   // the per-axis budget ran out, or the axis went quiet again
+        // APPENDED, like State::STANDBY and State::COMMISSION before it: GCMI's CSt column
+        // logs the raw value and 0-5 are fixed by every commissioning log already recorded
+        // on hardware.  DETECTED now means "detected, under sustained probe"; VERIFIED is
+        // the only value C1 will complete on.
+        VERIFIED = 6,   // sustained: enough answers, long enough, with no gap and no fault
     };
     static const char *comm_state_str(CommState state);
 
@@ -204,6 +232,25 @@ public:
         FAILED_FAULT   = 2,   // the drive reported a fault code - Appendix 1 item 6
         FAILED_STATUS  = 3,   // frames arrived, none of them ever said ENABLED
         FAILED_SILENT  = 4,   // the budget ran out with no frame at all
+    };
+
+    // GIMBAL-001 stage C1, D1.  The SECOND judgement, on an axis that has already been
+    // detected and is now being held under probe.  Separate from comm_judge() rather than
+    // folded into it because the two ask different questions of different evidence:
+    // detection asks "did anything answer", verification asks "did it keep answering, fast
+    // enough, without ever reporting anything but enabled".
+    enum class VerifyVerdict : uint8_t {
+        WAIT            = 0,
+        VERIFIED        = 1,
+        // A BACKSTOP, NOT THE USUAL PATH.  AP_PNUGIMBAL_COMM_MAX_AGE_MS is deliberately
+        // tighter than AP_PNUGIMBAL_FB_TIMEOUT_MS, so a drive that simply stops answering
+        // trips FAILED_GAP first and this never fires - which is the point of having the
+        // tighter bound.  It is kept because the two are different diagnoses and the
+        // constants above are a provisional floor, not a measurement.
+        FAILED_QUIET    = 2,   // feedback.valid went away - the 500 ms timeout won
+        FAILED_STATUS   = 3,   // it answered, but stopped saying ENABLED, or reported a fault
+        FAILED_GAP      = 4,   // it answered, but at some point went stale beyond the bound
+        FAILED_SLOW     = 5,   // the window expired without enough answers
     };
 
     // AP_PNU_CAN_Backend.  update() and healthy() are final: the lifecycle is this
@@ -304,6 +351,27 @@ protected:
     // the arrival of feedback proves communication and says nothing about control mode.
     static CommVerdict comm_judge(bool fb_valid, bool new_frame, bool enabled, bool fault,
                                   bool seen_any, uint32_t elapsed_ms, uint32_t budget_ms);
+
+    // GIMBAL-001 stage C1, D1.  One tick's judgement on an axis under sustained probe.
+    //
+    // @answers is the running count of frames that passed every check, counted from the
+    // probing baseline, so the frame that caused detection counts as the first of them.
+    // @max_age_ms is the WORST feedback age seen since detection, not the current one: a
+    // single long gap inside an otherwise healthy window is exactly the symptom a drive
+    // that answers unreliably would show, and a count of frames cannot see it.
+    //
+    // The thresholds are the compile-time constants above rather than arguments, so that a
+    // test exercises the shipped policy and not a copy of it.
+    static VerifyVerdict comm_verify_judge(bool fb_valid, bool enabled, bool fault,
+                                           uint32_t answers, uint32_t elapsed_ms,
+                                           uint32_t max_age_ms);
+
+    // GIMBAL-001 stage C1, D2.  Whether a zero-setting request may be accepted.  Pure and
+    // reporting through @reason for the same reason mid_offset_acceptable() is: a policy
+    // that announced itself could not be exercised in a binary with no GCS singleton - and
+    // this one has no caller anywhere in the tree (GIMBAL-008), so a unit test is the ONLY
+    // thing that can exercise it at all.
+    static bool zero_allowed(State state, bool locked_by_commission, const char *&reason);
 
     // Whether a proposed midpoint may be accepted.  Pure, and it reports through @reason
     // rather than a statustext so that every refusal is testable off-vehicle.
@@ -560,6 +628,23 @@ private:
     uint32_t _comm_last_fc[AP_PNUGIMBAL_NUM_AXES] = {};  // frame_cnt at the previous tick
     bool _comm_seen_any[AP_PNUGIMBAL_NUM_AXES] = {};     // any frame at all, pass or not
     const char *_comm_fail[AP_PNUGIMBAL_NUM_AXES] = {};  // nullptr while no failure
+    uint32_t _comm_started_ms = 0;                       // enter_commission(), for the cap
+    uint32_t _comm_detected_ms[AP_PNUGIMBAL_NUM_AXES] = {};  // when the window opened
+    uint32_t _comm_max_age_ms[AP_PNUGIMBAL_NUM_AXES] = {};   // worst gap since detection
+
+    // GIMBAL-001 stage C1, D2 and D3.  Both latch for the rest of the boot, because FAULT
+    // is terminal and the conditions they describe cannot un-happen.
+    //
+    // D2: a C1 run ends in FAULT BY DESIGN, and FAULT is a state where request_zero() is
+    // otherwise permitted.  The bench indicates the motor zero survives a power cycle, so
+    // an operator reaching for a zero to tidy up the uncalibrated angles C1 just printed
+    // could redefine the drive's coordinate reference permanently.  MAINTENANCE is
+    // untouched - that is the state where zeroing is meant to happen.
+    bool _zero_locked_by_commission = false;
+    // D3: after a SUCCESSFUL run the probe stops and the motors are disabled, so silence is
+    // the intended outcome.  Only the severity and wording of the statustext change; the
+    // validity flag, the origin invalidation, the counters and the GIMB record do not.
+    bool _commission_silence_expected = false;
     bool _probe_due[AP_PNUGIMBAL_NUM_AXES] = {};
 
     // HOMING.  All angles are in the pre-zero encoder frame, which is relative to wherever
