@@ -30,9 +30,9 @@ Current status and plan are in `README.md`; the version-by-version record is in 
 
 | | |
 |---|---|
-| **Status** | OPEN. **Blocks step 3f**, and therefore 3g. **Stage B is implemented and its premise is now DISPROVED on hardware** - `CLEAR` and `ENABLE` elicit no feedback. **Stage C is designed and recorded, not implemented**, and its automatic Zero Setting step is recommended against - see the three sections at the end of this issue |
+| **Status** | OPEN. **Blocks step 3f**, and therefore 3g. **Stage C1 communication detection is VERIFIED on three GL60 II motors** (2026-12-08): each answered a `Pos-Vel(0, 0)` probe with status `0x1`. **That is detection, not operation** - the feedback RATE is still unmeasured, which is the part of this issue that blocks 3f, and `C-7`'s RUN blackout is unresolved. Stage B is implemented and its premise is DISPROVED on hardware. **C2 is designed and recorded, not implemented**; automatic Zero Setting remains prohibited |
 | **Component** | `libraries/AP_PNUGimbal/AP_PNUGimbal_Backend.cpp`, `AP_PNUGimbal_CubeMars.{h,cpp}` |
-| **Versions** | present since 5.1.13; exposed by the fake gimbal 2026-10-30; stage B instrumentation added 2026-12-07 within V5.1.31 |
+| **Versions** | present since 5.1.13; exposed by the fake gimbal 2026-10-30; stage B instrumentation added 2026-12-07 and stage C1 commissioning 2026-12-08, both within V5.1.31 |
 | **Related** | `SAR-001`, `GIMBAL-004`, `GIMBAL-006` (bench evidence capture), `GIMBAL-009` (log coverage), `CHANGELOG.md` V5.1.23 |
 
 **Description and impact.** `AP_PNUGimbal_Backend` treats feedback as a stream and faults when
@@ -1330,6 +1330,421 @@ it is enabled when it does.** It does not close `GIMBAL-001`.
 - **C2 is not written.** Taking a passing C1 into `ALIGN -> RUN` means a real CubeMars motor
   reaching `RUN` for the first time, with the mechanical consequences of `C-7` and
   `GIMBAL-006` live. That is a separate review, not a flag.
+
+### Stage C1 bench result, 2026-12-08 - VERIFIED on three GL60 II motors
+
+**VERIFIED BENCH OBSERVATION.** Three GL60 II drives, Pos-Vel mode, `GDLY = 12000`,
+`GCMI = 1`, disarmed.
+
+| Axis | Motor id | Verdict | Status | Reported position | Probes / answers |
+|---|---|---|---|---|---|
+| roll | 3 | DETECTED | `0x1` | **-31.1 deg** | 1 / 1 |
+| pitch | 2 | DETECTED | `0x1` | **+17.2 deg** | 1 / 1 |
+| yaw | 1 | DETECTED | `0x1` | **+35.3 deg** | 1 / 1 |
+
+`C1 COMPLETE (all axes detected)`, then `COMMISSION -> FAULT (commissioning complete)`.
+**No Zero Setting was transmitted and the mount never entered RUN**, as designed.
+
+Also reported, per axis, and both are analysed below: an initial `disabled (0x0)` followed by
+`enabled (0x1)`, and - after commissioning ended - `feedback lost after 4 / 3 / 3 frames`.
+
+**What this makes VERIFIED.** A GL60 II on the corrected bus **answers a `Pos-Vel(0, 0)` frame
+addressed to its motor id, on the configured Master ID, with a decodable feedback frame
+reporting status `0x1`.** All three drives did it on the first probe. The host-side chain -
+arbitration id, DLC, Master ID filter, motor-id nibble match, status nibble decode, per-axis
+routing - is verified end to end against real hardware. This is the thing `GIMBAL-001` was
+opened against, and the stage B conclusion that `CLEAR` and `ENABLE` alone are not enough is
+confirmed by the fact that a Pos-Vel frame was needed at all.
+
+**`GIMBAL-001` IS NOT CLOSED.** What has been verified is **detection**, not **operation**:
+
+- one frame per axis, over a run lasting roughly 150 ms. Nothing about a **sustained** rate;
+- feedback was obtained in `COMMISSION`, where no motion command is permitted. Nothing about
+  the RUN path, which is `C-7` and still open;
+- the reported positions are motor-frame numbers against an unverified origin, and two of the
+  three lie outside the configured mechanical clamp. See below;
+- the drives were **not** power-cycled immediately before this run, which matters more than it
+  looks. See the reconstruction below.
+
+### The `disabled (0x0)` then `enabled (0x1)` transition, read from the source
+
+**The command ordering C1 produces per axis is fixed and deterministic**, one frame per driver
+tick, `comm_begin_axis()` through `run_commission()`:
+
+```text
+tick n     CLEAR    FF FF FF FF FF FF FF FB      queue_clear_errors(axis)
+tick n+1   ENABLE   FF FF FF FF FF FF FF FC      queue_enable_axis(axis, true)
+tick n+2   probe    00 00 00 00 00 00 00 00      send_probe(axis), then every 100 ms
+```
+
+`run_commission()` will not advance past `CLEARING` or `ENABLING` while `axis_pending(axis)` is
+true, so the order on the wire cannot vary.
+
+**Where the status messages come from.** `AP_PNUGimbal_CubeMars::handle_frame()` compares the
+decoded nibble against `prev_status`, which is `0xFF` - an unreachable value, the field being a
+nibble - whenever the axis has no valid feedback. So **the first frame after boot always
+reports whatever state it found**, and every later frame reports only a change.
+`report_status_change()` is edge triggered with no rate limit, deliberately.
+
+**The reconstruction that fits all three observations.** `_comm_last_fc[axis]` is re-baselined
+at the `ENABLING -> PROBING` edge, so any frame that arrived before probing began is **excluded
+from the probe count and from the answer count**. That is why each axis reports `1 / 1` while
+having received three or four frames. Taking the frame counts and the status messages together:
+
+| Frame | Drive's answer | What the FC printed |
+|---|---|---|
+| `CLEAR` | status `0x0` - it has not been enabled yet | `roll disabled (0x0)` - first frame, `prev_status` was `0xFF` |
+| `ENABLE` | status `0x1` | `roll enabled (0x1)` - a change |
+| `Pos-Vel(0,0)` probe | status `0x1` | nothing - not a change. **This is the frame that passed** |
+| `DISABLE` | nothing - the drive has stopped answering | - |
+
+Per axis that is **3 frames**, and roll's **4th** is one maintenance probe: roll was detected
+first and is re-probed every 100 ms for the rest of the run, which on this hardware lasted long
+enough for exactly one. **4 / 3 / 3, the two status messages per axis, and `1 / 1` all follow
+from one assumption: the drive answers every command frame addressed to it, except after it
+has been disabled.**
+
+**That assumption contradicts the stage B bench reading, and the contradiction is not resolved.**
+Stage B, on the **same corrected wiring**, put 3 `CLEAR` and 150 `ENABLE` frames out and
+recorded `rx_received = 0`. The drive answered no universal command at all. In this run it
+appears to have answered two of them per axis.
+
+The hypothesis that reconciles them, and it has a safety consequence: **the drive may only
+begin answering once it has received at least one Pos-Vel command since its last power-up**,
+and that willingness then persists until power is removed. The C1 drives had been receiving
+manual Pos-Vel commands during the bench work that produced `V1` to `V6`; the stage B drive,
+in INIT with `allow_motion()` false, had received none since power-on.
+
+**This must be settled before C2, and it is cheap to settle.** Power-cycle all three motors,
+send nothing, and run C1 again from a cold FC boot. If the `disabled (0x0)` message disappears
+and the frame counts drop to one per axis, the hypothesis holds and the universal commands
+elicit nothing on a cold drive - which is a materially different machine from the one just
+measured. If C1 fails outright on a cold drive, **the whole Pos-Vel-probe approach is
+conditional on prior traffic** and C2 cannot be designed on top of it.
+
+Capture `@SYS/can0_stats.txt` and the `GCMI` records for both runs. `GCMI.FCnt` per axis
+settles the frame accounting directly and makes the table above a measurement rather than an
+inference from three numbers.
+
+### The post-commissioning `feedback lost` warnings are correct, and the message is not
+
+**Expected, and the source says exactly why.** `comm_finish()` clears `_probe_due` on every
+axis and calls `set_state(FAULT)`, which queues the all-axis `DISABLE`. After that the FC sends
+no further command, so a drive that answers only what it is asked sends nothing. 500 ms later
+`check_feedback_timeout()` - which runs every tick in **every** state - finds each axis stale,
+clears `feedback.valid`, prints `feedback lost after N frames` at `MAV_SEVERITY_WARNING` and
+calls `invalidate_origin()`.
+
+Every step of that is correct. **The silence is the intended outcome of a successful
+commissioning run**, so reporting it as a warning tells an operator that something went wrong
+at the exact moment nothing did. It also wastes the one message that would matter if a drive
+had died **during** commissioning.
+
+**PROPOSED, NOT IMPLEMENTED - a state-aware suppression that cannot weaken RUN detection.**
+
+The RUN path does **not** go through this function for its safety behaviour. `run_state_machine()`
+has its own `State::RUN` arm which faults the mount on `!feedback.valid` and on any status that
+is not enabled, every tick. `check_feedback_timeout()` only maintains the `valid` flag and
+prints. **Suppressing the STATUSTEXT therefore cannot affect RUN feedback-loss detection**, as
+long as the flag and `invalidate_origin()` are left alone.
+
+The proposal is one gate on the message only:
+
+- when `_state == State::FAULT`, replace the warning with a single `MAV_SEVERITY_INFO` line
+  naming the cause - the mount has been deliberately disabled and silence is expected;
+- in every other state, including `RUN`, `ALIGN`, `HOMING`, `INIT` and `STANDBY`, nothing
+  changes;
+- `feedback.valid`, `timeout_reported`, `invalidate_origin()` and the `GIMB` record are
+  untouched in all states, so the loss is still recorded and still visible in the log.
+
+A narrower alternative is to gate on "entered FAULT from COMMISSION", which cannot affect any
+other fault at all. It needs one flag and is the safer of the two if there is any doubt. The
+broader gate is defensible because **every** FAULT entry queues the all-axis disable, so
+feedback stopping is expected in all of them - but it does give up a diagnostic on a fault that
+was caused by something else and whose feedback then also died. Either is acceptable; neither
+is implemented.
+
+### The reported positions are motor-frame, and two of three lie outside the configured clamp
+
+**Do not read `-31.1`, `+17.2`, `+35.3` as physical gimbal angles.** They are
+`decode_unsigned()` of the 16-bit position field, which is the **drive's own encoder angle**,
+measured from **whatever reference the drive's last Zero Setting established**. Q3 indicates
+that reference survives power cycles. The firmware's own coordinate comment is explicit:
+
+```text
+motor = offset + dir * clamp(mount, -mech, +mech)
+mount = dir * (motor - offset)
+```
+
+`offset` is the motor-frame angle at the **verified mechanical midpoint**, and it is **0 until
+homing establishes it** - which makes both transforms the identity. Nothing has been homed, so
+there is **no established relationship between these three numbers and the payload's neutral
+attitude.** They are repeatable, not meaningful.
+
+**Against the configured limits they are nevertheless alarming.** With the parameter defaults:
+
+| Axis | Reported motor angle | `MRLL`/`MPIT`/`MYAW` default | Inside `+-mech`? |
+|---|---|---|---|
+| roll | -31.1 deg | 30 deg | **NO**, by 1.1 deg |
+| pitch | +17.2 deg | 30 deg | yes |
+| yaw | +35.3 deg | 20 deg | **NO**, by 15.3 deg |
+
+**Confirm the values actually set on this airframe before acting on that table.** If they are
+the defaults, then with `offset = 0` the permitted motor interval is literally `[-mech, +mech]`
+and two axes are sitting outside it. That is not a fault today - `COMMISSION` and `FAULT`
+command nothing - but it is precisely the condition that makes the first RUN command move the
+payload, which is `C2-2` below.
+
+Two further readings, both benign here and both worth stating:
+
+- **No `PMAX` saturation.** The 16-bit field spans `+-CAN_Dn_PNU_PMAX`, default 12.5 rad
+  (716 deg). All three readings are far inside it. A bench `PMAX` of 1.2 rad (68.8 deg) would
+  still contain them, but only just for yaw - and a saturated reading is indistinguishable from
+  a real angle.
+- **The three values are plausible as "wherever the gimbal was left".** Nothing about them
+  suggests a decode error; they are consistent in sign and magnitude with an uncalibrated
+  mount resting against or near its travel.
+
+**What must be measured before C2.** For each axis, with the payload at a known physical
+attitude, record the reported motor angle. That single measurement per axis gives `offset`
+directly and turns every number above into a mount-frame angle. Until then `PNU_HOME = 0`
+prints `position UNCALIBRATED, stops not protected` at every boot, and it means it.
+
+### Stage C1 defects to correct before C2
+
+Four, in descending order of consequence. **None is implemented.**
+
+**D1. One answered probe is accepted as a pass, and one frame is not evidence of a link.**
+`comm_judge()` returns DETECTED on the first probe that comes back enabled, and the bench run
+shows what that means in practice: the entire verified evidence base for three drives was
+**three frames**, in roughly 150 ms. A drive that answers once and then stops - the `C-7`
+failure mode, and the one that matters - passes C1 cleanly. The DETECTED-axis maintenance loop
+exists to catch exactly that, but it is only effective for as long as the run continues, and
+with three healthy axes the run ends about 120 ms after the first detection, far inside the
+500 ms feedback timeout. **Proposed:** require a minimum dwell per axis - at least
+`AP_PNUGIMBAL_FB_TIMEOUT_MS` plus a margin, so an axis must stay answered across at least one
+timeout window - and require N answered probes rather than one, N >= 5. The 1000 ms axis budget
+already allows ten probes; nothing needs to get slower except the success path.
+
+**D2. A successful run ends in FAULT, where `request_zero()` is permitted.** The gate on
+`request_zero()` is `MAINTENANCE` or `FAULT`, and C1 makes `FAULT` a **routine** end state for
+the first time. Combined with Q3's persistence finding, an operator reaching for a zero to
+"fix" the uncalibrated positions above would silently and possibly permanently redefine the
+drive's coordinate reference. **Proposed:** either drop `FAULT` from that gate and require
+`MAINTENANCE` (`GIMBAL-008` already notes the gate is loose), or require the zero request to
+name the axis and be confirmed twice. Not a C1 regression - the gate predates it - but C1 is
+what makes it reachable by accident.
+
+**D3. The post-run warning storm, above.** Low severity, high nuisance, and it masks the one
+signal that would indicate a real mid-run failure.
+
+**D4. C1 cannot be repeated without a reboot.** `FAULT` is terminal until
+`request_clear_errors()`, which `GIMBAL-008` records as having no caller anywhere in the tree.
+So each commissioning attempt costs a full FC reboot plus `GDLY`. Acceptable for commissioning;
+it will not be acceptable for C2's motion tests, which will want to be repeatable.
+
+### Stage C2 design review, 2026-12-08 - PROPOSED. Nothing below is implemented
+
+C2 is the step that lets a drive which has answered a probe go on to `ALIGN` and `RUN`. It is
+the step at which **a real CubeMars motor moves under FC command for the first time**, so the
+review below is deliberately more conservative than C1's.
+
+#### C2-1. From communication detection to ALIGN and RUN
+
+**The structural problem, stated exactly.** `INIT` advances on `all_axes_enabled()`, which
+needs valid feedback **and** status `0x1` on all three axes. `allow_motion()` is
+`RUN || HOMING`, so `INIT` transmits **no motion command at all**. On a drive that answers only
+what it is asked, `INIT` can therefore never be satisfied - which is the whole of `GIMBAL-001`.
+C1 does not fix this; it sidesteps it in a state that has no exit to `ALIGN`.
+
+Two shapes are possible.
+
+| | **A - probe inside INIT** | **B - COMMISSION gains an exit** |
+|---|---|---|
+| Mechanism | widen `probe_due()` to `INIT`, run the sequential probe there, let `all_axes_enabled()` fire normally | add `COMMISSION -> ALIGN` on a complete pass |
+| Reuses | the existing 5000 ms timeout, the homing branch, `armed and not homed`, `PNU_HOME` handling | the C1 reporting and per-axis verdicts |
+| Cost | the INIT arm gets a second job | a second path into `ALIGN` that must replicate every INIT guard |
+| Risk | a probe escaping into a state that already permits transitions | **`COMMISSION` stops being the thing that cannot fly**, which is its entire safety value |
+
+**A is recommended.** B deletes the property that makes C1 safe to leave enabled on a bench.
+Under A, `COMMISSION`/`GCMI` stays exactly as it is - a terminal diagnostic that cannot reach
+RUN - and C2 becomes a separate parameter enabling the probe inside the normal path. The two
+features then compose instead of competing, and a failed C2 can be diagnosed by rebooting into
+C1.
+
+**Non-negotiable under either shape.** The probe must keep carrying a **zero** speed limit;
+`all_axes_enabled()` must not be weakened; the 5000 ms INIT timeout, the `armed and not homed`
+refusal, `PNU_HOME` handling and the `position UNCALIBRATED` warnings stay as they are; and the
+new behaviour must be **off by default**, as `GDLY`, `GPRB` and `GCMI` are.
+
+**D1 above applies to C2 with more force.** Under A, `all_axes_enabled()` would be satisfied by
+the same single frame per axis that C1 accepts, and the next state transition after that is
+`ALIGN -> RUN` - commanded motion. A minimum dwell and a minimum answered-probe count are
+**prerequisites for C2, not refinements of C1.**
+
+#### C2-2. The first non-zero speed limit is the first motion, and today it is unguarded
+
+`send_motion()` always encodes `_posvel_speed_rads`, straight from `CAN_Dn_PNU_PVEL`
+(default **60 deg/s**), and `protocol_init()` refuses to start if it is not positive. **There is
+no ramp.** The instant the state machine reaches RUN, the very first Pos-Vel frame carries the
+full configured speed limit. Per bench observation `V5`, that is what converts a held position
+into a move.
+
+What bounds that first move today:
+
+| Bound | Value | Is it enough? |
+|---|---|---|
+| Seeded command = measured position | `seed_commanded_from_feedback()` | **only if the feedback is fresh** - see C2-3 |
+| Host slew limit | `CAN_Dn_PNU_SLEW`, 45 deg/s default, "provisional, needs bench tuning" | bounds the command rate, not the drive's response to a command it has already been given |
+| Drive speed limit | `PNU_PVEL`, 60 deg/s | the only bound on the motor's own travel rate |
+| Mechanical clamp | `clamp(mount, -mech, +mech)` with `offset = 0` | **protects nothing while uncalibrated**, and the firmware says so every boot |
+| Torque | `GIMBAL-006` | **no verified bound exists** |
+
+**The yaw reading above makes this concrete.** Yaw sits at +35.3 deg with `MYAW` 20 deg. The
+seed is +35.3, so the first frame commands no motion - good. But the first mount target is
+clamped to at most +20 deg, so the command immediately starts walking **15.3 degrees** away
+from where the shaft is, at up to the slew limit, with the drive free to follow at 60 deg/s.
+**A correct, in-specification C2 would begin by swinging the yaw axis fifteen degrees**, and
+roll a further 1.1 degrees, purely because the configured clamp does not contain the position
+the mount powered up at.
+
+**Proposed for C2, in order of importance:**
+
+1. **Ramp the speed limit.** Start RUN at a small value - single digit deg/s - and raise it to
+   `PNU_PVEL` over a defined interval, or on an explicit operator action. This is the single
+   most effective guard and it is local to `send_motion()`.
+2. **Hold the seed before accepting a target.** Spend a defined dwell in RUN commanding exactly
+   the measured position with a near-zero speed limit, confirming the drive holds and reports
+   the same angle, before any mount target is accepted.
+3. **Refuse to start when the measured position is outside the clamp.** Either fault, or
+   require the operator to widen `MRLL`/`MPIT`/`MYAW` or calibrate the origin. Silently walking
+   the payload into the permitted interval is the worst of the three options and is what the
+   code does today.
+4. Re-read `GIMBAL-006` before any of this. A speed limit is not a torque limit.
+
+#### C2-3. Host-side position seeding
+
+`seed_commanded_from_feedback()` zeroes the target and copies `feedback.position_rad` when
+`feedback.valid`. Two gaps:
+
+- **`valid` means "newer than 500 ms", not "fresh".** A seed taken from a 490 ms old sample of a
+  shaft that has since been moved by hand is a step command, delivered at the full speed limit.
+  **Proposed:** require an age below one control period - 20 ms is the natural figure, two
+  driver ticks - at the `ALIGN` instant, and re-enter `ALIGN` or fault rather than seed stale.
+- **A missing axis seeds to zero.** If `feedback.valid` is false the command stays at the
+  default-constructed `0.0 rad`, which on an uncalibrated drive is an arbitrary absolute angle.
+  `all_axes_enabled()` makes this unreachable today, and it should be made unreachable by
+  construction instead: **fault, do not seed, if any axis lacks fresh feedback.**
+
+The zeroing of `kp`, `kd` and `t` in the same call is correct and should stay: in MIT mode that
+is a genuinely torque-free first frame.
+
+#### C2-4. Feedback maintenance rate, and the SAR freshness rule
+
+**In RUN the probe is unnecessary - the command stream is the stimulus.**
+`AP_PNUGIMBAL_CUBEMARS_CMD_DIVISOR` is 1, so RUN sends one motion frame per axis per driver
+tick at `AP_PNU_CAN_LOOP_HZ` = 100 Hz. If the drive answers one frame per command, feedback
+arrives at 100 Hz, which clears the 500 ms timeout by a factor of fifty.
+
+**That is an assumption with no measurement behind it, and it is the assumption C2 rests on.**
+What is actually known: three drives each answered one probe once. Nothing establishes that the
+drive answers **every** command, that it answers at 100 Hz, or what the command-to-answer
+latency and jitter are. Bus load is not the constraint - three axes of command plus feedback at
+100 Hz is roughly 66 kbit/s against 1 Mbit/s shared with the PMU and SAR - the drive's own
+processing is.
+
+**C2 must measure, per axis, before anything flies:** answered fraction of commands, the
+latency distribution from command to answer, and the longest observed gap. A new log record, or
+two counters added to `GIMB`, is the cheapest way to get it.
+
+**The SAR 40 ms rule does not bind yet, and C2 must not quietly make it bind.**
+`AP_PNUSAR_SCHK_ATT_AGE` is **off by default** and `report_schk_once()` says why: `0x404`
+ATTITUDE carries ICD 16.4's unavailable sentinels rather than a measured attitude, so there is
+no attitude source whose age could be checked, and enforcing a 40 ms rule against a constant
+would claim a guarantee that does not exist (`SAR-001`). If a future step makes gimbal feedback
+the attitude source, **ICD 14.7's `ATT_FRESH` budget becomes a hard
+requirement on this exact path**: better than 25 Hz, measured end to end including decode and
+snapshot latency, not merely frames arriving - an ATT source older than 40 ms is an automatic
+observation termination. A command-response drive makes that rate a property of the **FC's** command loop, so
+any scheduler stall becomes an attitude-freshness failure. Note also that the SAR snapshot's
+own bound, `AP_PNUSAR_SNAPSHOT_MAX_AGE_MS`, is **100 ms** - a different number for a different
+purpose, and the two must not be conflated.
+
+#### C2-5. Missing or stale feedback during RUN
+
+**The existing behaviour is correct and must not change.** `run_state_machine()`'s `RUN` arm
+faults the mount on `!feedback.valid` and on **any** status that is not `0x1`, every tick, with
+`report_axis_fault()`. That is `GIMBAL-009` and this review proposes no change to it.
+
+What C2 adds is a new way for it to fire. **On a command-response drive, a feedback gap is
+usually a command gap.** If the driver thread is late, the drive is not asked, so it does not
+answer, and the FC records a drive failure for an FC-side stall. `PMU-004` already recorded the
+CAN loop running at ~81 Hz rather than 100 Hz for exactly this kind of reason.
+
+**Proposed:** log commands sent alongside answers received, per axis, so the two causes are
+separable after the fact. **Not proposed:** any relaxation of the fault. And note that 500 ms at
+a 100 Hz command rate is **fifty unanswered commands** before the mount faults - a long time to
+be holding a payload on an open loop. Shortening `AP_PNUGIMBAL_FB_TIMEOUT_MS` is defensible
+**once the rate is measured** and not before; it is a constant that currently protects against
+an unmeasured rate.
+
+#### C2-6. Physical position limits and origin calibration
+
+This is the blocker that is furthest from being solved, and C2 cannot paper over it.
+
+- **`offset` is 0 and `PNU_HOME = 0`.** The clamp is therefore applied around the drive's
+  encoder zero, which is wherever the last Zero Setting left it. The firmware already announces
+  this as `position UNCALIBRATED, stops not protected`.
+- **Homing cannot supply the offset in Pos-Vel mode.** `homing_supported()` refuses any mode
+  but MIT, because MIT is the only mode in which the **host** bounds the torque pushed into a
+  hard stop. The drives are configured Pos-Vel. So Stage 5 homing - which this review does not
+  change - is **unavailable on this airframe as configured**, and `GIMBAL-002` is the issue
+  that owns it.
+- **That leaves a measured offset.** One physical measurement per axis - payload held at a
+  known attitude, reported motor angle recorded - yields `offset` directly. It needs somewhere
+  to live: three new parameters, or `MAINTENANCE`-mode capture. Either is a design decision
+  that belongs to `GIMBAL-007`/`GIMBAL-002`, not to C2.
+- **Until an offset exists, `MRLL`/`MPIT`/`MYAW` must be set wide enough to contain the
+  observed power-up positions**, or C2-2's refusal must fire. The present values do not contain
+  two of the three.
+
+**C2 must not establish an origin by any automatic means**, and in particular must not issue a
+Zero Setting to make the numbers look tidy. Q3 indicates that is permanent.
+
+#### C2-7. The first real-motor motion test sequence
+
+Preconditions, all of them: motor-only, **no payload and no coupled mechanical load**; the
+drive's continuous output current limit configured and verified in the vendor utility
+(`GIMBAL-006`); an emergency power disconnect within reach and tested **before** the FC is
+powered; the aircraft disarmed and propellers removed; and C1 passing on a **cold** drive
+(see the power-cycle test above).
+
+Then, one axis at a time, never more:
+
+| Step | What | Abort if |
+|---|---|---|
+| 1 | `PNU_PVEL` reduced to a few deg/s; `MNT1_*_MIN/MAX` clamped to a couple of degrees either side of the measured position; `SLEW` reduced to match | - |
+| 2 | Reach RUN. Confirm the first frames command the **measured** position and the shaft does not move | any motion at all |
+| 3 | Hold for at least ten seconds. Record feedback rate, latency and status | any status other than `0x1`, any gap over 100 ms |
+| 4 | Command **1 degree**. Confirm the direction matches `CAN_Dn_PNU_DRLL`/`DPIT`/`DYAW` and that the reported angle tracks | wrong direction, overshoot, or a reported angle that does not follow |
+| 5 | Increase the commanded step and the speed limit in stages, with a hold and a record at each | torque or current near the configured limit; any oscillation; any status change |
+| 6 | Only then repeat with the next axis, and only after that with more than one axis live | - |
+
+**Record at every step**: `@SYS/can0_stats.txt`, the `GIMB` records, the commanded versus
+reported angle, and the drive's own current if the utility can show it live. **Stop at the
+first surprise** - the value of this sequence is entirely in stopping early.
+
+#### Safety-critical blockers before C2 may be written
+
+1. **D1** - one frame is not a verified link. A dwell and a minimum answered count are
+   prerequisites, not refinements.
+2. **The cold-drive question.** If the drive only answers after prior Pos-Vel traffic, C2's
+   premise is false on a real cold boot.
+3. **No origin, and no homing in Pos-Vel mode.** Two of three axes are currently outside their
+   configured clamp, so a correct C2 would move the payload on its first command.
+4. **`GIMBAL-006` is unchanged** - no verified torque bound exists, and a speed limit is not one.
+5. **The feedback rate is still unmeasured**, which is the original `GIMBAL-001` blocker and the
+   thing C1 did not close.
 
 ## GIMBAL-002 - homing must be redesigned for Pos-Vel, and its values are unmeasured
 

@@ -21,6 +21,57 @@ A feature exercised only in SITL is **not** hardware-verified. Entries say so ex
 
 ---
 
+## Verification, 2026-12-08 - stage C1 passes on three real GL60 II motors (no version bump)
+
+**No code changed in this entry.** It records a hardware result against the firmware committed
+immediately below, and the analysis of what that result does and does not establish.
+
+**Bench**, three GL60 II drives, Pos-Vel mode, `GDLY = 12000`, `GCMI = 1`, disarmed:
+
+| Axis | Motor id | Verdict | Status | Reported position | Probes / answers |
+|---|---|---|---|---|---|
+| roll | 3 | DETECTED | `0x1` | -31.1 deg | 1 / 1 |
+| pitch | 2 | DETECTED | `0x1` | +17.2 deg | 1 / 1 |
+| yaw | 1 | DETECTED | `0x1` | +35.3 deg | 1 / 1 |
+
+`C1 COMPLETE`, then `COMMISSION -> FAULT`. No Zero Setting, no RUN - exactly as designed.
+
+**What is now VERIFIED: communication detection.** A GL60 II answers a `Pos-Vel(0, 0)` frame on
+the configured Master ID with a decodable feedback frame reporting enabled. The whole host-side
+chain - arbitration id, DLC, Master ID filter, motor-id nibble, status nibble, per-axis routing
+- is verified against real hardware.
+
+**`GIMBAL-001` is NOT closed.** Detection is not operation. The feedback **rate** - the part
+that blocks step 3f - is still unmeasured, the RUN path is untested, and the run's entire
+evidence base was three frames in about 150 ms.
+
+**Three findings came out of the messages around the result**, all analysed in `ISSUES.md`:
+
+- The `disabled (0x0)` then `enabled (0x1)` pair per axis, and the 4 / 3 / 3 frame counts, are
+  all explained by the drive answering **every** command frame addressed to it, including
+  `CLEAR` and `ENABLE`, and stopping once disabled. **That contradicts the stage B reading**
+  (150 `ENABLE` frames, `rx_received = 0`) on the same wiring. The hypothesis that reconciles
+  them - the drive only starts answering after it has received a Pos-Vel command since power-up
+  - must be settled by re-running C1 on cold drives before C2 is written.
+- The post-run `feedback lost` warnings are correct: the probe stopped and the motors were
+  disabled, so silence is the intended outcome. A state-aware suppression of the **message
+  only**, in FAULT, is proposed; it cannot affect RUN feedback-loss detection, which lives in
+  `run_state_machine()`'s own RUN arm and not in `check_feedback_timeout()`.
+- The three positions are **motor-frame** readings against an unverified origin. Two of them -
+  roll at -31.1 deg and yaw at +35.3 deg - lie **outside** the default `MRLL`/`MYAW` clamp, so
+  a correct C2 would begin by swinging yaw fifteen degrees. Raw encoder position is not
+  physical gimbal angle and nothing has been homed.
+
+**Four stage C1 defects are recorded** for correction before C2, led by: one answered probe is
+accepted as a pass, and a drive that answers once and dies passes cleanly.
+
+**A stage C2 design review is recorded** covering the INIT-to-RUN transition, the first
+non-zero speed limit, seeding, the feedback rate against ICD 14.7's 40 ms `ATT_FRESH` budget,
+RUN feedback loss, origin calibration - homing is unavailable in Pos-Vel mode - and a staged
+first-motion procedure. **Nothing in it is implemented.**
+
+---
+
 ## Firmware, 2026-12-08 - sequential Pos-Vel commissioning for the gimbal (no version bump)
 
 **`GIMBAL-001` stage C1: a disarmed-only commissioning mode that proves a drive answers, and
