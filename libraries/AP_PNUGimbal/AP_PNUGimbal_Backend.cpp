@@ -32,6 +32,7 @@ const char *AP_PNUGimbal_Backend::state_str(State state)
     case State::FAULT:       return "FAULT";
     case State::STANDBY:     return "STANDBY";
     case State::COMMISSION:  return "COMMISSION";
+    case State::HOLD:        return "HOLD";
     }
     return "?";
 }
@@ -160,6 +161,44 @@ bool AP_PNUGimbal_Backend::init(void)
     _probe_enabled = (_frontend.get_gimbal_probe() != 0);
     _commission_enabled = (_frontend.get_gimbal_commission() != 0);
 
+    // GIMBAL-001 stage C2-A.  CAN_Dn_PNU_GRUN, read once here with the rest of them.
+    //
+    // BOTH CHECKS BELOW REFUSE THE WHOLE BACKEND rather than quietly turning C2-A off.
+    // Refusing keeps healthy() false and the arming interlock biting, and it says so on
+    // the GCS; turning the feature off silently would leave an operator who set the
+    // parameter believing a hold was protecting the payload when nothing was.  It is the
+    // same reasoning that makes an unsupported homing configuration refuse to start.
+    _run_probe_enabled = (_frontend.get_gimbal_run_probe() != 0);
+    if (_run_probe_enabled) {
+        // A ZERO SLEW LIMIT IS NOT A SAFE DEFAULT, it is the absence of a limit:
+        // advance_commanded() passes the target through whole when CAN_Dn_PNU_SLEW is 0.
+        // C2-A never accepts a target, so this cannot bite today - it is required so that
+        // the parameter set a C2-A bench run is signed off with is the one C2-B inherits.
+        if (!is_positive(_slew_rate_rads)) {
+            _frontend.set_init_error("PNU_GRUN needs PNU_SLEW > 0");
+            return false;
+        }
+        // The Appendix 1 endpoint search drives into the hard stops and needs MIT mode;
+        // C2-A commands a Pos-Vel hold and must never start a sweep.  protocol_init()
+        // already refuses MIT-only homing in Pos-Vel mode, so this is belt and braces -
+        // and it is the check requirement 13 can actually be tested against.
+        if (_homing_enabled) {
+            _frontend.set_init_error("PNU_GRUN needs PNU_HOME = 0");
+            return false;
+        }
+        if (_commission_enabled) {
+            // Both are commissioning modes and they disagree about the ending.  GCMI wins
+            // by refusing rather than by precedence, so neither is ever silently ignored.
+            _frontend.set_init_error("PNU_GRUN and PNU_GCMI are exclusive");
+            return false;
+        }
+        // D2, for the whole boot.  See zero_allowed(): a C2-A session ends in FAULT having
+        // printed uncalibrated angles, which is the exact situation the C1 lockout exists
+        // for.  Set here rather than at the FAULT, because C2-A reaches FAULT by several
+        // routes and the hazard is the same at each of them.
+        _zero_locked_by_commission = true;
+    }
+
     _state_entered_ms = AP_HAL::millis();
 
     if (_startup_delay_ms > 0) {
@@ -209,10 +248,32 @@ bool AP_PNUGimbal_Backend::init(void)
 void AP_PNUGimbal_Backend::enter_init(void)
 {
     for (uint8_t axis = 0; axis < AP_PNUGIMBAL_NUM_AXES; axis++) {
-        queue_clear_errors(axis);
         _axis[axis].target_valid = false;
     }
-    queue_enable(true);
+
+    if (_run_probe_enabled) {
+        // GIMBAL-001 stage C2-A.  THE WIRE SEQUENCE IS C1'S, FRAME FOR FRAME: one axis at
+        // a time, CLEAR, then ENABLE, then Pos-Vel(0,0) probes, in the order roll, pitch,
+        // yaw.  That is the sequence three real GL60 II motors have passed, and keeping it
+        // identical is what lets the hardware evidence apply to this path at all.  An
+        // all-axis CLEAR and a broadcast ENABLE - what the line below does in production -
+        // would be a different sequence on the wire with no bench result behind it.
+        const uint32_t now_ms = AP_HAL::millis();
+        comm_reset(now_ms, "C2");
+        GCS_SEND_TEXT(MAV_SEVERITY_INFO,
+                      "PNUGimbal: C2 startup probe, %u answers over %u ms per axis",
+                      (unsigned)AP_PNUGIMBAL_COMM_MIN_ANSWERS,
+                      (unsigned)AP_PNUGIMBAL_COMM_VERIFY_MS);
+        GCS_SEND_TEXT(MAV_SEVERITY_INFO,
+                      "PNUGimbal: C2 holds the measured angle %u ms, no mount targets",
+                      (unsigned)AP_PNUGIMBAL_HOLD_MS);
+        comm_begin_axis(0, now_ms);
+    } else {
+        for (uint8_t axis = 0; axis < AP_PNUGIMBAL_NUM_AXES; axis++) {
+            queue_clear_errors(axis);
+        }
+        queue_enable(true);
+    }
 
     // GIMBAL-001 stage B.  A FRESH INIT IS A FRESH ATTEMPT.  Clearing a fault returns the
     // mount to INIT, and that is an operator action on a bench, so the probe gets its
@@ -245,7 +306,10 @@ void AP_PNUGimbal_Backend::update(uint32_t tick)
     // LAST, so that Cmd reflects whatever transmit() just put on the wire rather than
     // the tick before it.  Logging only - nothing above this line reads anything it writes.
     log_feedback(tick);
-    if (_state == State::COMMISSION) {
+    // GCMI carries the detection and verification evidence, and C2-A runs exactly the same
+    // sequence in INIT and keeps probing through ALIGN - so the same record describes it.
+    if ((_state == State::COMMISSION) ||
+        (_run_probe_enabled && ((_state == State::INIT) || (_state == State::ALIGN)))) {
         log_commission(tick);
     }
 #endif
@@ -279,6 +343,7 @@ void AP_PNUGimbal_Backend::set_state(State state, const char *reason)
 
     case State::ALIGN:
         seed_commanded_from_feedback();
+        _align_probe_ms = 0;        // GIMBAL-001 stage C2-A: probe at once, see below
         break;
 
     case State::MAINTENANCE:
@@ -314,6 +379,10 @@ void AP_PNUGimbal_Backend::set_state(State state, const char *reason)
 
     case State::COMMISSION:
         enter_commission();
+        break;
+
+    case State::HOLD:
+        enter_hold();
         break;
 
     case State::RUN:
@@ -369,6 +438,35 @@ void AP_PNUGimbal_Backend::run_state_machine(void)
         return;
 
     case State::INIT:
+        if (_run_probe_enabled) {
+            // GIMBAL-001 stage C2-A.  THE SAME SEQUENCE C1 RUNS, judged by the same code,
+            // with the same per-axis budget, the same sustained window and the same
+            // three-axis requirement.  It replaces the generic fault scan and the
+            // all_axes_enabled() poll below rather than running beside them: those ask
+            // "has anything reported", and the whole lesson of the cold-start bench run is
+            // that one frame per axis is not an answer to that question.
+            const char *reason = "?";
+            const CommOutcome outcome = run_comm_sequence(now_ms, reason);
+            if (outcome == CommOutcome::RUNNING) {
+                return;
+            }
+            comm_stop();
+            if (outcome == CommOutcome::FAILED) {
+                GCS_SEND_TEXT(MAV_SEVERITY_CRITICAL,
+                              "PNUGimbal: C2 startup verification FAILED - %s", reason);
+                set_state(State::FAULT, reason);
+                return;
+            }
+            GCS_SEND_TEXT(MAV_SEVERITY_INFO,
+                          "PNUGimbal: C2 all axes verified in %u ms",
+                          (unsigned)(now_ms - _comm_started_ms));
+            // Every axis is valid and ENABLED by construction, so init_advance() takes the
+            // same decision it would have taken for the ordinary path - and init() has
+            // already refused to enable C2-A with homing on, so that decision is ALIGN.
+            init_advance();
+            return;
+        }
+
         // any axis reporting a fault during startup aborts, per Appendix 1 item 6 -
         // "abort if the feedback Status/Error value is not 1"
         for (uint8_t axis = 0; axis < AP_PNUGIMBAL_NUM_AXES; axis++) {
@@ -378,43 +476,7 @@ void AP_PNUGimbal_Backend::run_state_machine(void)
             }
         }
         if (all_axes_enabled()) {
-            // HOMING is needed once per ORIGIN, not once per INIT.  A second INIT after a
-            // cleared fault is still working in the frame the first homing established, so
-            // re-running the endpoint search would drive the payload into its stops for no
-            // reason.  _homed_this_boot carries that, and invalidate_origin() is the only
-            // thing that takes it away again.
-            //
-            // ARMED AND UNHOMED HAS NO SAFE ANSWER, so it faults.  healthy() is false
-            // outside RUN, so the vehicle cannot normally be armed before homing finishes -
-            // but ARMING_SKIPCHK bit 16 lets an operator arm anyway, and a fault cleared in
-            // flight then arrives here with the aircraft airborne.  Homing must not start
-            // mid-air.  Falling through to ALIGN instead is worse than faulting and was the
-            // behaviour until this was fixed: the mount would reach RUN with its limits
-            // relative to wherever the drive's encoder happened to sit, the mechanical
-            // clamp protecting nothing, and healthy() reporting that all was well.
-            const bool armed = hal.util->get_soft_armed();
-            if (!_homing_enabled) {
-                // CAN_Dn_PNU_HOME is 0, so the zero is wherever the mount powered up -
-                // the encoder is relative and its zero does not persist.  The mechanical
-                // clamp therefore protects nothing and the zero has to be set by hand.
-                // Said once per boot rather than left to be discovered.
-                GCS_SEND_TEXT(MAV_SEVERITY_WARNING,
-                              "PNUGimbal: PNU_HOME=0, zero not found - limits are relative");
-                // GIMBAL-005a stage 4, policy A+.  The line above has always been true;
-                // this one says what it means for an operator, because "relative" is easy
-                // to read as a detail rather than as "the clamp protects nothing".
-                GCS_SEND_TEXT(MAV_SEVERITY_WARNING,
-                              "PNUGimbal: position UNCALIBRATED, stops not protected");
-                set_state(State::ALIGN, "all axes enabled, homing skipped");
-            } else if (_homed_this_boot) {
-                set_state(State::ALIGN, "already homed this boot");
-            } else if (armed) {
-                GCS_SEND_TEXT(MAV_SEVERITY_CRITICAL,
-                              "PNUGimbal: armed and not homed - mount refused");
-                set_state(State::FAULT, "armed and not homed");
-            } else {
-                set_state(State::HOMING, "all axes enabled");
-            }
+            init_advance();
             return;
         }
         // GIMBAL-001 stage B.  AFTER the all_axes_enabled() return above, so an axis set
@@ -439,6 +501,43 @@ void AP_PNUGimbal_Backend::run_state_machine(void)
         return;
 
     case State::ALIGN:
+        if (_run_probe_enabled) {
+            // GIMBAL-001 stage C2-A.  ALIGN IS NO LONGER A ONE-SHOT on this path: it keeps
+            // the probe running and waits for a sample young enough to command against.
+            // Without it the seed would be whatever arrived up to a whole probe period ago
+            // - 100 ms during which a hand on the payload can move the shaft, and the hold
+            // would then command the angle the shaft USED to be at, as a step.
+            //
+            // ONE CLOCK FOR ALL THREE AXES, which is why this does not reuse
+            // comm_schedule_probe().  During detection each axis carries its OWN probe
+            // phase, because each one started at the moment the axis before it was
+            // detected - 40 ms apart in the SITL run of 2026-12-07.  Their answers are
+            // staggered by the same amount, so no single tick ever sees all three fresh,
+            // and a freshness rule that wants all three at once can never be met.  ALIGN
+            // probes them together and is satisfied on the next tick.
+            if ((_align_probe_ms == 0) ||
+                ((now_ms - _align_probe_ms) >= AP_PNUGIMBAL_PROBE_PERIOD_MS)) {
+                _align_probe_ms = now_ms;
+                for (uint8_t axis = 0; axis < AP_PNUGIMBAL_NUM_AXES; axis++) {
+                    _probe_due[axis] = true;
+                }
+            }
+            const char *why = "?";
+            if (!align_fresh(now_ms, why)) {
+                if ((now_ms - _state_entered_ms) > AP_PNUGIMBAL_ALIGN_FRESH_MS) {
+                    GCS_SEND_TEXT(MAV_SEVERITY_CRITICAL,
+                                  "PNUGimbal: C2 no fresh measurement to seed - %s", why);
+                    set_state(State::FAULT, "stale seed");
+                }
+                return;
+            }
+            // RE-SEED FROM THE FRESH SAMPLE.  set_state(ALIGN) already seeded once on
+            // entry; that one is now known to be older than the bound and is overwritten.
+            seed_commanded_from_feedback();
+            comm_stop();
+            set_state(State::HOLD, "seeded from fresh measurement");
+            return;
+        }
         // ALIGN is a one-shot: it seeds the command from the measured angle so the first
         // mount target is approached from where the mount actually is, rather than
         // arriving as a step from zero.  The slew limiter does the rest, which is why
@@ -446,7 +545,20 @@ void AP_PNUGimbal_Backend::run_state_machine(void)
         set_state(State::RUN, "command seeded from measured");
         return;
 
+    case State::HOLD:
+        run_hold(now_ms);
+        return;
+
     case State::RUN:
+        // GIMBAL-001 stage C2-A IS A DISARMED BENCH MODE.  healthy() is false for the whole
+        // session so the vehicle should not get this far, but ARMING_SKIPCHK exists and an
+        // operator who used it must not end up flying a mount that refuses every target.
+        if (_run_probe_enabled && hal.util->get_soft_armed()) {
+            GCS_SEND_TEXT(MAV_SEVERITY_CRITICAL,
+                          "PNUGimbal: C2 is bench only - armed, aborting");
+            set_state(State::FAULT, "armed during C2 bench test");
+            return;
+        }
         for (uint8_t axis = 0; axis < AP_PNUGIMBAL_NUM_AXES; axis++) {
             if (!_axis[axis].feedback.valid) {
                 report_axis_fault(axis, "feedback lost");
@@ -463,6 +575,9 @@ void AP_PNUGimbal_Backend::run_state_machine(void)
                 return;
             }
         }
+        // C2-A's measurement does not stop at the end of the hold window - the window is
+        // its first second.  Does nothing unless enter_hold() opened it.
+        rate_sample(now_ms);
         return;
 
     case State::MAINTENANCE:
@@ -470,6 +585,50 @@ void AP_PNUGimbal_Backend::run_state_machine(void)
         // both are terminal until something explicitly clears them.  FAULT is left by
         // request_clear_errors(); MAINTENANCE only by a reboot.
         return;
+    }
+}
+
+// Where INIT goes once every axis is up and reporting ENABLED.  One copy, so the C2-A path
+// cannot drift from the ordinary one over the homing decision - which is the decision that
+// says whether the mechanical clamp means anything.
+void AP_PNUGimbal_Backend::init_advance(void)
+{
+    // HOMING is needed once per ORIGIN, not once per INIT.  A second INIT after a
+    // cleared fault is still working in the frame the first homing established, so
+    // re-running the endpoint search would drive the payload into its stops for no
+    // reason.  _homed_this_boot carries that, and invalidate_origin() is the only
+    // thing that takes it away again.
+    //
+    // ARMED AND UNHOMED HAS NO SAFE ANSWER, so it faults.  healthy() is false
+    // outside RUN, so the vehicle cannot normally be armed before homing finishes -
+    // but ARMING_SKIPCHK bit 16 lets an operator arm anyway, and a fault cleared in
+    // flight then arrives here with the aircraft airborne.  Homing must not start
+    // mid-air.  Falling through to ALIGN instead is worse than faulting and was the
+    // behaviour until this was fixed: the mount would reach RUN with its limits
+    // relative to wherever the drive's encoder happened to sit, the mechanical
+    // clamp protecting nothing, and healthy() reporting that all was well.
+    const bool armed = hal.util->get_soft_armed();
+    if (!_homing_enabled) {
+        // CAN_Dn_PNU_HOME is 0, so the zero is wherever the mount powered up -
+        // the encoder is relative and its zero does not persist.  The mechanical
+        // clamp therefore protects nothing and the zero has to be set by hand.
+        // Said once per boot rather than left to be discovered.
+        GCS_SEND_TEXT(MAV_SEVERITY_WARNING,
+                      "PNUGimbal: PNU_HOME=0, zero not found - limits are relative");
+        // GIMBAL-005a stage 4, policy A+.  The line above has always been true;
+        // this one says what it means for an operator, because "relative" is easy
+        // to read as a detail rather than as "the clamp protects nothing".
+        GCS_SEND_TEXT(MAV_SEVERITY_WARNING,
+                      "PNUGimbal: position UNCALIBRATED, stops not protected");
+        set_state(State::ALIGN, "all axes enabled, homing skipped");
+    } else if (_homed_this_boot) {
+        set_state(State::ALIGN, "already homed this boot");
+    } else if (armed) {
+        GCS_SEND_TEXT(MAV_SEVERITY_CRITICAL,
+                      "PNUGimbal: armed and not homed - mount refused");
+        set_state(State::FAULT, "armed and not homed");
+    } else {
+        set_state(State::HOMING, "all axes enabled");
     }
 }
 
@@ -482,6 +641,7 @@ bool AP_PNUGimbal_Backend::allow_transmit(void) const
     case State::HOMING:
     case State::ALIGN:
     case State::RUN:
+    case State::HOLD:
     case State::COMMISSION:
         return true;
     case State::MAINTENANCE:
@@ -588,6 +748,28 @@ uint32_t AP_PNUGimbal_Backend::probe_tx_failed_delta(void) const
     return failed;
 }
 
+// Re-baseline the interface counters the three delta helpers subtract from.  The stage B
+// probe takes its baseline on its first tick; the stage C2-A hold window takes one of its
+// own when it opens, so "CAN failures during the hold" means during the hold.  They cannot
+// collide: CAN_Dn_PNU_GRUN replaces the whole of INIT's ordinary path, run_probe()
+// included.
+void AP_PNUGimbal_Backend::snapshot_can_base(void)
+{
+    _probe_base_valid = true;
+    _probe_base_tx_err = _frontend.get_tx_error_count();
+    _probe_base_tx_success = 0;
+    _probe_base_tx_timedout = 0;
+    _probe_base_tx_abort = 0;
+    _probe_base_busoff = 0;
+    const AP_HAL::CANIface::bus_stats_t *stats = _frontend.get_can_statistics();
+    if (stats != nullptr) {
+        _probe_base_tx_success = stats->tx_success;
+        _probe_base_tx_timedout = stats->tx_timedout;
+        _probe_base_tx_abort = stats->tx_abort;
+        _probe_base_busoff = stats->num_busoff_err;
+    }
+}
+
 bool AP_PNUGimbal_Backend::probe_busoff(void) const
 {
     if (_frontend.can_is_busoff()) {
@@ -611,15 +793,7 @@ void AP_PNUGimbal_Backend::run_probe(uint32_t now_ms)
         // six frames enter_init() itself queued are NOT charged to the probe.  Whether
         // those six were acknowledged is a separate question and the operator reads it
         // from the absolute counters.
-        _probe_base_valid = true;
-        _probe_base_tx_err = _frontend.get_tx_error_count();
-        const AP_HAL::CANIface::bus_stats_t *stats = _frontend.get_can_statistics();
-        if (stats != nullptr) {
-            _probe_base_tx_success = stats->tx_success;
-            _probe_base_tx_timedout = stats->tx_timedout;
-            _probe_base_tx_abort = stats->tx_abort;
-            _probe_base_busoff = stats->num_busoff_err;
-        }
+        snapshot_can_base();
     }
 
     const char *stop = probe_stop_reason(hal.util->get_soft_armed(), probe_busoff(),
@@ -725,10 +899,10 @@ AP_PNUGimbal_Backend::comm_verify_judge(bool fb_valid, bool enabled, bool fault,
     return VerifyVerdict::WAIT;
 }
 
-void AP_PNUGimbal_Backend::enter_commission(void)
+// Clear every per-axis counter the sequence keeps, and name the caller.  Shared by C1's
+// enter_commission() and C2-A's enter_init() so neither can forget one of them.
+void AP_PNUGimbal_Backend::comm_reset(uint32_t now_ms, const char *tag)
 {
-    const uint32_t now_ms = AP_HAL::millis();
-
     for (uint8_t axis = 0; axis < AP_PNUGIMBAL_NUM_AXES; axis++) {
         _comm[axis] = CommState::IDLE;
         _comm_probe_last_ms[axis] = 0;
@@ -740,13 +914,31 @@ void AP_PNUGimbal_Backend::enter_commission(void)
         _probe_due[axis] = false;
         _comm_detected_ms[axis] = 0;
         _comm_max_age_ms[axis] = 0;
-        // NOTHING IS COMMANDED DURING COMMISSIONING.  allow_motion() is false in this
-        // state so send_motion() cannot run anyway; this makes it true of the data as
-        // well as of the control flow.
+        // NOTHING IS COMMANDED WHILE THE SEQUENCE RUNS.  allow_motion() is false in
+        // COMMISSION and in INIT so send_motion() cannot run anyway; this makes it true of
+        // the data as well as of the control flow.
         _axis[axis].target_valid = false;
     }
 
     _comm_started_ms = now_ms;
+    _comm_tag = tag;
+}
+
+// Cancel every outstanding probe request.  comm_finish() does this as part of ending a C1
+// run; C2-A needs it on its own, because its sequence ends by carrying on rather than by
+// finishing - and a probe left due would otherwise fire once more out of ALIGN.
+void AP_PNUGimbal_Backend::comm_stop(void)
+{
+    for (uint8_t axis = 0; axis < AP_PNUGIMBAL_NUM_AXES; axis++) {
+        _probe_due[axis] = false;
+    }
+}
+
+void AP_PNUGimbal_Backend::enter_commission(void)
+{
+    const uint32_t now_ms = AP_HAL::millis();
+
+    comm_reset(now_ms, "C1");
 
     GCS_SEND_TEXT(MAV_SEVERITY_INFO,
                   "PNUGimbal: C1 commissioning, %s probe, no zero-set, no RUN",
@@ -780,8 +972,8 @@ void AP_PNUGimbal_Backend::comm_begin_axis(uint8_t axis, uint32_t now_ms)
     // the order on the wire is deterministic: CLEAR, then ENABLE, then probes.
     queue_clear_errors(axis);
 
-    GCS_SEND_TEXT(MAV_SEVERITY_INFO, "PNUGimbal: C1 %s: CLEAR+ENABLE requested (id %u)",
-                  axis_name(axis), (unsigned)_frontend.get_motor_id(axis));
+    GCS_SEND_TEXT(MAV_SEVERITY_INFO, "PNUGimbal: %s %s: CLEAR+ENABLE requested (id %u)",
+                  _comm_tag, axis_name(axis), (unsigned)_frontend.get_motor_id(axis));
 }
 
 // Count whatever arrived since the last tick.  Returns true if this tick saw a frame the
@@ -829,21 +1021,40 @@ void AP_PNUGimbal_Backend::probe_sent(uint8_t axis)
     _comm_probes[axis]++;
 }
 
+// GIMBAL-001 stage C1's run, and nothing else: every exit is comm_finish(), which lands
+// in FAULT.  The sequence itself is shared with C2-A and lives in run_comm_sequence().
 void AP_PNUGimbal_Backend::run_commission(uint32_t now_ms)
 {
-    // ARMED ENDS IT, AND IS CHECKED BEFORE ANYTHING ELSE.  A commissioning mode has no
-    // business on a bus with an armed aircraft on it, whatever else is true.
-    if (hal.util->get_soft_armed()) {
-        comm_finish(false, "armed");
+    const char *reason = "?";
+    switch (run_comm_sequence(now_ms, reason)) {
+    case CommOutcome::RUNNING:
         return;
+    case CommOutcome::COMPLETE:
+        comm_finish(true, reason);
+        return;
+    case CommOutcome::FAILED:
+        comm_finish(false, reason);
+        return;
+    }
+}
+
+AP_PNUGimbal_Backend::CommOutcome
+AP_PNUGimbal_Backend::run_comm_sequence(uint32_t now_ms, const char *&reason)
+{
+    // ARMED ENDS IT, AND IS CHECKED BEFORE ANYTHING ELSE.  Neither of the two modes that
+    // run this sequence has any business on a bus with an armed aircraft on it, whatever
+    // else is true.
+    if (hal.util->get_soft_armed()) {
+        reason = "armed";
+        return CommOutcome::FAILED;
     }
 
     // A CAP ON THE WHOLE RUN, not only on each axis.  Every per-axis path below is bounded,
     // so this cannot normally fire; it exists so that no future arrangement of partial
-    // failures can leave COMMISSION transmitting indefinitely.
+    // failures can leave the sequence transmitting indefinitely.
     if ((now_ms - _comm_started_ms) > AP_PNUGIMBAL_COMM_TOTAL_MS) {
-        comm_finish(false, "commissioning timeout");
-        return;
+        reason = "verification timeout";
+        return CommOutcome::FAILED;
     }
 
     // ---- keep every detected axis alive, and watch how fresh it actually is ----------
@@ -889,8 +1100,8 @@ void AP_PNUGimbal_Backend::run_commission(uint32_t now_ms)
             if (cs == CommState::DETECTED) {
                 comm_set(axis, CommState::VERIFIED);
                 GCS_SEND_TEXT(MAV_SEVERITY_INFO,
-                              "PNUGimbal: C1 %s VERIFIED %u answers in %u ms, worst gap %u ms",
-                              axis_name(axis), (unsigned)_comm_valid[axis],
+                              "PNUGimbal: %s %s VERIFIED %u answers in %u ms, worst gap %u ms",
+                              _comm_tag, axis_name(axis), (unsigned)_comm_valid[axis],
                               (unsigned)(now_ms - _comm_detected_ms[axis]),
                               (unsigned)_comm_max_age_ms[axis]);
             }
@@ -912,24 +1123,24 @@ void AP_PNUGimbal_Backend::run_commission(uint32_t now_ms)
 
         comm_set(axis, CommState::FAILED);
         GCS_SEND_TEXT(MAV_SEVERITY_CRITICAL,
-                      "PNUGimbal: C1 %s FAILED verify - %s (%u answers, worst gap %u ms)",
-                      axis_name(axis), _comm_fail[axis], (unsigned)_comm_valid[axis],
-                      (unsigned)_comm_max_age_ms[axis]);
-        comm_finish(false, _comm_fail[axis]);
-        return;
+                      "PNUGimbal: %s %s FAILED verify - %s (%u answers, worst gap %u ms)",
+                      _comm_tag, axis_name(axis), _comm_fail[axis],
+                      (unsigned)_comm_valid[axis], (unsigned)_comm_max_age_ms[axis]);
+        reason = _comm_fail[axis];
+        return CommOutcome::FAILED;
     }
 
     // COMPLETION MOVED HERE FROM THE DETECTION BRANCH.  Detection starts the next axis;
     // only sustained verification on every axis ends the run.
     if (verified == AP_PNUGIMBAL_NUM_AXES) {
-        comm_finish(true, "all axes verified");
-        return;
+        reason = "all axes verified";
+        return CommOutcome::COMPLETE;
     }
 
     // ---- the axis under test ---------------------------------------------------------
     const uint8_t axis = _comm_axis;
     if (axis >= AP_PNUGIMBAL_NUM_AXES) {
-        return;
+        return CommOutcome::RUNNING;
     }
     AxisState &state = _axis[axis];
 
@@ -937,25 +1148,25 @@ void AP_PNUGimbal_Backend::run_commission(uint32_t now_ms)
 
     case CommState::CLEARING:
         if (axis_pending(axis)) {
-            return;         // the CLEAR has not left the mailbox yet
+            return CommOutcome::RUNNING;    // the CLEAR has not left the mailbox yet
         }
         comm_set(axis, CommState::ENABLING);
         // Kept as a one-time step even though Q1 showed the drive answers without it:
         // the status nibble has to read ENABLED for this axis to pass, and asking is
         // cheap.  No feedback is EXPECTED from it - stage B proved none comes.
         queue_enable_axis(axis, true);
-        return;
+        return CommOutcome::RUNNING;
 
     case CommState::ENABLING:
         if (axis_pending(axis)) {
-            return;
+            return CommOutcome::RUNNING;
         }
         comm_set(axis, CommState::PROBING);
         // Baseline here, so "a new frame" means one that arrived after the probing began
         // rather than one left over from a previous axis' traffic.
         _comm_last_fc[axis] = state.feedback.frame_cnt;
         _comm_seen_any[axis] = false;
-        return;
+        return CommOutcome::RUNNING;
 
     case CommState::PROBING: {
         comm_schedule_probe(axis, now_ms);
@@ -975,7 +1186,7 @@ void AP_PNUGimbal_Backend::run_commission(uint32_t now_ms)
 
         switch (verdict) {
         case CommVerdict::WAIT:
-            return;
+            return CommOutcome::RUNNING;
 
         case CommVerdict::DETECTED:
             comm_set(axis, CommState::DETECTED);
@@ -984,8 +1195,8 @@ void AP_PNUGimbal_Backend::run_commission(uint32_t now_ms)
             // DETECTION, NOT A PASS.  The wording says so, because the cold-start bench run
             // showed how little one answered probe is worth.
             GCS_SEND_TEXT(MAV_SEVERITY_INFO,
-                          "PNUGimbal: C1 %s detected st 0x%x pos %.1fdeg, verifying",
-                          axis_name(axis), (unsigned)state.feedback.status,
+                          "PNUGimbal: %s %s detected st 0x%x pos %.1fdeg, verifying",
+                          _comm_tag, axis_name(axis), (unsigned)state.feedback.status,
                           (double)degrees(state.feedback.position_rad));
             // Start the next axis at once and let this one verify alongside it.  Running
             // the windows in series instead would triple the run for no extra evidence -
@@ -993,10 +1204,10 @@ void AP_PNUGimbal_Backend::run_commission(uint32_t now_ms)
             for (uint8_t next = 0; next < AP_PNUGIMBAL_NUM_AXES; next++) {
                 if (_comm[next] == CommState::IDLE) {
                     comm_begin_axis(next, now_ms);
-                    return;
+                    return CommOutcome::RUNNING;
                 }
             }
-            return;
+            return CommOutcome::RUNNING;
 
         case CommVerdict::FAILED_FAULT:
             _comm_fail[axis] = "drive reported a fault";
@@ -1011,22 +1222,24 @@ void AP_PNUGimbal_Backend::run_commission(uint32_t now_ms)
 
         comm_set(axis, CommState::FAILED);
         GCS_SEND_TEXT(MAV_SEVERITY_CRITICAL,
-                      "PNUGimbal: C1 %s FAILED - %s (st 0x%x, %u probes)",
-                      axis_name(axis), _comm_fail[axis],
+                      "PNUGimbal: %s %s FAILED - %s (st 0x%x, %u probes)",
+                      _comm_tag, axis_name(axis), _comm_fail[axis],
                       (unsigned)state.feedback.status, (unsigned)_comm_probes[axis]);
         // THE SEQUENCE STOPS AT THE FIRST FAILURE and does not try the next axis.  A
         // bench with one motor therefore ends with that motor DETECTED and the run
         // FAILED, which is the honest description of what happened.
-        comm_finish(false, _comm_fail[axis]);
-        return;
+        reason = _comm_fail[axis];
+        return CommOutcome::FAILED;
     }
 
     case CommState::IDLE:
     case CommState::DETECTED:
     case CommState::VERIFIED:
     case CommState::FAILED:
-        return;
+        break;
     }
+
+    return CommOutcome::RUNNING;
 }
 
 void AP_PNUGimbal_Backend::comm_finish(bool ok, const char *reason)
@@ -1034,8 +1247,8 @@ void AP_PNUGimbal_Backend::comm_finish(bool ok, const char *reason)
     for (uint8_t axis = 0; axis < AP_PNUGIMBAL_NUM_AXES; axis++) {
         _probe_due[axis] = false;
         GCS_SEND_TEXT(MAV_SEVERITY_INFO,
-                      "PNUGimbal: C1 %s %s, %u probes %u answers, worst gap %u ms%s%s",
-                      axis_name(axis), comm_state_str(_comm[axis]),
+                      "PNUGimbal: %s %s %s, %u probes %u answers, worst gap %u ms%s%s",
+                      _comm_tag, axis_name(axis), comm_state_str(_comm[axis]),
                       (unsigned)_comm_probes[axis], (unsigned)_comm_valid[axis],
                       (unsigned)_comm_max_age_ms[axis],
                       (_comm_fail[axis] != nullptr) ? " - " : "",
@@ -1064,6 +1277,267 @@ void AP_PNUGimbal_Backend::comm_finish(bool ok, const char *reason)
     // payload will move under gravity.  That hazard belongs to the mechanical setup, not
     // to this code, and the bench procedure requires an unloaded axis for it.
     set_state(State::FAULT, ok ? "commissioning complete" : "commissioning failed");
+}
+
+// ---------------------------------------------------------------------------
+// GIMBAL-001 stage C2-A : the initial current-position hold.
+//
+// WHAT IT IS.  Once every axis has been detected and VERIFIED by the same sequence C1
+// uses, the driver takes one measurement no older than AP_PNUGIMBAL_SEED_MAX_AGE_MS,
+// commands exactly that angle for AP_PNUGIMBAL_HOLD_MS, and watches what happens.  It is
+// the first time this driver has sent a Pos-Vel frame carrying a NON-ZERO speed limit to a
+// real motor, and the whole design of the window is that the target it carries is the
+// angle the drive itself has just reported - so the commanded movement is zero by
+// construction rather than by trusting a limit.
+//
+// WHAT IT IS NOT.  It is not stabilisation, it is not a mount mode, and it does not end in
+// movement: when the window closes the driver enters RUN still holding the same angle,
+// because what would move it is C2-B and C2-B is not written.  set_target() refuses every
+// mount target for the whole session.
+//
+// THE TARGET IS WRITTEN DIRECTLY AND NOT THROUGH set_target().  set_target() clamps to
+// +-CAN_Dn_PNU_MRLL/MPIT/MYAW about the midpoint, and with no homing there is no midpoint:
+// the clamp is centred on the encoder zero.  Two of the three angles measured on the
+// 2026-12-07 bench - roll -31.1 deg against a 30 deg clamp, yaw +35.4 against 20 - lie
+// outside it.  Pushing the hold target through that clamp would turn the hold into a
+// 15 degree correction sweep on its first frame, which is precisely the movement this
+// stage exists to prevent.  AN ENCODER READING OUTSIDE THE CONFIGURED BOUNDS IS REPORTED
+// AND HELD, NEVER CORRECTED.
+// ---------------------------------------------------------------------------
+
+// Every axis reporting, ENABLED, and carrying a sample young enough to command against.
+bool AP_PNUGimbal_Backend::align_fresh(uint32_t now_ms, const char *&reason) const
+{
+    for (uint8_t axis = 0; axis < AP_PNUGIMBAL_NUM_AXES; axis++) {
+        const AP_PNUGimbal_Feedback &fb = _axis[axis].feedback;
+        if (!fb.valid) {
+            reason = "no feedback";
+            return false;
+        }
+        if (!status_is_enabled(fb.status)) {
+            reason = "not enabled";
+            return false;
+        }
+        if ((now_ms - fb.last_update_ms) > AP_PNUGIMBAL_SEED_MAX_AGE_MS) {
+            reason = "measurement stale";
+            return false;
+        }
+    }
+    reason = nullptr;
+    return true;
+}
+
+// The whole of the hold's effect on what gets transmitted, with nothing that reports to a
+// ground station - so the one property that matters, that the commanded angle is the
+// measured angle AND IS NOT CLAMPED, can be proved in a unit test.  GCS::_singleton is
+// nullptr in a test binary and any statustext there is a segfault.
+void AP_PNUGimbal_Backend::hold_seed_targets(void)
+{
+    for (uint8_t axis = 0; axis < AP_PNUGIMBAL_NUM_AXES; axis++) {
+        AxisState &state = _axis[axis];
+        const float measured_rad = state.feedback.position_rad;
+
+        state.target = AP_PNUGimbal_Target{};
+        state.target.position_rad = measured_rad;
+        // Pos-Vel takes its speed limit from CAN_Dn_PNU_PVEL and ignores this field; it is
+        // zeroed so that a build configured for velocity mode commands no rate either.
+        state.target.velocity_rads = 0.0f;
+
+        // commanded == target, so the first tick of RUN after the window produces a zero
+        // slew step.  advance_commanded() does not run in HOLD at all - update() calls it
+        // only in RUN - so nothing can move the commanded angle while the window is open.
+        state.commanded = state.target;
+        state.target_valid = true;
+
+        _hold_rad[axis] = measured_rad;
+    }
+}
+
+void AP_PNUGimbal_Backend::enter_hold(void)
+{
+    const uint32_t now_ms = AP_HAL::millis();
+    _hold_started_ms = now_ms;
+
+    hold_seed_targets();
+
+    // Open the measurement window.  It stays open into RUN: the hold is its first second.
+    _rate_active = true;
+    _rate_started_ms = now_ms;
+    for (uint8_t axis = 0; axis < AP_PNUGIMBAL_NUM_AXES; axis++) {
+        _rate_tx[axis] = 0;
+        _rate_miss[axis] = 0;
+        _rate_max_gap_ms[axis] = 0;
+        _rate_rx_base[axis] = _axis[axis].feedback.frame_cnt;
+        _rate_last_fc[axis] = _axis[axis].feedback.frame_cnt;
+    }
+    snapshot_can_base();
+
+    GCS_SEND_TEXT(MAV_SEVERITY_INFO,
+                  "PNUGimbal: C2 hold %u ms at r%.1f p%.1f y%.1f deg, PVEL %.1f deg/s",
+                  (unsigned)AP_PNUGIMBAL_HOLD_MS,
+                  (double)degrees(_hold_rad[AP_PNUGIMBAL_AXIS_ROLL]),
+                  (double)degrees(_hold_rad[AP_PNUGIMBAL_AXIS_PITCH]),
+                  (double)degrees(_hold_rad[AP_PNUGIMBAL_AXIS_YAW]),
+                  (double)_frontend.get_posvel_speed_degs());
+
+    // An angle outside the configured mechanical bound is a CONFIGURATION fact worth
+    // saying out loud before C2-B is allowed to command anything - but it changes nothing
+    // here, because nothing here commands anything but the angle already measured.
+    for (uint8_t axis = 0; axis < AP_PNUGIMBAL_NUM_AXES; axis++) {
+        if (fabsf(_hold_rad[axis]) > _mech_limit_rad[axis]) {
+            GCS_SEND_TEXT(MAV_SEVERITY_WARNING,
+                          "PNUGimbal: C2 %s at %.1f deg is outside its %.1f deg limit",
+                          axis_name(axis), (double)degrees(_hold_rad[axis]),
+                          (double)degrees(_mech_limit_rad[axis]));
+        }
+    }
+}
+
+// The worst feedback age seen since the window opened, per axis.  Sampled at the driver
+// tick, so it is the true inter-arrival gap to within one tick and never under-reports it.
+void AP_PNUGimbal_Backend::rate_sample(uint32_t now_ms)
+{
+    if (!_rate_active) {
+        return;
+    }
+    for (uint8_t axis = 0; axis < AP_PNUGIMBAL_NUM_AXES; axis++) {
+        const AP_PNUGimbal_Feedback &fb = _axis[axis].feedback;
+        if (!fb.valid) {
+            continue;
+        }
+        const uint32_t age_ms = now_ms - fb.last_update_ms;
+        if (age_ms > _rate_max_gap_ms[axis]) {
+            _rate_max_gap_ms[axis] = age_ms;
+        }
+    }
+}
+
+void AP_PNUGimbal_Backend::run_hold(uint32_t now_ms)
+{
+    // ARMING ENDS THE BENCH TEST, checked before anything else for the same reason the
+    // commissioning sequence checks it first.
+    if (hal.util->get_soft_armed()) {
+        GCS_SEND_TEXT(MAV_SEVERITY_CRITICAL,
+                      "PNUGimbal: C2 is bench only - armed, aborting");
+        set_state(State::FAULT, "armed during C2 hold");
+        return;
+    }
+
+    // The same two rules RUN applies, applied a second earlier.  A drive that stops
+    // answering or stops reporting ENABLED while being told to hold its own angle is the
+    // failure this window exists to catch, and it must not be allowed to reach RUN.
+    for (uint8_t axis = 0; axis < AP_PNUGIMBAL_NUM_AXES; axis++) {
+        const AP_PNUGimbal_Feedback &fb = _axis[axis].feedback;
+        if (!fb.valid) {
+            report_axis_fault(axis, "feedback lost during hold");
+            return;
+        }
+        if (!status_is_enabled(fb.status)) {
+            report_axis_fault(axis, status_is_fault(fb.status) ? "fault during hold"
+                                                               : "not enabled during hold");
+            return;
+        }
+    }
+
+    rate_sample(now_ms);
+
+    if ((now_ms - _hold_started_ms) < AP_PNUGIMBAL_HOLD_MS) {
+        return;
+    }
+
+    hold_report(now_ms);
+
+    // NO STEP AT THE END OF THE WINDOW.  commanded already equals target, set_target() is
+    // refused for the whole session, and set_state(RUN) only clears the slew limiter's
+    // interval - so the first RUN tick computes a zero error and sends the same frame.
+    set_state(State::RUN, "initial hold complete");
+}
+
+void AP_PNUGimbal_Backend::hold_report(uint32_t now_ms)
+{
+    const uint32_t elapsed_ms = now_ms - _rate_started_ms;
+
+    for (uint8_t axis = 0; axis < AP_PNUGIMBAL_NUM_AXES; axis++) {
+        const AP_PNUGimbal_Feedback &fb = _axis[axis].feedback;
+        const uint32_t rx = fb.frame_cnt - _rate_rx_base[axis];
+        // Integer hertz from the counts and the window, so the number in the log is
+        // arithmetic on what was counted rather than the rate anybody configured.
+        const uint32_t tx_hz = (elapsed_ms > 0) ? ((_rate_tx[axis] * 1000U) / elapsed_ms) : 0;
+        const uint32_t rx_hz = (elapsed_ms > 0) ? ((rx * 1000U) / elapsed_ms) : 0;
+
+        GCS_SEND_TEXT(MAV_SEVERITY_INFO,
+                      "PNUGimbal: C2 %s tx %u (%u Hz) rx %u (%u Hz) in %u ms",
+                      axis_name(axis), (unsigned)_rate_tx[axis], (unsigned)tx_hz,
+                      (unsigned)rx, (unsigned)rx_hz, (unsigned)elapsed_ms);
+        GCS_SEND_TEXT(MAV_SEVERITY_INFO,
+                      "PNUGimbal: C2 %s worst gap %u ms, %u missed, moved %.2f deg",
+                      axis_name(axis), (unsigned)_rate_max_gap_ms[axis],
+                      (unsigned)_rate_miss[axis],
+                      (double)degrees(fb.position_rad - _hold_rad[axis]));
+    }
+
+    // Bus-wide, not per axis: the interface counts frames and not senders.
+    GCS_SEND_TEXT(MAV_SEVERITY_INFO, "PNUGimbal: C2 hold done, CAN tx ok %u failed %u",
+                  (unsigned)probe_tx_success_delta(), (unsigned)probe_tx_failed_delta());
+
+    // NOT A COMPLIANCE CLAIM.  The numbers above are an FC-side measurement of what this
+    // driver sent and what it processed; ICD 14.7's 40 ms ATT_FRESH budget is an end-to-end
+    // property that needs a listen-only analyser on the bus to settle.  Said here so the
+    // line cannot be read off a GCS log as a pass.
+    GCS_SEND_TEXT(MAV_SEVERITY_INFO,
+                  "PNUGimbal: C2 rates are FC-side, not an ATT_FRESH result");
+
+#if HAL_LOGGING_ENABLED
+    log_hold(now_ms);
+#endif
+}
+
+#if HAL_LOGGING_ENABLED
+// GHLD : one row per axis, written once, when the initial hold window closes.
+//
+// GIMB already carries the per-sample evidence at 50 Hz and FCnt there gives the achieved
+// rate over any window.  This record is the SUMMARY of the one window that matters, in a
+// form that does not need deriving - including the two things GIMB cannot show, the count
+// of commands that went unanswered and the worst gap as the driver itself saw it.
+void AP_PNUGimbal_Backend::log_hold(uint32_t now_ms)
+{
+    const uint32_t elapsed_ms = now_ms - _rate_started_ms;
+    const uint32_t tx_fail = probe_tx_failed_delta();
+
+    for (uint8_t axis = 0; axis < AP_PNUGIMBAL_NUM_AXES; axis++) {
+        const AP_PNUGimbal_Feedback &fb = _axis[axis].feedback;
+        AP::logger().Write("GHLD",
+                           "TimeUS,I,TX,RX,El,MxG,Mis,Mov,TxF",
+                           "s#--ss-d-",
+                           "F---CC-0-",
+                           "QBIIIHIfI",
+                           AP_HAL::micros64(),
+                           axis,
+                           _rate_tx[axis],
+                           fb.frame_cnt - _rate_rx_base[axis],
+                           elapsed_ms,
+                           (uint16_t)MIN(_rate_max_gap_ms[axis], (uint32_t)UINT16_MAX),
+                           _rate_miss[axis],
+                           degrees(fb.position_rad - _hold_rad[axis]),
+                           tx_fail);
+    }
+}
+#endif  // HAL_LOGGING_ENABLED
+
+void AP_PNUGimbal_Backend::report_hold_refusal(uint8_t axis)
+{
+    _hold_refused_cnt++;
+
+    const uint32_t now_ms = AP_HAL::millis();
+    if ((_hold_refused_cnt > 1) &&
+        ((now_ms - _last_hold_refusal_ms) < AP_PNUGIMBAL_WARN_MS)) {
+        return;
+    }
+    _last_hold_refusal_ms = now_ms;
+
+    GCS_SEND_TEXT(MAV_SEVERITY_WARNING,
+                  "PNUGimbal: C2 bench mode, %s target refused (%u)",
+                  axis_name(axis), (unsigned)_hold_refused_cnt);
 }
 
 void AP_PNUGimbal_Backend::report_axis_fault(uint8_t axis, const char *reason)
@@ -1179,6 +1653,20 @@ bool AP_PNUGimbal_Backend::latch_mid_offset(uint8_t axis, float offset_rad,
 void AP_PNUGimbal_Backend::set_target(uint8_t axis, const AP_PNUGimbal_Target &target)
 {
     if (axis >= AP_PNUGIMBAL_NUM_AXES) {
+        return;
+    }
+
+    // GIMBAL-001 stage C2-A.  CAN_Dn_PNU_GRUN IS A BENCH MODE THAT MOVES NOTHING.  The
+    // hold target is written by enter_hold() from the measured angle and must not be
+    // overridden - not during the hold window, and not after it either, because what
+    // would follow the window is C2-B controlled movement and that is not written.
+    //
+    // REFUSED HERE RATHER THAN IN transmit().  Dropping the frame later would leave
+    // _axis[].target holding a mount angle that nothing had sent: a stale target, sitting
+    // one changed condition away from being sent as a step.  Refusing at the boundary
+    // means the only position in this class is the one the drive reported.
+    if (_run_probe_enabled) {
+        report_hold_refusal(axis);
         return;
     }
 
@@ -1420,8 +1908,13 @@ bool AP_PNUGimbal_Backend::zero_allowed(State state, bool locked_by_commission,
     //
     // MAINTENANCE IS DELIBERATELY UNAFFECTED - it is the state where zeroing is meant to
     // happen - and so is every FAULT this boot did not reach through commissioning.
+    //
+    // C2-A IS LOCKED OUT ON THE SAME ARGUMENT.  It also ends every session in FAULT, it
+    // also prints the uncalibrated angles, and it reaches FAULT more ways than C1 does -
+    // a verification failure, a lost axis during the hold, an arming.  init() therefore
+    // sets the lock for the whole boot as soon as CAN_Dn_PNU_GRUN is seen.
     if ((state == State::FAULT) && locked_by_commission) {
-        reason = "FAULT came from C1, reboot first";
+        reason = "FAULT came from commissioning, reboot first";
         return false;
     }
     return true;
@@ -1468,6 +1961,14 @@ void AP_PNUGimbal_Backend::request_clear_errors(uint8_t axis)
 // escape hatch PNU-ISSUE(D9b) established for the PMU.
 bool AP_PNUGimbal_Backend::healthy(void) const
 {
+    // GIMBAL-001 stage C2-A is DISARMED BENCH TESTING, so it reports the mount unhealthy
+    // for the whole session even once it reaches RUN.  AP_Mount_PNUGimbal::healthy() feeds
+    // the pre-arm check, so this is what actually stops a vehicle arming on a mount that
+    // refuses every target - the armed checks in the state machine are the backstop for an
+    // operator who has set ARMING_SKIPCHK.
+    if (_run_probe_enabled) {
+        return false;
+    }
     if (_state != State::RUN) {
         return false;
     }
@@ -1487,6 +1988,22 @@ void AP_PNUGimbal_Backend::note_position_sent(uint8_t axis, float position_rad)
     _last_sent_rad[axis] = position_rad;
     _last_sent_ms[axis] = AP_HAL::millis();
     _last_sent_valid[axis] = true;
+
+    // GIMBAL-001 stage C2-A.  THE TX SIDE OF THE MEASUREMENT, counted where the frame
+    // actually reached the interface rather than where one was prepared.
+    if (!_rate_active) {
+        return;
+    }
+    _rate_tx[axis]++;
+    const uint32_t fc = _axis[axis].feedback.frame_cnt;
+    // A MISS IS A COMMAND THE DRIVE DID NOT ANSWER BEFORE THE NEXT ONE WENT OUT.  Judged
+    // from the second command onwards, because the first has nothing to be compared with,
+    // and from frame_cnt rather than a timer so a frame that arrived late still counts for
+    // the command it answered.
+    if ((_rate_tx[axis] > 1) && (fc == _rate_last_fc[axis])) {
+        _rate_miss[axis]++;
+    }
+    _rate_last_fc[axis] = fc;
 }
 
 #if HAL_LOGGING_ENABLED

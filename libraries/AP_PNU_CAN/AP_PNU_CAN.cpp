@@ -322,6 +322,14 @@ const AP_Param::GroupInfo AP_PNU_CAN::var_info[] = {
     // @RebootRequired: True
     AP_GROUPINFO("GCMI", 34, AP_PNU_CAN, _gimbal_commission, 0),
 
+    // @Param: GRUN
+    // @DisplayName: PNU gimbal normal-startup Pos-Vel probe and initial hold
+    // @Description: GIMBAL-001 stage C2-A. Run the same CLEAR, ENABLE and repeated Pos-Vel(0,0) probe sequence that GCMI uses, but inside normal INIT, so a drive that only answers what it is asked can be verified and reach RUN. Every axis must pass the same sustained verification GCMI requires. The driver then seeds the command from a fresh measured angle, holds exactly that angle for one second while measuring the command and feedback rates, and reaches RUN still holding it: mount targets are REFUSED for the whole session, so nothing is ever commanded to move. Stage C2-B is what will hand control to the mount. Requires SLEW greater than 0, HOME 0 and GCMI 0, is refused while armed, and reports the mount unhealthy throughout. BENCH USE ONLY, with the vehicle disarmed.
+    // @Values: 0:Disabled,1:INIT probe and initial hold
+    // @User: Advanced
+    // @RebootRequired: True
+    AP_GROUPINFO("GRUN", 35, AP_PNU_CAN, _gimbal_run_probe, 0),
+
     AP_GROUPEND
 };
 

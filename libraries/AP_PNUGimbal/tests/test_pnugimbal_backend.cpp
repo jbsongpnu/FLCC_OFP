@@ -127,6 +127,51 @@ public:
     {
         return comm_verify_judge(fb_valid, enabled, fault, answers, elapsed_ms, max_age_ms);
     }
+
+    // ---- GIMBAL-001 stage C2-A -------------------------------------------------------
+    // The state is written DIRECTLY and not through set_state(), which reports every
+    // transition to a ground station that does not exist in this binary.
+    void force_state(State state) { _state = state; }
+    void set_run_probe(bool on) { _run_probe_enabled = on; }
+
+    void set_feedback_at(uint8_t axis, float motor_deg, uint8_t status, uint32_t stamp_ms)
+    {
+        _axis[axis].feedback.position_rad = radians(motor_deg);
+        _axis[axis].feedback.status = status;
+        _axis[axis].feedback.valid = true;
+        _axis[axis].feedback.last_update_ms = stamp_ms;
+    }
+    void clear_feedback(uint8_t axis) { _axis[axis].feedback.valid = false; }
+
+    bool fresh(uint32_t now_ms, const char *&reason) const
+    {
+        return align_fresh(now_ms, reason);
+    }
+    void seed_hold(void) { hold_seed_targets(); }
+
+    float commanded_deg(uint8_t axis) const
+    {
+        return degrees(_axis[axis].commanded.position_rad);
+    }
+    bool target_is_valid(uint8_t axis) const { return commanded_valid(axis); }
+
+    bool motion_allowed(void) const { return allow_motion(); }
+    bool transmit_allowed(void) const { return allow_transmit(); }
+    bool probe_allowed(uint8_t axis) const { return probe_due(axis); }
+    void arm_probe(uint8_t axis) { _probe_due[axis] = true; }
+
+    // ONE AP_PNU_CAN EXISTS IN THIS BINARY and therefore one backend, so a test that
+    // leaves state behind changes what the next one sees.  Everything the C2-A tests
+    // touch is put back here, at the top of each of them.
+    void reset_c2(void)
+    {
+        _state = State::INIT;
+        _run_probe_enabled = false;
+        for (uint8_t axis = 0; axis < AP_PNUGIMBAL_NUM_AXES; axis++) {
+            _axis[axis] = AxisState{};
+            _probe_due[axis] = false;
+        }
+    }
 };
 
 static TestBackend &gimbal(void)
@@ -647,6 +692,9 @@ TEST(PNUGimbalZero, D2_OnlyMaintenanceAndFaultEverAllowIt)
     const Gimbal::State refused[] = {
         Gimbal::State::INIT, Gimbal::State::HOMING, Gimbal::State::ALIGN,
         Gimbal::State::RUN, Gimbal::State::STANDBY, Gimbal::State::COMMISSION,
+        // GIMBAL-001 stage C2-A, verification case 12: the hold window is not a state
+        // where an operator may redefine the drive's coordinate reference either.
+        Gimbal::State::HOLD,
     };
     for (const Gimbal::State state : refused) {
         why = nullptr;
@@ -659,13 +707,203 @@ TEST(PNUGimbalZero, D2_AFaultThatCameFromCommissioningIsLockedOut)
 {
     const char *why = nullptr;
     EXPECT_FALSE(TestBackend::zero_ok(Gimbal::State::FAULT, true, why));
-    EXPECT_STREQ(why, "FAULT came from C1, reboot first");
+    EXPECT_STREQ(why, "FAULT came from commissioning, reboot first");
 
     // MAINTENANCE is the state where zeroing is MEANT to happen, and the lock must not
     // reach it - otherwise a commissioning run would take away the only sanctioned way to
     // set the zero for the rest of the boot.
     why = nullptr;
     EXPECT_TRUE(TestBackend::zero_ok(Gimbal::State::MAINTENANCE, true, why));
+}
+
+// ---------------------------------------------------------------------------
+// GIMBAL-001 stage C2-A : the normal startup path, without intentional movement.
+//
+// WHAT THESE CAN AND CANNOT REACH.  enter_hold(), run_hold() and the INIT and ALIGN arms
+// all report to a ground station, and GCS::_singleton is nullptr here - so the tests below
+// take the GCS-free halves that the production paths call: hold_seed_targets() for what
+// gets commanded, align_fresh() for what may be seeded, and the gates themselves.  The
+// sequencing is proved in SITL, where there is a GCS and a drive to answer.
+// ---------------------------------------------------------------------------
+
+TEST(PNUGimbalC2A, HoldIsAppendedAndNamed)
+{
+    // Same rule as STANDBY, COMMISSION and CommState::VERIFIED before it: GIMB's St column
+    // logs the raw value, so 0 to 7 are fixed by every log already recorded on hardware and
+    // a new state goes on the end.
+    EXPECT_EQ((uint8_t)Gimbal::State::INIT, 0);
+    EXPECT_EQ((uint8_t)Gimbal::State::RUN, 3);
+    EXPECT_EQ((uint8_t)Gimbal::State::COMMISSION, 7);
+    EXPECT_EQ((uint8_t)Gimbal::State::HOLD, 8);
+    EXPECT_STREQ(Gimbal::state_str(Gimbal::State::HOLD), "HOLD");
+}
+
+TEST(PNUGimbalC2A, TheHoldTargetIsTheMeasuredAngleAndIsNotClamped)
+{
+    // Verification case 8.  Roll measured at -31.1 degrees on the 2026-12-07 bench, against
+    // a 30 degree mechanical bound centred on an encoder zero that no homing run has ever
+    // established.  Pushing that through set_target()'s clamp would command -30 - a 1.1
+    // degree correction sweep on the first frame of the hold, for a reading that is not a
+    // fault but an uncalibrated coordinate system.
+    TestBackend &backend = gimbal();
+    backend.reset_c2();
+    backend.configure(AP_PNUGIMBAL_AXIS_ROLL, 30.0f, 1.0f);
+    backend.configure(AP_PNUGIMBAL_AXIS_PITCH, 30.0f, 1.0f);
+    backend.configure(AP_PNUGIMBAL_AXIS_YAW, 20.0f, 1.0f);
+
+    backend.set_feedback_at(AP_PNUGIMBAL_AXIS_ROLL, -31.1f, 1, 1000);
+    backend.set_feedback_at(AP_PNUGIMBAL_AXIS_PITCH, 17.2f, 1, 1000);
+    backend.set_feedback_at(AP_PNUGIMBAL_AXIS_YAW, 35.4f, 1, 1000);
+
+    backend.seed_hold();
+
+    // the measured angle, to the encoder, on every axis - including the two outside their
+    // bounds
+    EXPECT_NEAR(backend.motor_target_deg(AP_PNUGIMBAL_AXIS_ROLL), -31.1f, 1e-3f);
+    EXPECT_NEAR(backend.motor_target_deg(AP_PNUGIMBAL_AXIS_PITCH), 17.2f, 1e-3f);
+    EXPECT_NEAR(backend.motor_target_deg(AP_PNUGIMBAL_AXIS_YAW), 35.4f, 1e-3f);
+
+    // commanded == target, so the first slew step out of the window is zero
+    EXPECT_NEAR(backend.commanded_deg(AP_PNUGIMBAL_AXIS_ROLL), -31.1f, 1e-3f);
+    EXPECT_NEAR(backend.commanded_deg(AP_PNUGIMBAL_AXIS_YAW), 35.4f, 1e-3f);
+    EXPECT_TRUE(backend.target_is_valid(AP_PNUGIMBAL_AXIS_YAW));
+
+    // and the clamp this deliberately bypasses is real: the ordinary path WOULD have moved
+    // yaw by more than fifteen degrees
+    EXPECT_NEAR(TestBackend::fwd(35.4f, 1.0f, 0.0f, 20.0f), 20.0f, 1e-3f);
+    EXPECT_NEAR(TestBackend::fwd(-31.1f, 1.0f, 0.0f, 30.0f), -30.0f, 1e-3f);
+
+    // no commanded rate either, whatever mode the protocol backend is in
+    EXPECT_NEAR(backend.motor_target_vel_degs(AP_PNUGIMBAL_AXIS_ROLL), 0.0f, 1e-6f);
+}
+
+TEST(PNUGimbalC2A, OnlyAFreshEnabledSampleMayBeSeeded)
+{
+    TestBackend &backend = gimbal();
+    backend.reset_c2();
+    const char *why = nullptr;
+
+    for (uint8_t axis = 0; axis < AP_PNUGIMBAL_NUM_AXES; axis++) {
+        backend.set_feedback_at(axis, 0.0f, 1, 1000);
+    }
+    EXPECT_TRUE(backend.fresh(1000 + AP_PNUGIMBAL_SEED_MAX_AGE_MS, why));
+
+    // one millisecond past the bound is not seedable, and says so
+    why = nullptr;
+    EXPECT_FALSE(backend.fresh(1000 + AP_PNUGIMBAL_SEED_MAX_AGE_MS + 1, why));
+    EXPECT_STREQ(why, "measurement stale");
+
+    // ONE stale axis is enough: the hold commands all three or none
+    backend.set_feedback_at(AP_PNUGIMBAL_AXIS_YAW, 0.0f, 1, 900);
+    why = nullptr;
+    EXPECT_FALSE(backend.fresh(1000, why));
+    EXPECT_STREQ(why, "measurement stale");
+
+    backend.set_feedback_at(AP_PNUGIMBAL_AXIS_YAW, 0.0f, 0, 1000);
+    why = nullptr;
+    EXPECT_FALSE(backend.fresh(1000, why));
+    EXPECT_STREQ(why, "not enabled");
+
+    backend.clear_feedback(AP_PNUGIMBAL_AXIS_PITCH);
+    why = nullptr;
+    EXPECT_FALSE(backend.fresh(1000, why));
+    EXPECT_STREQ(why, "no feedback");
+}
+
+TEST(PNUGimbalC2A, TheSeedBoundHangsTogetherWithTheOtherTimings)
+{
+    // The seed has to be fresher than an axis that has merely not timed out, or "fresh"
+    // would mean nothing the 500 ms validity rule does not already mean.
+    EXPECT_LT(AP_PNUGIMBAL_SEED_MAX_AGE_MS, AP_PNUGIMBAL_FB_TIMEOUT_MS);
+    // and fresher than one probe period, so it cannot be satisfied by a sample that
+    // arrived a whole period ago
+    EXPECT_LT(AP_PNUGIMBAL_SEED_MAX_AGE_MS, AP_PNUGIMBAL_PROBE_PERIOD_MS);
+    // ALIGN must get several probe periods to produce one
+    EXPECT_GT(AP_PNUGIMBAL_ALIGN_FRESH_MS, 2U * AP_PNUGIMBAL_PROBE_PERIOD_MS);
+    // and the hold window must outlast the feedback timeout, so an axis that goes quiet
+    // inside it is caught by the window rather than after it
+    EXPECT_GT(AP_PNUGIMBAL_HOLD_MS, AP_PNUGIMBAL_FB_TIMEOUT_MS);
+}
+
+TEST(PNUGimbalC2A, MotionIsAllowedInHoldAndInNoNewStateBesides)
+{
+    TestBackend &backend = gimbal();
+    backend.reset_c2();
+
+    const Gimbal::State moving[] = {
+        Gimbal::State::RUN, Gimbal::State::HOMING, Gimbal::State::HOLD,
+    };
+    for (const Gimbal::State state : moving) {
+        backend.force_state(state);
+        EXPECT_TRUE(backend.motion_allowed()) << (unsigned)state;
+        EXPECT_TRUE(backend.transmit_allowed()) << (unsigned)state;
+    }
+
+    const Gimbal::State still[] = {
+        Gimbal::State::INIT, Gimbal::State::ALIGN, Gimbal::State::COMMISSION,
+        Gimbal::State::STANDBY, Gimbal::State::MAINTENANCE, Gimbal::State::FAULT,
+    };
+    for (const Gimbal::State state : still) {
+        backend.force_state(state);
+        EXPECT_FALSE(backend.motion_allowed()) << (unsigned)state;
+    }
+}
+
+TEST(PNUGimbalC2A, ProbingStaysInsideTheTwoPathsThatOwnIt)
+{
+    // Verification case 1: C1 remains isolated from RUN, and C2 cannot borrow C1's probe
+    // in a build where CAN_Dn_PNU_GRUN is clear - which is every production build.
+    TestBackend &backend = gimbal();
+    backend.reset_c2();
+    for (uint8_t axis = 0; axis < AP_PNUGIMBAL_NUM_AXES; axis++) {
+        backend.arm_probe(axis);
+    }
+
+    backend.set_run_probe(false);
+    backend.force_state(Gimbal::State::COMMISSION);
+    EXPECT_TRUE(backend.probe_allowed(AP_PNUGIMBAL_AXIS_ROLL));
+    backend.force_state(Gimbal::State::INIT);
+    EXPECT_FALSE(backend.probe_allowed(AP_PNUGIMBAL_AXIS_ROLL));
+    backend.force_state(Gimbal::State::ALIGN);
+    EXPECT_FALSE(backend.probe_allowed(AP_PNUGIMBAL_AXIS_ROLL));
+
+    backend.set_run_probe(true);
+    backend.force_state(Gimbal::State::INIT);
+    EXPECT_TRUE(backend.probe_allowed(AP_PNUGIMBAL_AXIS_ROLL));
+    backend.force_state(Gimbal::State::ALIGN);
+    EXPECT_TRUE(backend.probe_allowed(AP_PNUGIMBAL_AXIS_ROLL));
+
+    // NEVER once the hold has the command.  A probe is Pos-Vel(0, 0) - a zero POSITION -
+    // and one escaping into HOLD or RUN would be the one frame in this design that could
+    // ask a motor to go somewhere it is not.
+    const Gimbal::State never[] = {
+        Gimbal::State::HOLD, Gimbal::State::RUN, Gimbal::State::HOMING,
+        Gimbal::State::MAINTENANCE, Gimbal::State::FAULT, Gimbal::State::STANDBY,
+    };
+    for (const Gimbal::State state : never) {
+        backend.force_state(state);
+        EXPECT_FALSE(backend.probe_allowed(AP_PNUGIMBAL_AXIS_ROLL)) << (unsigned)state;
+    }
+}
+
+TEST(PNUGimbalC2A, ABenchSessionNeverReportsHealthy)
+{
+    // AP_Mount_PNUGimbal::healthy() feeds the pre-arm check, so this is what stops a
+    // vehicle arming on a mount that is holding one angle and refusing every target.
+    TestBackend &backend = gimbal();
+    backend.reset_c2();
+    for (uint8_t axis = 0; axis < AP_PNUGIMBAL_NUM_AXES; axis++) {
+        backend.set_feedback_at(axis, 0.0f, 1, 1000);
+    }
+
+    backend.force_state(Gimbal::State::RUN);
+    EXPECT_TRUE(backend.healthy());
+
+    backend.set_run_probe(true);
+    EXPECT_FALSE(backend.healthy());
+
+    backend.force_state(Gimbal::State::HOLD);
+    EXPECT_FALSE(backend.healthy());
 }
 
 #endif  // AP_PNUGIMBAL_ENABLED

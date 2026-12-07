@@ -119,6 +119,38 @@
 // failures can leave COMMISSION running indefinitely.
 #define AP_PNUGIMBAL_COMM_TOTAL_MS      (5100U)
 
+// GIMBAL-001 STAGE C2-A - THE NORMAL STARTUP PATH, WITHOUT INTENTIONAL MOVEMENT.
+//
+// C1 proved communication and then stopped in FAULT on purpose.  C2-A runs the SAME
+// detection and the SAME sustained verification in INIT, and then - instead of stopping -
+// seeds the command from the measured angle, holds exactly that angle for a fixed window,
+// and reaches RUN still holding it.  CAN_Dn_PNU_GRUN gates all of it and defaults to 0.
+//
+// WHAT C2-A DELIBERATELY DOES NOT DO.  It never accepts a mount target, so it never moves
+// anywhere on purpose; that is C2-B and C2-B is not written.  It refuses to run with
+// homing enabled, it never zero-sets, and it reports the mount UNHEALTHY throughout, so a
+// vehicle cannot arm on a bench session and an armed one aborts it.
+
+// How fresh the measured angle must be before it may become the initial hold target.
+// Two driver ticks: short enough that the shaft cannot have moved appreciably between the
+// sample and the first command referencing it, long enough to be reachable within one
+// probe period.
+//
+// IT IS NOT A RATE AND IT IS NOT ICD 14.7's 40 ms ATT_FRESH BUDGET.  It bounds the age of
+// ONE sample at ONE instant.  The budget is a sustained end-to-end property, which C2-A
+// measures and reports rather than asserts.
+#define AP_PNUGIMBAL_SEED_MAX_AGE_MS (20U)
+
+// How long ALIGN may wait for a sample that fresh before giving up.  One probe period
+// would do on the bench; this is ten of them.
+#define AP_PNUGIMBAL_ALIGN_FRESH_MS  (1000U)
+
+// The initial current-position hold window.  One second of commanding the angle the drive
+// itself just reported, watching what the drive does with it, before anything else is
+// allowed to happen.  A FIXED CONSTANT RATHER THAN A PARAMETER: it is a bench observation
+// window and a parameter would cost an index for a number nobody tunes in the field.
+#define AP_PNUGIMBAL_HOLD_MS         (1000U)
+
 // SLEW LIMITER TIMING.  advance_commanded() measures the interval between its own calls
 // rather than assuming AP_PNU_CAN_LOOP_HZ, so that CAN_Dn_PNU_SLEW means degrees per
 // second whatever the driver thread is actually doing - PNUCAN-001.  Two bounds are
@@ -203,6 +235,10 @@ public:
         FAULT       = 5,    // motors disabled; operator must clear
         STANDBY     = 6,    // CAN_Dn_PNU_GDLY: nothing queued, nothing transmitted
         COMMISSION  = 7,    // CAN_Dn_PNU_GCMI: GIMBAL-001 stage C1, never reaches RUN
+        // APPENDED for the same reason STANDBY and COMMISSION were: GIMB's St column logs
+        // the raw value and 0-7 are fixed by every log already recorded on hardware.  It
+        // sits between ALIGN and RUN in time and at the end of the enumeration on the wire.
+        HOLD        = 8,    // CAN_Dn_PNU_GRUN: GIMBAL-001 stage C2-A initial hold window
     };
 
     // GIMBAL-001 stage C1, per axis.  COMM_DETECTED is DELIBERATELY NOT a health state:
@@ -251,6 +287,16 @@ public:
         FAILED_STATUS   = 3,   // it answered, but stopped saying ENABLED, or reported a fault
         FAILED_GAP      = 4,   // it answered, but at some point went stale beyond the bound
         FAILED_SLOW     = 5,   // the window expired without enough answers
+    };
+
+    // GIMBAL-001 stage C2-A.  What one tick of the shared detect-and-verify sequence
+    // decided.  It exists because C1 and C2 want the SAME sequence and DIFFERENT endings:
+    // C1 ends every run in FAULT with a summary, C2 carries on into ALIGN.  Returning the
+    // outcome instead of acting on it is what lets one implementation serve both.
+    enum class CommOutcome : uint8_t {
+        RUNNING  = 0,
+        COMPLETE = 1,   // every axis VERIFIED
+        FAILED   = 2,   // @reason says which axis and why
     };
 
     // AP_PNU_CAN_Backend.  update() and healthy() are final: the lifecycle is this
@@ -373,6 +419,16 @@ protected:
     // thing that can exercise it at all.
     static bool zero_allowed(State state, bool locked_by_commission, const char *&reason);
 
+    // GIMBAL-001 stage C2-A.  Protected for the reason zero_allowed() is: both are
+    // decisions the hold depends on, and both of their callers report to a ground station
+    // that does not exist off-vehicle, so a unit test has to reach them directly.
+    //
+    // align_fresh(): every axis reporting, ENABLED, and carrying a sample young enough to
+    // command against.  hold_seed_targets(): the whole of the hold's effect on what gets
+    // transmitted - the measured angle, UNCLAMPED, as both target and commanded.
+    bool align_fresh(uint32_t now_ms, const char *&reason) const;
+    void hold_seed_targets(void);
+
     // Whether a proposed midpoint may be accepted.  Pure, and it reports through @reason
     // rather than a statustext so that every refusal is testable off-vehicle.
     static bool mid_offset_acceptable(State state, bool feedback_valid, bool enabled,
@@ -450,8 +506,15 @@ protected:
     // endpoint.  During HOMING the ONLY thing protecting the payload is the bounded
     // stiffness and torque the homing commands carry - which is why MIT mode is mandatory.
     bool allow_motion(void) const {
-        return (_state == State::RUN) || (_state == State::HOMING);
+        return (_state == State::RUN) || (_state == State::HOMING) ||
+               (_state == State::HOLD);
     }
+
+    // True when ANYTHING may go out - a universal, a probe or a motion command.  Beside
+    // allow_motion() because the two are read together and mean different things: this one
+    // is about the bus being the driver's to use, that one about the payload being allowed
+    // to be told to move.
+    bool allow_transmit(void) const;
 
     // The slew-limited command for one axis - what should actually be sent, which is not
     // the same as what the mount asked for.
@@ -463,8 +526,18 @@ protected:
     // as well as on the flag, so no probe can escape once commissioning has ended - which
     // matters because the state it ends in queues an all-axis DISABLE.
     bool probe_due(uint8_t axis) const {
-        return (_state == State::COMMISSION) && (axis < AP_PNUGIMBAL_NUM_AXES) &&
-               _probe_due[axis];
+        if ((axis >= AP_PNUGIMBAL_NUM_AXES) || !_probe_due[axis]) {
+            return false;
+        }
+        if (_state == State::COMMISSION) {
+            return true;
+        }
+        // GIMBAL-001 stage C2-A.  The same probe, in the normal startup path, and only
+        // while CAN_Dn_PNU_GRUN is set.  ALIGN is included because the seed has to be
+        // FRESH and nothing else transmits in that state - allow_motion() is false there
+        // and there is no target to send yet either.
+        return _run_probe_enabled &&
+               ((_state == State::INIT) || (_state == State::ALIGN));
     }
 
     // The protocol backend calls this ONLY after send_frame() returned true, so the count
@@ -551,6 +624,16 @@ protected:
     // this is configuration rather than a constant.
     float _axis_dir[AP_PNUGIMBAL_NUM_AXES] = {1.0f, 1.0f, 1.0f};
 
+    // PROTECTED RATHER THAN PRIVATE, and only these three.  The lifecycle state has a
+    // public getter already, so nothing is hidden by keeping it private - but set_state()
+    // announces every transition to a ground station, and GCS::_singleton is nullptr in a
+    // test binary.  A derived fixture that can place the backend in a state is the only
+    // way the gates below it - allow_motion(), allow_transmit(), probe_due(), healthy() -
+    // can be exercised at all.  The other two are here for the same reason and no other.
+    State _state = State::INIT;
+    bool _run_probe_enabled = false;         // CAN_Dn_PNU_GRUN, read once in init()
+    bool _probe_due[AP_PNUGIMBAL_NUM_AXES] = {};
+
 private:
 
     void run_state_machine(void);
@@ -559,6 +642,19 @@ private:
 
     // GIMBAL-001 stage B.  Called once per tick from INIT only.
     void run_probe(uint32_t now_ms);
+
+    // The half of INIT that decides where to go once every axis is up.  Extracted so the
+    // C2-A path reaches ALIGN through exactly the same homing decision, and the same
+    // "limits are relative" warnings, as the ordinary one.
+    void init_advance(void);
+
+    // GIMBAL-001 stage C1 and C2-A.  One tick of the shared sequence, called from
+    // COMMISSION and - when CAN_Dn_PNU_GRUN is set - from INIT.  It contains the armed
+    // check, the whole-run cap, the per-axis detection and the sustained verification,
+    // and it decides nothing about what happens afterwards.
+    CommOutcome run_comm_sequence(uint32_t now_ms, const char *&reason);
+    void comm_reset(uint32_t now_ms, const char *tag);
+    void comm_stop(void);                 // cancel every outstanding probe
 
     // GIMBAL-001 stage C1.  Called once per tick from COMMISSION only.
     void enter_commission(void);
@@ -574,6 +670,20 @@ private:
     uint32_t probe_tx_success_delta(void) const;
     uint32_t probe_tx_failed_delta(void) const;
     bool probe_busoff(void) const;
+    // Re-baseline the interface counters the three helpers above subtract from.  Shared
+    // by the stage B probe and the stage C2-A hold window; they never run together, the
+    // first being an INIT-only feature of a build with CAN_Dn_PNU_GRUN clear.
+    void snapshot_can_base(void);
+
+    // GIMBAL-001 stage C2-A.
+    void enter_hold(void);
+    void run_hold(uint32_t now_ms);
+    void rate_sample(uint32_t now_ms);    // worst feedback age, per axis
+    void hold_report(uint32_t now_ms);
+    void report_hold_refusal(uint8_t axis);
+#if HAL_LOGGING_ENABLED
+    void log_hold(uint32_t now_ms);
+#endif
 
     // AP_PNUGimbal_Homing.cpp
     void start_homing(void);
@@ -587,7 +697,6 @@ private:
     void homing_command_position(uint8_t axis, float position_rad, float kp);
     void homing_hold_idle_axes(void);
     float homing_nominal_travel_rad(uint8_t axis) const;
-    bool allow_transmit(void) const;
     void advance_commanded(void);
     void seed_commanded_from_feedback(void);
     void check_feedback_timeout(void);
@@ -597,7 +706,6 @@ private:
     bool all_axes_enabled(void) const;
     void report_rejected_target(uint8_t axis);
 
-    State _state = State::INIT;
     uint32_t _state_entered_ms = 0;
     bool _maintenance_latched = false;   // entered once, held until reboot
 
@@ -645,7 +753,35 @@ private:
     // the intended outcome.  Only the severity and wording of the statustext change; the
     // validity flag, the origin invalidation, the counters and the GIMB record do not.
     bool _commission_silence_expected = false;
-    bool _probe_due[AP_PNUGIMBAL_NUM_AXES] = {};
+    // "C1" or "C2": which caller the sequence is running for, so one set of statustexts
+    // can say which path produced them.  Not behaviour - wording.
+    const char *_comm_tag = "C1";
+
+    // GIMBAL-001 stage C2-A.
+    uint32_t _align_probe_ms = 0;            // ALIGN's shared probe clock
+    uint32_t _hold_started_ms = 0;
+    // The angle each axis was commanded to hold, motor frame.  Kept separately from
+    // _axis[].target so the report can say how far the drive actually drifted from it.
+    float _hold_rad[AP_PNUGIMBAL_NUM_AXES] = {};
+    uint32_t _hold_refused_cnt = 0;
+    uint32_t _last_hold_refusal_ms = 0;
+
+    // C2-A rate instrumentation.  Opened by enter_hold() and left running into RUN, so
+    // the hold window is the first second of a measurement that keeps going.
+    //
+    // WHAT EACH ONE IS, because three of them are easy to confuse:
+    //   _rate_tx        position-carrying frames the INTERFACE ACCEPTED, per axis
+    //   _rate_rx_base   feedback.frame_cnt when the window opened; RX is the delta
+    //   _rate_max_gap   worst feedback AGE sampled at the driver tick, so it is the true
+    //                   inter-arrival gap to within one tick and never under-reports it
+    //   _rate_miss      commands after which no new frame had arrived by the NEXT command
+    bool _rate_active = false;
+    uint32_t _rate_started_ms = 0;
+    uint32_t _rate_tx[AP_PNUGIMBAL_NUM_AXES] = {};
+    uint32_t _rate_rx_base[AP_PNUGIMBAL_NUM_AXES] = {};
+    uint32_t _rate_max_gap_ms[AP_PNUGIMBAL_NUM_AXES] = {};
+    uint32_t _rate_miss[AP_PNUGIMBAL_NUM_AXES] = {};
+    uint32_t _rate_last_fc[AP_PNUGIMBAL_NUM_AXES] = {};
 
     // HOMING.  All angles are in the pre-zero encoder frame, which is relative to wherever
     // the mount powered up - that is the whole reason this sequence exists.
