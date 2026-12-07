@@ -21,6 +21,75 @@ A feature exercised only in SITL is **not** hardware-verified. Entries say so ex
 
 ---
 
+## Firmware, 2026-12-07 - C2-A's worst gap was not a gap; corrected before the hardware test (no version bump)
+
+**`GIMBAL-001` stage C2-A, measurement correction.** `PNU_OFP V5.1.31` is unchanged and no
+parameter changed. Found by the source-level review held before the first physical GL60 II run,
+prompted by one number that could not be true: a 100 Hz feedback stream reported a **worst gap of
+1 ms**.
+
+**It could not be true, and the reason is the tick order.** `rate_sample()` read the feedback
+**age** once per driver tick, and the driver tick runs immediately after the RX drain that has
+just stamped the frame - `rx_spin()`, `tx_spin()`, `update()`, all inside `AP_PNU_CAN::loop()`.
+On a stream answered every tick the sampled age is near zero **whatever the interval between
+frames was**; on a genuinely missed answer it reads roughly one tick *less* than the true gap.
+It under-reported, and the comment above it claimed it never could. At C1's 100 ms probe period
+the error is small and C1's 95-122 ms figures stand; at a 10 ms command period the proxy
+collapses.
+
+**What replaced it.** `note_feedback_received()`, called from
+`AP_PNUGimbal_CubeMars::handle_frame()` the moment a frame is stored - the only place the
+arrival time exists - measures the interval between consecutive accepted frames per axis in
+**microseconds**. The tick-sampled age is kept, separately and correctly labelled, because it is
+the quantity `check_feedback_timeout()` and `GIMBAL-009` act on.
+
+| Same run, same axis, same window | `Gap`, at arrival | `Age`, at the tick |
+|---|---|---|
+| Hold window | **24.2 ms** | **1 ms** |
+| RUN windows | 38.3 - 88.3 ms | 10 - 30 ms |
+
+**`Mis` was misleading and is now two numbers.** It counts commands after which no new frame had
+arrived by the time the *next* command went out - which a drive one tick behind produces just as
+readily as a drive that dropped the answer. It is an **upper bound on losses**, renamed `Late`.
+The losses are TX - RX at the window's close, reported and logged separately as **`Uns`**. The
+original `TX = RX = 101, Mis = 1` was therefore one scheduling slip and **zero lost frames**;
+the corrected run reads `Late` 2-13 with `Uns` **0** in every window.
+
+**RUN is now measured, not just the hold.** The window re-opens at `HOLD -> RUN` and every
+**5000 ms** in RUN, each one re-baselined, so communication during the hold and communication a
+minute into RUN are separate comparable numbers. INIT and ALIGN stay with `GCMI`, which measures
+them at the probe period. `GHLD` gains a phase column and the new fields:
+`TimeUS, I, Ph, TX, RX, El, Gap, Age, Late, Uns, Mov, TxF` - superseding the
+`TX, RX, El, MxG, Mis, Mov, TxF` of the entry below.
+
+**The command stream does not pause across `HOLD -> RUN`**, and the position does not step:
+`allow_motion()` and `allow_transmit()` are true in both states, `transmit()` runs after
+`run_state_machine()` on the transition tick, and `commanded` already equals `target`. Only the
+measurement window restarts.
+
+**Unit test** - **47 of 47 pass**, two new: the gap is measured between arrivals and not at the
+tick (one arrival is not a gap, it is per axis, a later shorter interval does not lower the
+worst), and a window boundary cannot manufacture one.
+
+**SITL** - 35 s nominal run, `GRUN = 1`: hold window 99/99 frames over 1001 ms, then four RUN
+windows of 478-489 frames over ~5003 ms each, `Mov 0.00 deg` throughout, `TxF 0`. The two
+`GRUN = 0` regressions re-run and unchanged - an autonomously talking drive reaches RUN
+(`GIMB.St 3`), a command-response drive still ends in FAULT (`GIMB.St 0 -> 5`) at t = 5.001 s -
+and C1 isolation re-run and unchanged, `COMMISSION -> FAULT` with no RUN and no HOLD.
+**The 95-98 Hz rates and the 38-88 ms gaps are the FC's own driver thread on a loaded
+development desktop**, not a drive limitation and not a bus measurement.
+
+**Build** - CubeOrangePlus, 1 752 628 B flash used, 213 448 B free: **+576 B** over C2-A as
+committed.
+
+**Consequence for the hardware test.** The 100 ms worst-gap abort criterion previously written
+into `ISSUES.md` section A8 was a threshold against the metric that under-reported, and it is
+**withdrawn rather than rescaled** - what a healthy GL60 II on a CubeOrangePlus produces is
+exactly what the first run is for. Shaft movement, any status but `0x1`, and any CAN TX failure
+still abort on the spot.
+
+---
+
 ## Firmware, 2026-12-07 - C2-A reaches RUN and holds, commanding no movement (no version bump)
 
 **`GIMBAL-001` stage C2-A.** `CAN_Dn_PNU_GRUN`, index 35, default **0**. `PNU_OFP V5.1.31` is

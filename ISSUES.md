@@ -2347,6 +2347,12 @@ that is intended to move anything.
 
 ### Stage C2-A implemented, 2026-12-07 - SITL only, no hardware run
 
+**Measurement corrected 2026-12-07, before the first hardware run.** The pre-hardware review
+asked how a 100 Hz stream could report a worst gap of 1 ms. It could not: the metric was the
+feedback **age** sampled at the driver tick, which runs immediately after the RX drain. It is
+now measured between arrivals, in microseconds, and RUN is measured as well as the hold.
+**A5 carries the detail and the figures; this section otherwise stands as written.**
+
 **What shipped.** `CAN_Dn_PNU_GRUN`, index 35, default **0**. With it set, INIT runs **the same
 detect-then-verify sequence C1 runs**, then seeds the command from a measurement no older than
 20 ms, holds exactly that angle for 1000 ms while measuring the command and feedback rates, and
@@ -2451,24 +2457,54 @@ closed by this stage.**
 
 #### A5. What is measured, and what the numbers do not mean
 
-Opened by `enter_hold()` and left running into RUN, per axis:
+**Corrected 2026-12-07 after the pre-hardware review.** The first implementation reported a
+"worst gap" that was not a gap; what it measured and what replaced it are both recorded below,
+because the mistake is instructive and because logs recorded between the two carry the old
+column names.
 
-| Quantity | How |
-|---|---|
-| TX rate | `note_position_sent()`, counted where the frame reached the **interface** |
-| RX rate | `feedback.frame_cnt` delta over the window |
-| Worst gap | worst feedback **age** sampled at the driver tick - the true inter-arrival gap to within one tick, never under-reported |
-| Missed | commands after which no new frame had arrived by the **next** command |
-| CAN TX failures | `probe_tx_failed_delta()` against a baseline taken when the window opens |
+Three windows per session, each re-baselined at its start so they are separate measurements
+rather than one running total: the **hold** window (`Ph = 0`, 1000 ms), then a **RUN** window
+(`Ph = 1`) every 5000 ms for as long as RUN lasts. INIT and ALIGN are not here - `GCMI` already
+covers those, at the 100 ms probe period rather than the command period.
 
-Reported as six statustexts plus a summary, and written once per axis to a new **`GHLD`**
-dataflash record: `TimeUS,I,TX,RX,El,MxG,Mis,Mov,TxF`. `Mov` is how far the drive drifted from
-the angle it was told to hold.
+| Quantity | How | What it is not |
+|---|---|---|
+| TX | `note_position_sent()`, counted where the frame reached the **interface** | not a wire confirmation |
+| RX | `feedback.frame_cnt` delta over the window | |
+| `Gap` | **the interval between two accepted feedback frames**, measured in `note_feedback_received()` at the moment the protocol backend stores the frame, in **microseconds** | not wire latency - it includes the FC's own RX scheduling |
+| `Age` | worst `now - last_update_ms` sampled **once per driver tick**, milliseconds | **NOT a gap.** Kept because it is the quantity `check_feedback_timeout()` and `GIMBAL-009` act on |
+| `Late` | commands after which no new frame had arrived by the time the **next** command went out | **an upper bound on losses, not a loss count** - a drive one tick behind counts here |
+| `Uns` | TX - RX at the window's close | this is the loss count |
+| `TxF` | `probe_tx_failed_delta()` against a baseline taken when the window opens | |
 
-**None of this is an `ATT_FRESH` result, and the firmware says so on the GCS:**
-`C2 rates are FC-side, not an ATT_FRESH result`. It measures what this driver sent and what it
-processed, which includes the FC's own RX scheduling. ICD 14.7's 40 ms budget is end to end and
-needs the listen-only analyser of `C2-E`.
+**Why the first version could not work, and the measurement that proves it.** `rate_sample()`
+samples the feedback **age** once per driver tick, and the driver tick runs immediately after
+the RX drain that has just stamped the frame - `rx_spin()` then `tx_spin()` then `update()`,
+all inside `AP_PNU_CAN::loop()`. On a stream that answers every tick the sampled age is
+therefore near zero **whatever the inter-arrival interval was**, and on a genuinely missed
+answer it reads roughly one tick *less* than the true gap. It under-reports; the original
+comment claimed the opposite. At C1's 100 ms probe period the error is small and the proxy is
+usable, which is why C1's "worst gap 95-122 ms" figures stand. At a 10 ms command period the
+proxy collapses entirely.
+
+The same SITL run, same axis, same window, after the correction:
+
+| | Hold window | RUN window |
+|---|---|---|
+| `Gap`, measured at arrival | **24.2 ms** | 38.3 - 88.3 ms |
+| `Age`, sampled at the tick | **1 ms** | 10 - 30 ms |
+
+A factor of twenty-four in the window that matters most. The 1 ms figure recorded in the first
+C2-A SITL run was not a lucky bus - it was the metric reading its own sampling instant.
+
+Reported as three statustexts per axis plus a summary when the hold window closes, one compact
+line per RUN window, and one **`GHLD`** row per axis per window:
+`TimeUS,I,Ph,TX,RX,El,Gap,Age,Late,Uns,Mov,TxF`. `Mov` is how far the drive drifted from the
+angle it was told to hold.
+
+**None of this is an `ATT_FRESH` result, and none of it is a wire measurement. The firmware
+says so on the GCS:** `C2 rates are FC-side, not wire or ATT_FRESH`. ICD 14.7's 40 ms budget is
+end to end and needs the listen-only analyser of `C2-E`.
 
 #### A6. Source changes, file by file
 
@@ -2481,16 +2517,18 @@ needs the listen-only analyser of `C2-E`.
 | | `enter_init()`: under `GRUN`, `comm_reset(now, "C2")` and `comm_begin_axis(0)` instead of the all-axis CLEAR and broadcast ENABLE |
 | | `run_commission()` split: `run_comm_sequence()` holds the shared machinery and returns `CommOutcome`; `run_commission()` is now a four-line wrapper that calls `comm_finish()`. **No behaviour changed for C1** - see SITL case 1 |
 | | `comm_reset()`, `comm_stop()`, `snapshot_can_base()` extracted; `init_advance()` extracted from the INIT arm so both paths take the same homing decision |
-| | INIT, ALIGN, HOLD and RUN arms; `enter_hold()`, `hold_seed_targets()`, `run_hold()`, `rate_sample()`, `hold_report()`, `log_hold()`, `align_fresh()`, `report_hold_refusal()` |
+| | INIT, ALIGN, HOLD and RUN arms; `enter_hold()`, `hold_seed_targets()`, `run_hold()`, `align_fresh()`, `report_hold_refusal()` |
+| | the measurement: `rate_open()`, `note_feedback_received()`, `rate_sample()`, `rate_report()`, `log_rate()`. **Corrected after the pre-hardware review** - `hold_report()`/`log_hold()` were renamed when the window stopped being hold-only, and `_rate_max_gap_ms` became `_rate_max_gap_us` measured at arrival rather than at the tick. See A5 |
+| `AP_PNUGimbal_CubeMars.cpp` | one call to `note_feedback_received(axis)` in `handle_frame()`, immediately after the frame is stored. **The only place the arrival time exists** |
 | | `set_target()` returns early under `GRUN`; `healthy()` returns false under `GRUN`; `note_position_sent()` counts TX and misses; `zero_allowed()` reason reworded for both C1 and C2 |
-| `tests/test_pnugimbal_backend.cpp` | seven new tests in `PNUGimbalC2A`; `HOLD` added to the zero-lockout refusal list |
+| `tests/test_pnugimbal_backend.cpp` | nine new tests in `PNUGimbalC2A`; `HOLD` added to the zero-lockout refusal list |
 
 **The statustexts the shared sequence emits now carry a `C1` or `C2` tag from `_comm_tag`.**
 Wording only - C1's messages are otherwise unchanged, which SITL case 1 confirms.
 
-#### A7. Verification - 45 unit tests, 18 SITL cases, CubeOrangePlus build
+#### A7. Verification - 47 unit tests, 18 SITL cases, CubeOrangePlus build
 
-**Unit test** - `./waf --targets tests/test_pnugimbal_backend`, **45 of 45 pass** (38 before):
+**Unit test** - `./waf --targets tests/test_pnugimbal_backend`, **47 of 47 pass** (38 before):
 
 | Test | Covers |
 |---|---|
@@ -2501,6 +2539,8 @@ Wording only - C1's messages are otherwise unchanged, which SITL case 1 confirms
 | `MotionIsAllowedInHoldAndInNoNewStateBesides` | `allow_motion()` and `allow_transmit()` across all nine states |
 | `ProbingStaysInsideTheTwoPathsThatOwnIt` | case 1: the probe is COMMISSION-only without `GRUN`, INIT and ALIGN with it, and **never** in HOLD, RUN, HOMING, MAINTENANCE, FAULT or STANDBY |
 | `ABenchSessionNeverReportsHealthy` | `healthy()` false under `GRUN` in RUN and in HOLD |
+| `TheGapIsMeasuredBetweenArrivalsAndNotAtTheTick` | the corrected metric: one arrival is not a gap, two separated arrivals are, it is per axis, and a later shorter interval does not lower the worst |
+| `AWindowBoundaryCannotManufactureAGap` | `rate_open()` forgets the previous arrival, so a RUN window never inherits the interval across its own boundary |
 
 **SITL** - `Tools/pnu/sitl_can/run_all3.sh --gimbal-mode posvel --fb-mode posvel-only`, one
 `AP_PNU_CAN` with the fake PMU, fake gimbal and fake SAR on one `vcan0`. `GRUN = 1`,
@@ -2527,26 +2567,39 @@ Wording only - C1's messages are otherwise unchanged, which SITL case 1 confirms
 | 15 | regression: `GRUN = 0`, autonomous feedback (`--fb-mode periodic`) | `INIT -> ALIGN` at **t = 0.012 s** and RUN immediately after, exactly as before. `GIMB.St` is 3 for the whole log |
 | 16 | regression: `GRUN = 0`, command-response drive (`--fb-mode posvel-only`) | `INIT -> FAULT (init timeout, no feedback)` at **t = 5.000 s** - the documented `GIMBAL-001` symptom, unchanged |
 
-**Measured rates, three nominal runs.** All three axes identical in each run:
+**Measured rates, 2026-12-07 after the measurement correction.** 35 s run, `GRUN = 1`, all three
+axes identical in every window. The hold window and four consecutive RUN windows:
 
-| Run | TX | RX | Window | TX / RX rate | Worst gap | Missed | Moved |
-|---|---|---|---|---|---|---|---|
-| nominal | 101 | 101 | 1003 ms | 100 / 100 Hz | **1 ms** | 1 | 0.00 deg |
-| roll outside clamp | 101 | 101 | 1066 ms | 94 / 94 Hz | 2 ms | 0 | 0.00 deg |
-| loaded machine | 93 | 93 | 1005 ms | 92 / 92 Hz | 2 ms | 6 | 0.00 deg |
+| Window | `Ph` | TX | RX | Elapsed | TX rate | `Gap` | `Age` | `Late` | `Uns` | `Mov` |
+|---|---|---|---|---|---|---|---|---|---|---|
+| hold | 0 | 99 | 99 | 1001 ms | 98 Hz | **24.2 ms** | **1 ms** | 2 | 0 | 0.00 deg |
+| RUN 1 | 1 | 482 | 482 | 5008 ms | 96 Hz | 55.8 ms | 10 ms | 12 | 0 | 0.00 deg |
+| RUN 2 | 1 | 489 | 489 | 5003 ms | 97 Hz | 44.1 ms | 30 ms | 12-13 | 0 | 0.00 deg |
+| RUN 3 | 1 | 478 | 478 | 5005 ms | 95 Hz | 88.3 ms | 18 ms | 11 | 0 | 0.00 deg |
+| RUN 4 | 1 | 487 | 487 | 5003 ms | 97 Hz | 38.3 ms | 16 ms | 11 | 0 | 0.00 deg |
 
-**RX tracks TX one for one in every run**, which is what `--fb-mode posvel-only` is built to do
-and says nothing about a real drive. `CAN tx ok 363-393, failed 0` in each. The 92-94 Hz figures
-are the **FC's** driver thread under a loaded development machine, not a drive limitation -
-`PMU-004` is the precedent for that mattering.
+**`Gap` against `Age` in the same row is the whole point of the correction** - 24.2 ms against
+1 ms in the hold window. The first C2-A run reported that 1 ms as its worst gap.
+
+**`Uns` is 0 in every window while `Late` is 2 to 13.** Nothing was lost; what `Late` counts is a
+command whose answer landed in the next scheduling interval, which is what `--fb-mode
+posvel-only` produces whenever the fake and the driver thread slip against each other. This is
+the pair the review asked for: `Late` alone would have read as thirteen lost frames.
+
+**RX tracks TX one for one in every window**, which is what `--fb-mode posvel-only` is built to
+do and says nothing about a real drive. `CAN tx ok 385, failed 0` over the hold window. The
+95-98 Hz rates and the 38-88 ms gaps are the **FC's own driver thread under a loaded development
+machine** - a desktop running a build at the same time - not a drive limitation and not a bus
+measurement. `PMU-004` is the precedent for that mattering.
 
 **Build** - `./waf configure --board CubeOrangePlus && ./waf copter`:
 
 | | Flash used | Flash free |
 |---|---|---|
 | Before C2-A, the C1 hardening commit | 1 748 924 | 217 152 |
-| **After C2-A** | **1 752 052** | **214 024** |
-| Delta | **+3 128** | -3 128 |
+| C2-A as committed | 1 752 052 | 214 024 |
+| **After the measurement correction** | **1 752 628** | **213 448** |
+| Delta, whole stage | **+3 704** | -3 704 |
 
 Text 1 747 400, data 4 652, BSS 142 164. **3 128 bytes of flash for a feature that is off by
 default.** SITL built and all 45 unit tests pass on the same tree.
@@ -2569,8 +2622,17 @@ the FC is powered**; aircraft disarmed, propellers removed.
 | 7 | Record `@SYS/can0_stats.txt`, the `GHLD` rows and the `GIMB` records. Compare the worst gap and missed count against the SITL figures above |
 | 8 | Power down. **`GRUN` must not be left set**, and a C2-A session cannot fly: the mount reports unhealthy and arming faults it |
 
-**Abort immediately on:** any shaft movement, any status but `0x1`, a worst gap above 100 ms, any
-non-zero CAN TX failure count, or any axis that fails to verify.
+**Abort immediately on:** any shaft movement, any status but `0x1`, any non-zero CAN TX failure
+count, or any axis that fails to verify.
+
+**On `Gap`, read it, do not gate on it yet.** The 100 ms criterion written here before the
+measurement was corrected was a threshold against a metric that under-reported, so it is
+withdrawn rather than carried over. A CubeOrangePlus running the real scheduler is not the
+loaded desktop that produced the 38-88 ms SITL figures, and nobody knows yet what the drives
+and that FC do together - which is what this test is for. Record `Gap` and compare it with
+`Age` in the same `GHLD` row; a `Gap` above `AP_PNUGIMBAL_FB_TIMEOUT_MS` would have faulted the
+axis already, and anything between the two is a number for `C2-E` to explain with an analyser
+on the bus. What still aborts on the spot is movement, a bad status, or a TX failure.
 
 #### A9. Remaining risks before C2-B
 
@@ -2578,7 +2640,8 @@ non-zero CAN TX failure count, or any axis that fails to verify.
 |---|---|---|
 | 1 | **The origin is still unmeasured.** The clamp is centred on the encoder zero, and two of three measured angles are outside it. C2-A holds and warns; C2-B must not | **OPEN** - `GIMBAL-007` owns it. A measured origin, or an explicit refusal, is a C2-B prerequisite |
 | 2 | **No verified continuous torque limit** on these drives. `PVEL` bounds travel rate, not effort; `Pos-Vel(0,0)` already generates holding torque of unmeasured magnitude | **OPEN** - `GIMBAL-006`, unchanged by this stage |
-| 3 | **Command-to-answer latency is still unmeasured.** C2-A's worst gap is sampled at the driver tick and its RX rate is a fake answering 1:1. Neither resolves the drive's own latency | **OPEN** - needs the listen-only analyser of `C2-E` |
+| 3 | **Command-to-answer latency is still unmeasured.** `Gap` is now the real interval between accepted frames, but it is measured where the FC accepted them, so the FC's own RX scheduling is inside it - and the SITL RX stream is a fake answering 1:1. Neither resolves the drive's own latency | **OPEN** - needs the listen-only analyser of `C2-E` |
+| 3b | **No pass criterion for `Gap` on hardware.** The 100 ms figure written into A8 before the correction was a threshold against a metric that under-reported, and it was withdrawn rather than rescaled. What a healthy GL60 II on a CubeOrangePlus produces is not yet known | **OPEN** - the first hardware run is what establishes it |
 | 4 | **ICD 14.7's 40 ms `ATT_FRESH` budget is not verified**, and C2-A's numbers are explicitly not a claim about it | **OPEN** - blocks step 3f |
 | 5 | **The speed-limit ramp is unwritten.** C2-A's hold frame carries the full `PNU_PVEL` from its first frame, which is safe only because its target is the angle already measured. The first frame that carries a **different** target is C2-B's, and that one needs the ramp | **DEFERRED to C2-B** |
 | 6 | **A second entry to RUN re-stamps nothing.** `advance_commanded()` would use the 50 ms clamp, a 2.25 deg first step at 45 deg/s. Not reachable today - `request_clear_errors()` has no caller - and C2-B must not make it reachable without re-stamping the slew clock | **OPEN** - `GIMBAL-008` |
