@@ -30,10 +30,10 @@ Current status and plan are in `README.md`; the version-by-version record is in 
 
 | | |
 |---|---|
-| **Status** | OPEN. **Blocks step 3f**, and therefore 3g |
+| **Status** | OPEN. **Blocks step 3f**, and therefore 3g. A fix is proposed but **NOT IMPLEMENTED** - see *The commissioning blocker, and a plan to fix it*, below |
 | **Component** | `libraries/AP_PNUGimbal/AP_PNUGimbal_Backend.cpp`, `AP_PNUGimbal_CubeMars.{h,cpp}` |
 | **Versions** | present since 5.1.13; exposed by the fake gimbal 2026-10-30 |
-| **Related** | `SAR-001`, `GIMBAL-004`, `CHANGELOG.md` V5.1.23 |
+| **Related** | `SAR-001`, `GIMBAL-004`, `GIMBAL-006` (bench evidence capture), `GIMBAL-009` (log coverage), `CHANGELOG.md` V5.1.23 |
 
 **Description and impact.** `AP_PNUGimbal_Backend` treats feedback as a stream and faults when
 none arrives for `AP_PNUGIMBAL_FB_TIMEOUT_MS` (500 ms). With the fake gimbal in
@@ -52,15 +52,29 @@ The driver was written assuming autonomous feedback.
    Does it report on its own, or only in answer to a command?
 2. **The rate**, if it is autonomous.
 
+The procedure for both is the **single-motor bench commissioning checklist** at the end of this
+issue.
+
 **If the motors only answer commands**, two consequences follow: `AP_PNUGimbal` needs a
 keep-alive, and **step 3f's 40 ms `ATT_FRESH` budget has to be re-derived** - ICD 14.7 makes an
 ATT source older than 40 ms an automatic observation termination, which needs at least 25 Hz.
 
-**`GIMB` is now the instrument for measuring this.** `GIMBAL-005a` stage 1 logs a per-axis
-`FCnt`, so the achieved feedback rate is a difference between two rows over any window, and `Age`
-and `Val` show a dropout directly. What it still cannot give is inter-frame jitter, and what it
-measures today is **the fake**: no CubeMars motor has ever turned, so the trigger question - do
-the motors report on their own or only in answer to a command - is untouched by it.
+**`GIMB` is one of the two instruments, and its limits are specific.** `GIMBAL-005a` stage 1 logs
+a per-axis `FCnt`, which is incremented in `handle_frame()` on **every accepted frame** and not by
+the logger, so `dFCnt / dTimeUS` between any two rows of the same `I` is a valid **average
+feedback rate as processed by the FC** - independent of the roughly 45 Hz row rate, and continuous
+across a feedback timeout. `Age` and `Val` show a dropout directly.
+
+What `GIMB` cannot give is **per-frame intervals, jitter, or anything lost before
+`handle_frame()`**: driver-level drops, the `AP_PNU_CAN_RX_MAX_FRAMES` 24-frame /
+`AP_PNU_CAN_RX_MAX_TIME_US` 1500 us drain budget, and bus errors are all invisible to it. Its
+timestamps also carry roughly 90 Hz thread jitter, because `rx_spin()` discards the hardware
+`rx_time_us`. **A raw CAN trace remains necessary** for exact inter-frame intervals, jitter and
+pre-FC losses - and a discrepancy between the trace rate and `dFCnt / dTimeUS` is itself a useful
+result, because it quantifies FC-side loss.
+
+What it measures today is **the fake**: no CubeMars motor has ever turned, so the trigger question
+- do the motors report on their own or only in answer to a command - is untouched by it.
 
 **One consequence is already closed.** Because the rate is unknown and the driver tick is not, any
 detector that counted ticks as observations was reading the same sample repeatedly. `homing_stalled()`
@@ -71,6 +85,433 @@ milliseconds still needs it.
 **Remaining limitation.** A green SITL run is not evidence about the real motors. The fake says
 loudly which trigger mode it is using, every time it starts and in every status line, for exactly
 this reason.
+
+---
+
+### Single-motor bench commissioning checklist, 2026-12-07
+
+For the first real CubeMars **GL60 II KV28**, one motor, 24 V bench supply. Reviewed against
+source on 2026-12-07 and corrected by PNU the same day; the corrections are recorded inline
+because several of them were assumptions this checklist originally carried.
+
+**What this test can and cannot deliver.** It answers the trigger question above and gives first
+contact with a real drive. **It cannot be a Pos-Vel RUN test.** `run_state_machine()` leaves INIT
+only through `all_axes_enabled()`, which loops **all three** axes and requires each to have
+`feedback.valid` and status `0x1`. With one motor, two axes never report, so RUN is unreachable
+and the mount times out into FAULT after `AP_PNUGIMBAL_INIT_TIMEOUT_MS` (5000 ms). There is no
+single-motor mode, no axis-count parameter, and duplicate motor ids are refused by
+`protocol_init()`. That five-second window is the test.
+
+#### Verified source behaviour this procedure relies on
+
+| Claim | Source |
+|---|---|
+| INIT needs all three axes enabled; one motor therefore ends in `FAULT (init timeout, no feedback)` at 5 s | `AP_PNUGimbal_Backend.cpp:277`, `:317` |
+| After the clear and enable flush (~2 ticks), the FC **transmits nothing** in INIT - `allow_motion()` is false and `_pending` is 0 | `AP_PNUGimbal_Backend.h:260`, `AP_PNUGimbal_CubeMars.cpp:280` |
+| After FAULT and the disable flush the FC is **permanently silent** - `allow_transmit()` returns `any_pending()` | `AP_PNUGimbal_Backend.cpp:373` |
+| No motion command can be constructed without `MNT1_TYPE = 15`: `target_valid` is set only by `set_target()`, whose only caller is `AP_Mount_PNUGimbal`. ALIGN's `seed_commanded_from_feedback()` sets `commanded` but **not** `target_valid` | `AP_PNUGimbal_Backend.cpp:626`, `AP_Mount_PNUGimbal.cpp:58` |
+| `check_feedback_timeout()` **does** run during INIT but **cannot** cause FAULT there. It clears `valid`, warns once, and calls `invalidate_origin()`, which returns early with no message when nothing was homed. INIT always runs its full 5000 ms | `AP_PNUGimbal_Backend.cpp:170`, `:637`, `:689` |
+| `MSTID = 0` is fully supported. The only validation is `> 2047` plus the command-id collision check, and `handle_frame()` compares `(frame.id & MaskStdID) != _master_id` with no special case | `AP_PNUGimbal_CubeMars.cpp:147`, `:430` |
+| `PNU_HOME` must be `0`. Outside MIT, `homing_supported()` fails, `init()` returns false and **the gimbal backend is never constructed** | `AP_PNUGimbal_CubeMars.cpp:313` |
+
+#### Step 0 - read and photograph the utility
+
+Record **CAN bitrate**, **Master ID**, **motor CAN ID**, **control mode**, **PMAX/VMAX/TMAX** and
+the **Overcurrent** setting. The utility shows no status feedback, so this screen is the only
+record of what the drive believes.
+
+#### Step 1 - parameters
+
+| Parameter | Value | Note |
+|---|---|---|
+| `CAN_P1_DRIVER` | 1 | |
+| `CAN_P1_BITRATE` | **conditional** | see below. **Not assumed** |
+| `CAN_D1_PROTOCOL` | 15 | not 16, deprecated |
+| `CAN_D1_PNU_OPTS` | 2 | gimbal only |
+| `CAN_D1_PNU_TYPE` | 1 | CubeMars |
+| `CAN_D1_PNU_MODE` | 1 | Pos-Vel |
+| `CAN_D1_PNU_MSTID` | **0** | matches the observed `0x00`; supported |
+| `CAN_D1_PNU_ROLID` | **1** | the fitted motor, observed `0x01` |
+| `CAN_D1_PNU_PITID` | 2 | unanswered, must be distinct |
+| `CAN_D1_PNU_YAWID` | 3 | unanswered, must be distinct |
+| `CAN_D1_PNU_PMAX` | 1.2 | must equal the utility value |
+| `CAN_D1_PNU_VMAX` | 3 | must equal the utility value |
+| `CAN_D1_PNU_TMAX` | 10 | must equal the utility value |
+| `CAN_D1_PNU_PVEL` | 60 | unused here; `init()` requires `> 0` |
+| `CAN_D1_PNU_SLEW` | 45 | unused here |
+| `CAN_D1_PNU_HOME` | **0** | mandatory outside MIT |
+| `CAN_D1_PNU_HVEL` | 10 | not read when `HOME = 0` |
+| `CAN_D1_PNU_MAINT` | 0 | `1` keeps the FC off the bus entirely |
+| `MNT1_TYPE` | **0** | critical - `15` would feed targets |
+| `LOG_DISARMED` | **1** | not `2` (off on USB), not `3` (discarded if never armed) |
+
+**Axis mapping rather than motor reconfiguration.** Setting `ROLID = 1` leaves the drive at its
+observed `0x01` and makes it axis 0, logged as `GIMB.I = 0`. No utility write is needed, which
+removes a class of "did the setting take" doubt.
+
+**Conditional - CAN bitrate. Do not assume 1 Mbps.** Earlier GL60 II bench configurations used
+500 kbps; the intended integrated PNU bus uses 1 Mbps. There is no FC-side detection and a
+mismatch produces no communication and **no diagnostic message**. Set `CAN_P1_BITRATE` to whatever
+the drive actually uses - `500000` or `1000000` - and test at that value. If it is 500 kbps,
+record that the drive must be rewritten to 1 Mbps as a separate deliberate step before it joins
+the PMU and SAR. **Do not change the drive bitrate as part of this test.**
+
+**Conditional - Master ID.** `0x00` is supported and needs no workaround. For Pos-Vel the command
+ids are `0x101`/`0x102`/`0x103`, so the collision check passes. Note for the integrated bus only:
+`0x000` is the highest-priority arbitration id, so the gimbal would always win arbitration against
+the PMU and SAR. Harmless on a gimbal-only bench bus; a deliberate decision later, not a change now.
+
+#### Step 2 - mechanical, before any power
+
+**The absence of FC motion commands is not proof that the shaft cannot move.** `UNIVERSAL_ENABLE`
+(`0xFC`) and `UNIVERSAL_DISABLE` (`0xFD`) are **unverified hardware behaviour** - no CubeMars
+drive has ever received either from this firmware, and a drive may begin holding an internal
+setpoint on enable.
+
+- Motor fixtured. **Shaft free and unloaded, no payload, nothing in the swept path.** Hands clear.
+- **Current-limit the bench supply** to a low value. It is the only *verified* energy bound
+  available: the drive's own Overcurrent setting is exactly what `GIMBAL-006` says is unverified.
+- Power switch within reach. Treat the shaft as live from FC boot until the motor is unpowered,
+  through the 5 s auto-disable included.
+
+#### Step 3 - motor powered, FC OFF, analyser listen-only
+
+Risk-free and opportunistic. Try each candidate bitrate.
+
+- **Frames appear** - the bitrate, Master ID and motor id nibble are confirmed, **and the trigger
+  question is already answered: the drive reports autonomously with no host present.** Record the
+  interval over at least 200 frames.
+- **No frames** - inconclusive. The drive may be silent until enabled, or per-command, or the
+  bitrate is wrong. Fall back to the utility reading.
+
+#### Step 4 - FC alone, motor unpowered. OPTIONAL, and only with an ACK-capable analyser
+
+**A CAN transmitter alone on a bus receives no ACK.** The frame is not acknowledged, the controller
+retransmits indefinitely, the transmit error counter climbs, and the node reaches error-passive and
+then **bus-off**.
+
+| Analyser mode | What is actually observed |
+|---|---|
+| **Listen-only / silent** | Does **not** ACK. The first frame is retransmitted repeatedly, the intended sequence never appears, and the FC goes bus-off. **The test is invalid in this mode** - it shows only that the FC attempted to transmit |
+| **Normal / active** | ACKs. The sequence proceeds as specified below and the test is valid |
+
+Run this step only in normal mode. **Do not assume the FC recovers from bus-off**; power-cycle it
+before step 5. With no ACK-capable analyser, skip this step - step 5 shows everything it would.
+
+#### Step 5 - the run
+
+Motor supply on, then FC on. Analyser **listen-only** is correct here because the motor provides
+the ACK. Capture at least 60 s, well past the FAULT. Save the trace before any power cycle.
+
+#### Expected CAN frames
+
+Command id is `(mode << 8) | motor_id`; Pos-Vel is mode 1. Universal frames are DLC 8,
+`FF FF FF FF FF FF FF <action>`.
+
+| t | Direction | ID | DLC | Data |
+|---|---|---|---|---|
+| ~10 ms | FC to motors | `0x101` `0x102` `0x103` | 8 | `...FB` CLEAR |
+| ~20 ms | FC to motors | `0x101` `0x102` `0x103` | 8 | `...FC` ENABLE |
+| 20 ms - 5 s | FC | - | - | **nothing** |
+| any | motor to FC | `0x000` | 8 | **`D0 = 0x11`** - status `0x1`, motor id `0x1` |
+| 5.00 s | FC to motors | `0x101` `0x102` `0x103` | 8 | `...FD` DISABLE |
+| after 5.01 s | FC | - | - | **nothing, permanently** |
+
+Three command ids with one motor is correct, not a fault. Feedback layout (sec 7): `D0` status and
+id nibbles; `D1-D2` position, **16-bit** over `+/-PMAX`; `D3 + D4[7:4]` velocity, 12-bit over
+`+/-VMAX`; `D4[3:0] + D5` torque, 12-bit over `+/-TMAX`; `D6`/`D7` driver and motor temperature,
+int8 degrees C.
+
+**Diagnostic.** FC traffic on `0x001`/`0x002`/`0x003` means `MODE = 0` (MIT), not 1. A drive in MIT
+while the FC sends Pos-Vel ignores everything and yields a clean 5 s init timeout with zero
+feedback - the same signature as a bitrate mismatch, which is why step 3 rules the bitrate out
+first.
+
+#### The measurement, and pass/fail
+
+After the enable the FC is **provably silent**, and permanently so after the 5 s disable.
+
+| Trace observation | Conclusion |
+|---|---|
+| Steady frames while the FC sends nothing | **Autonomous.** Measure the interval |
+| One frame after the enable, then silence, then the 520 ms warning | **Per-command only.** The driver needs a keep-alive and step 3f's 40 ms `ATT_FRESH` budget must be re-derived |
+| Frames resume or stop after the 5 s disable | whether reporting survives a disable |
+| Nothing at all | bitrate, Master ID, motor id, mode or wiring - not a protocol answer |
+
+| | Criterion |
+|---|---|
+| **PASS** | The trigger is unambiguously autonomous or per-command, **and** if autonomous the mean interval and jitter are measured over at least 200 frames **from the raw trace** |
+| **PARTIAL** | Feedback seen but the trigger is ambiguous - for example frames only in bursts correlated with FC transmissions |
+| **FAIL** | No feedback, or feedback that does not decode sensibly against PMAX/VMAX/TMAX |
+
+**Expected sequence in the per-command case**, which is a result and not a wiring fault:
+
+```
+t~20ms    one feedback frame, valid = true
+t~520ms   "PNUGimbal: roll feedback lost after 1 frames"   WARNING, no FAULT
+t=5000ms  "PNUGimbal: FAULT (init timeout, no feedback)"
+```
+
+#### Expected `GIMB` content
+
+`I = 0`: `Val = 1`, `FCnt` rising, `Stat = 1` before the disable and `0` after, **`Cmd = NaN`
+throughout** - `note_position_sent()` is called only from `send_motion()`. **A non-NaN `Cmd` means
+something commanded motion and the test is invalid; check `MNT1_TYPE`.** `I = 1` and `I = 2`:
+`Val = 0`, `FCnt = 0`, `Age = 65535`, which is correct for absent motors.
+
+#### What could invalidate the test
+
+- **The INIT window may precede the logger.** The 5 s window can end before the first `GIMB` or
+  `MSG` record exists, which is why the raw trace is primary. If feedback is autonomous, rows
+  appear later anyway and still answer the trigger question. See `GIMBAL-009`.
+- **A scaling mismatch does not fail, it lies.** After the disable, rotate the shaft by hand
+  through a known angle and confirm `GIMB.Pos` tracks it. A consistent ratio error points at PMAX.
+- **The 5 s auto-disable is as unverified as the enable.** Watch the shaft through it.
+
+### Source investigation, 2026-12-07 - the startup STATUSTEXT proves nothing about the motor
+
+Question put to the source: does `PNU_CAN: CAN_D1 Gimbal ready, no PMU` prove that a real
+CubeMars GL60 II KV28 responded after the FC sent ENABLE? **It does not.** Read-only
+investigation, no firmware changed.
+
+#### Where the message comes from
+
+`libraries/AP_PNU_CAN/AP_PNU_CAN.cpp:551`
+
+```
+GCS_SEND_TEXT(MAV_SEVERITY_INFO, "PNU_CAN: CAN_D%u %s ready%s", bus, names,
+              (get_opts() & DEVICE_PMU) ? "" : ", no PMU");
+```
+
+`names` is built from `_backends[i]->name()`, and `AP_PNUGimbal_Backend.h:123` returns the
+compile-time literal `"Gimbal"`. `", no PMU"` is a pure echo of `CAN_D1_PNU_OPTS` bit 0 being
+clear; it is not a statement about any PMU hardware.
+
+```
+AP_PNU_CAN::init()          :345   thread_create() -> _initialized = true   :368
+AP_PNU_CAN::add_backend()   :416   if (!backend->init()) { delete; return false; }
+                            :433   _backends[_num_backends++] = backend;
+AP_PNU_CAN::loop()          :495   if (!_initialized || _can_iface == nullptr) continue;
+                            :501   report_startup();          (before the no-backends check)
+AP_PNU_CAN::report_startup():517   if (_startup_reported) return;
+                            :532   if (GCS_MAVLINK::active_channel_mask() == 0) return;
+                            :551   the message
+```
+
+**The gate at `:532` is the one that matters.** The line is withheld until a GCS is listening,
+with no upper bound. It therefore fires at GCS-connect time and reports a condition established
+at boot. If the GCS attached 40 s after power-up, the line appeared at 40 s and describes a
+`_num_backends` value fixed at ~0 s - long after the mount had already faulted at 5 s.
+
+#### What it does and does not assert
+
+| Claim | Proven | Source |
+|---|---|---|
+| Backend object allocated | **yes** | `add_backend()` deletes and returns false otherwise, `:427` |
+| `init()` validation passed | **yes** | mode, `MSTID`, motor ids 1-15 and distinct, `PMAX`/`VMAX`/`TMAX` positive, mech limits within `PMAX`, `MARG`, `SLEW`, `PVEL`, `HOME`/mode compatibility |
+| A `CANIface` pointer bound, thread running | **yes** | `:495` guard and `_initialized` at `:368` |
+| The CAN bus, transceiver or wiring is good | **no** | `add_interface()` `:329` only checks non-null and `set_event_handle()` |
+| ENABLE transmitted | **no** | `init()` -> `enter_init()` (`AP_PNUGimbal_Backend.cpp:155`) only **queues** `queue_clear_errors()` x3 and `queue_enable(true)` |
+| ENABLE acknowledged | **no** | not represented on this path |
+| Feedback received or validated | **no** | `report_startup()` reads no feedback state |
+
+**It appears identically with every motor disconnected or unpowered**, and with the CAN
+connector removed. In the single-motor configuration it is expected regardless of outcome.
+
+#### Why the other messages do not close the gap either
+
+| Message | Site | Fires when |
+|---|---|---|
+| `PNUGimbal: roll enabled (0x1)` | `AP_PNUGimbal_CubeMars.cpp:539`, severity INFO because `status <= 0x1` at `:537` | A frame passed the Master-ID filter (`:430`), the DLC check (`:438`) and the motor-id nibble match (`:448`), **and** its status differs from the previous one. `prev_status` is `0xFF` whenever `!valid` (`:457`), so the first accepted frame always fires it. Edge-triggered, never repeated |
+| `PNUGimbal: roll feedback lost after N frames` | `AP_PNUGimbal_Backend.cpp:653`, WARNING | `feedback.valid` was true, age >= `AP_PNUGIMBAL_FB_TIMEOUT_MS` (500), `!timeout_reported`. **This message is itself proof that at least one frame was accepted** - `valid` is set only at `AP_PNUGimbal_CubeMars.cpp:461` |
+| `PNUGimbal: INIT -> FAULT (init timeout, no feedback)` | `set_state()` at `AP_PNUGimbal_Backend.cpp:202`, triggered at `:318` | 5000 ms in INIT without `all_axes_enabled()`. **Carries no information about whether any frame arrived**: with one motor it fires either way |
+
+All three fire inside the first 5.1 s, before a USB GCS has normally enumerated, and all three
+are edge-triggered. A correctly addressed, steadily answering motor produces **no further
+STATUSTEXT at all** once its status has been reported. The only repeating messages -
+`report_unclaimed()` (`AP_PNU_CAN.cpp:696`, 10 s) and `report_unmatched_feedback()`
+(`AP_PNUGimbal_CubeMars.cpp:529`, 10 s) - fire only on **mis-addressed** frames. Silence is
+ambiguous between perfect operation and an unplugged connector.
+
+**Conclusion: STATUSTEXT alone cannot prove that one feedback frame arrived after ENABLE.**
+
+#### An instrument that survives a late GCS connection
+
+`@SYS/can0_stats.txt`, read over MAVLink FTP. `AP_Filesystem_Sys.cpp:122` maps it to
+`hal.can[0]->get_stats()`, printed at `AP_HAL_ChibiOS/CANFDIface.cpp:973`. `CAN_P1` is
+`hal.can[0]`. The counters are cumulative since boot and are never reset, so they are readable
+minutes later from any GCS (MAVProxy `ftp get @SYS/can0_stats.txt`; Mission Planner MAVFtp,
+`@SYS`).
+
+| Field | What it settles |
+|---|---|
+| `rx_received` | Non-zero proves the FC's CAN controller received frames. On a bus holding only the FC and one motor, that is the motor |
+| `tx_success` vs `tx_requests` | A CAN frame counts as transmitted only when acknowledged. `tx_success > 0` proves another node ACKed - a live peer at the correct bitrate - even before any feedback exists |
+| `tx_abort` | `AbortOnError` is passed at `AP_PNU_CAN.cpp:636` and honoured at `CANFDIface.cpp:836`. Non-zero with `tx_success == 0` is the signature of no ACKing peer: wrong bitrate, no transceiver, or motor unpowered |
+| `rx_overflow`, `rx_errors`, `num_busoff_err`, `ECR` | bus health |
+| `Std Timings: bitrate=` | confirms the bitrate the controller is actually running, which also answers the open bitrate question in the checklist above |
+
+Limits: these count at the controller, below `handle_frame()`, so they include frames of any id
+and cannot distinguish a wrong Master ID from a right one. `rx_received` minus the total `GIMB`
+`FCnt` is the FC-side loss.
+
+A second, weaker option is to reboot over a **telemetry radio** rather than USB
+(`MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN`): the radio link survives the FC reboot, so the GCS is
+listening from t~0 and the boot STATUSTEXTs are not lost. USB re-enumeration takes seconds and
+will still miss the ~20 ms first-frame message.
+
+#### Correction to step 4 of the checklist above
+
+The bus-off warning given for the FC-only, motor-unpowered CAN test was overstated.
+`AP_PNU_CAN::send_frame()` passes `AP_HAL::CANIface::AbortOnError` (`AP_PNU_CAN.cpp:636`), and
+`CANFDIface.cpp:836` aborts pending transmissions once the error counter is non-zero. The FC
+does not retransmit indefinitely. The ACK-mode guidance for the analyser still stands: without
+an ACKing peer the frames are aborted and the intended sequence will not be seen on the wire.
+
+---
+
+### The commissioning blocker, and a plan to fix it (PROPOSED, NOT IMPLEMENTED)
+
+**Hardware observation (PNU, 2026-12-07, not instrumented):** a powered GL60 II KV28 does not
+appear to transmit CAN feedback on its own when the FC sends nothing.
+
+**Source behaviour, verified:** the FC stops transmitting ~20 ms after boot and stays silent for
+the rest of INIT.
+
+- `enter_init()` (`AP_PNUGimbal_Backend.cpp:155`) queues CLEAR then ENABLE for all three axes.
+- `transmit()` (`AP_PNUGimbal_CubeMars.cpp:261`) sends one universal per axis per tick, clearing
+  the pending bit only on a successful send (`:363`). After tick 2 nothing is pending.
+- The only other transmitter is `send_motion()`, gated at `:280` by
+  `allow_motion() && commanded_valid(axis)`. `allow_motion()` is `RUN || HOMING`
+  (`AP_PNUGimbal_Backend.h:260`) and `commanded_valid()` is `_axis[axis].target_valid`
+  (`:267`), set only by `AP_Mount_PNUGimbal::send_target_angles()`.
+- `all_axes_enabled()` (`AP_PNUGimbal_Backend.cpp:378`) requires **all three** axes valid and
+  `0x1`, so a single-motor rig never leaves INIT and `allow_motion()` is never true.
+
+**Therefore, if the drive is purely command-response, the FC can elicit at most two feedback
+frames per boot, both before any GCS connects, after which `valid` goes false at ~520 ms and
+INIT times out at 5000 ms.** That is the blocker. It is a gap in the FC's INIT behaviour, not a
+wiring fault.
+
+#### Stage A - decide whether a stimulus is actually missing (no firmware change)
+
+Boot with the motor powered and `CAN_D1_PNU_OPTS` bit 1 set, wait past 5 s, connect a GCS, and
+read `@SYS/can0_stats.txt`.
+
+| Reading | Meaning | Next |
+|---|---|---|
+| `tx_success > 0`, `rx_received > 0` | The drive answered CLEAR and/or ENABLE. The drive is command-response and the only gap is that the FC stops asking | Stage B is sufficient |
+| `tx_success > 0`, `rx_received == 0` | A node is ACKing but answering nothing. Either the universal commands do not elicit feedback, or the drive is mis-configured | Stage B first, then Stage C |
+| `tx_success == 0`, `tx_abort > 0` | Nothing is on the bus at this bitrate | Not a firmware problem - bitrate, transceiver, termination, wiring |
+
+**Stage A must be run before any firmware change.** It is free and it decides which probe is
+needed.
+
+#### Stage B - repeat the universal ENABLE during INIT (preferred probe)
+
+The lowest-risk stimulus. It is already sent once, it is idempotent on an enabled drive, and it
+commands no motion under any reading of section 3.
+
+- Payload unchanged: `FF FF FF FF FF FF FF FC`, DLC 8, id `(mode << 8) | motor_id`
+  (`send_universal()`, `AP_PNUGimbal_CubeMars.cpp:334`).
+- Implementation: while `_state == INIT` and probing is selected, re-raise `PENDING_ENABLE`
+  every `AP_PNUGIMBAL_PROBE_DIVISOR` ticks. `transmit()` already gives a pending universal
+  priority over motion (`:269`), so no other path changes.
+- **Unverified:** whether a universal command produces a feedback frame at all. If it does not,
+  Stage B produces nothing and Stage C is required.
+
+#### Stage C - a Pos-Vel hold frame (the operator's proposal)
+
+Frame: command id `(1 << 8) | motor_id`, DLC 8, D0-D3 float32 LE target position, D4-D7 float32
+LE **maximum absolute travel speed `0.0f`**. `encode_pos_vel()`
+(`AP_PNUGimbal_CubeMars.cpp:79`) applies no scaling, so the bytes are the floats.
+
+**Refinement over a fixed 0 rad target.** Send `0.0f` only while no feedback has yet been
+accepted for that axis; from the first accepted frame onward send
+`_axis[axis].feedback.position_rad`. The second and later frames then command the drive to stay
+exactly where it already is, so the commanded motion is zero **even if the drive ignores a zero
+speed limit**. Only the first frame of a boot carries an assumption. This is the same principle
+as `seed_commanded_from_feedback()` (`AP_PNUGimbal_Backend.cpp:626`).
+
+**Precedent, and its limits.** This is exactly the frame the firmware sent on every Pos-Vel
+command before commit `ff6933a9f7` (2026-12-06, within V5.1.31): `AP_Mount_PNUGimbal` sets
+`velocity_rads = 0`, the slew limiter passes it through, and `encode_pos_vel(..., fabsf(0))`
+emitted a zero speed limit. The source comment at `AP_PNUGimbal_CubeMars.cpp:386` calls that
+"a well-formed frame commanding no motion". **That is an assertion in a comment, not a measured
+result.** No hardware has ever confirmed how this drive treats a zero speed limit. The two
+candidate behaviours are "no motion" and "no limit, use the internal default", and they differ
+by the whole travel of the axis.
+
+#### Gating
+
+A new parameter, off by default, honoured in INIT only.
+
+| | |
+|---|---|
+| Name | `CAN_Dn_PNU_PROBE` (16 characters, at the limit; `PNU_PRB` if that is rejected) |
+| Index | **32** - the next free index. Indices 1-31 are in use and must not be renumbered |
+| Default | `0` |
+| Values | `0:Disabled, 1:Repeat enable, 2:Pos-Vel hold` |
+| Honoured | only while `_state == INIT` **and** `hal.util->get_soft_armed()` is false (`AP_PNUGimbal_Backend.cpp:292` already reads this) |
+| Rate | a fixed `AP_PNUGIMBAL_PROBE_DIVISOR` giving roughly 15-20 Hz, not the full ~90 Hz tick. Enough to hold `valid` true against the 500 ms timeout, and it keeps bus load and error accumulation low |
+
+#### What this fix deliberately does not change
+
+- `all_axes_enabled()` still requires three axes. **A single motor still cannot reach RUN**, and
+  INIT still faults at 5000 ms. The probe makes INIT an instrumented, bounded, motion-free
+  observation window; it does not make a one-motor rig flyable.
+- No change to fault handling and no debounce. `GIMBAL-009` stays open and unaffected.
+- No change to transmission in RUN, ALIGN, HOMING, MAINTENANCE or FAULT.
+- Stage 5 Pos-Vel homing is not started and remains gated on `GIMBAL-006`.
+- No parameter index is renumbered and no default is changed.
+
+#### New hazards this fix introduces, and the required mitigations
+
+1. **Motion, if a zero speed limit is not honoured (Stage C only).** Mitigated by the
+   self-limiting target above, and by mandatory bench conditions: motor on a fixture, no
+   payload, shaft free to turn through its full travel without striking anything, supply current
+   limit set low, hand on the supply output switch.
+2. **Bus-off, which today cannot happen.** Today the FC transmits six frames and stops. A
+   repeating probe transmits continuously. CAN acknowledgement is a data-link function performed
+   by **every** node that receives a frame without error, regardless of its own ID filtering, so
+   with one healthy motor on the bus the frames addressed to the two absent motor ids are still
+   ACKed and nothing accumulates. With **no** node present, or a bitrate mismatch, every frame
+   is an ACK error, and although `AbortOnError` cancels the pending transmission the error has
+   already been counted in hardware. **Predicted from the driver and the controller reference,
+   not measured:** a continuous probe into an empty bus reaches error-passive and then bus-off
+   within about a second, where today's six-frame burst stops well short. Required mitigations:
+   stop the probe after a bounded number of consecutive `send_frame()` failures, and read
+   `tx_abort` and `num_busoff_err` from `@SYS/can0_stats.txt` after every probe run.
+3. **The probe left enabled in flight.** Mitigated by the disarmed condition and by INIT-only
+   scope, and `@RebootRequired` is deliberately **not** set so the operator can turn it off
+   without a reboot.
+
+#### What the probe then measures, and how `GIMBAL-001` closes
+
+If the drive is command-response, **the probe rate is the feedback rate** and the original
+question changes shape. What the test then yields:
+
+- `GIMB` `FCnt` delta divided by the number of probe frames sent over the same interval is the
+  **answer ratio** - whether every command is answered or only some.
+- `FCnt` delta over `TimeUS` delta is the average accepted-frame rate, as established in the
+  checklist above.
+- The raw CAN trace remains necessary for the command-to-response latency, for jitter, and for
+  anything lost before `handle_frame()`.
+- `GIMB.Cmd` is no longer NaN during the probe in the Stage C case, because `send_motion()` is
+  not the only caller of `note_position_sent()` any more. **The checklist's "a non-NaN `Cmd`
+  means the test is invalid" rule applies only to the Stage A test**, which changes no firmware.
+
+`GIMBAL-001` closes when the trigger is established as autonomous or per-command with evidence,
+and in the per-command case when the answer ratio and the command-to-response latency are
+measured from a raw trace.
+
+#### Open hardware unknowns this plan does not resolve
+
+- Whether a universal command elicits a feedback frame.
+- How the drive treats a zero speed limit in a Pos-Vel frame.
+- Whether the drive's reported position is absolute or power-on relative, which decides whether
+  a `0.0f` first target is near or far from the shaft's actual position.
+- The continuous torque the drive will apply while holding a Pos-Vel target - `GIMBAL-006`.
 
 ## GIMBAL-002 - homing must be redesigned for Pos-Vel, and its values are unmeasured
 
