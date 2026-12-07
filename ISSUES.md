@@ -2499,8 +2499,16 @@ C2-A SITL run was not a lucky bus - it was the metric reading its own sampling i
 
 Reported as three statustexts per axis plus a summary when the hold window closes, one compact
 line per RUN window, and one **`GHLD`** row per axis per window:
-`TimeUS,I,Ph,TX,RX,El,Gap,Age,Late,Uns,Mov,TxF`. `Mov` is how far the drive drifted from the
-angle it was told to hold.
+`TimeUS,I,Ph,TX,RX,El,Gap,Age,Late,Uns,Mov,TxF`.
+
+**`Mov` IS SAMPLED ONCE, AT THE INSTANT THE WINDOW CLOSES** - `degrees(fb.position_rad -
+_hold_rad[axis])`, signed. It is a **net displacement from the seed**, not a maximum over the
+window, so **an excursion that returns before the window closes does not appear in it**. That
+is a real limit on `GHLD` as a movement record and it is deliberate: the transient evidence
+already exists, per axis, in `GIMB.Pos` at **50 Hz** (measured 48.4 Hz over the 35 s run, 1225
+samples per axis after HOLD entry). The movement test is
+`max |GIMB.Pos - GIMB.Pos at HOLD entry|` over that series; `Mov` is the summary beside it, not
+a substitute for it.
 
 **None of this is an `ATT_FRESH` result, and none of it is a wire measurement. The firmware
 says so on the GCS:** `C2 rates are FC-side, not wire or ATT_FRESH`. ICD 14.7's 40 ms budget is
@@ -2604,26 +2612,68 @@ measurement. `PMU-004` is the precedent for that mattering.
 Text 1 747 400, data 4 652, BSS 142 164. **3 128 bytes of flash for a feature that is off by
 default.** SITL built and all 45 unit tests pass on the same tree.
 
-#### A8. The hardware commissioning procedure for C2-A
+#### A8. The hardware bench checklist for C2-A
 
-**Preconditions.** The hardened C1 passing on the same hardware in the same session; **no
-payload and no coupled mechanical load**; `GIMBAL-006`'s continuous current limit configured and
-verified in the vendor utility; an emergency power disconnect within reach and **tested before
-the FC is powered**; aircraft disarmed, propellers removed.
+**What this test can establish and what it cannot.** Everything in the "verified in software"
+column below has been exercised in SITL against a fake drive and in unit tests; the test is
+confirming it survives contact with real drives. Everything in the "unverified" column is a
+property of the motors and the mechanics that **no amount of SITL can reach**, and the first
+run does not close any of it.
+
+| Verified in software, confirm it holds on hardware | Unverified, and this run does not settle it |
+|---|---|
+| The INIT sequence and three-axis verification | **Holding torque magnitude under gravity** - unmeasured, `GIMBAL-006` |
+| The seed is a measurement under 20 ms old | **What the drive does on loss of the command stream** - whether it holds indefinitely or times out is not established |
+| The hold target equals the measured angle, unclamped | **The relation between the encoder zero and the mechanical centre** - `GIMBAL-007` |
+| Mount targets refused for the whole session | **Command-to-answer latency on the wire** - `Gap` is an FC-side figure, `C2-E` |
+| No position step across `HOLD -> RUN` | **Whether the vendor Overcurrent setting bounds continuous current or torque at all** |
+| Every abort path reaches FAULT and DISABLE | **The mechanical end-stop behaviour of an unbalanced axis** |
+
+**Preconditions.**
+
+- The hardened C1 passing on the same hardware in the same session.
+- **No payload and no coupled mechanical load.**
+- **Every axis mechanically supported.** `DISABLE` goes out on every fault path and removes
+  holding torque outright, so an unbalanced axis falls to its rest position the moment the
+  hold faults. That is the normal ending of every abort, not a malfunction.
+- An emergency power disconnect within reach and **tested before the FC is powered**.
+- Aircraft disarmed, propellers removed.
+- **`PNU_MODE = 1`, Pos-Vel.** C2-A is written for it and every figure in A7 comes from it.
+  Nothing refuses MIT, and MIT is not dangerous here - the hold frame would carry `kp = 0` and
+  `kd = 0`, which commands no stiffness and no damping, so it would command *less* than the
+  Pos-Vel hold rather than more - but it would not be a hold, and the stage's premise would not
+  apply. Confirm the mode before step 4.
+- `GIMBAL-006` **remains OPEN.** Set the vendor utility's Overcurrent value conservatively if
+  there is one, but **it has not been established what that setting actually bounds** - peak
+  against continuous, current against torque, or how it behaves in a sustained hold. Do not
+  treat it as a verified continuous current or torque limiter, and do not let it substitute
+  for the mechanical support above.
 
 | Step | What |
 |---|---|
 | 1 | Boot with `GCMI = 1`, `GRUN = 0`, `GDLY = 12000`. Confirm all three axes VERIFIED, and **record the three reported angles** |
-| 2 | Set `MRLL`/`MPIT`/`MYAW` **wide enough to contain those angles**, so the warning in step 5 does not fire for a configuration that is merely untidy |
-| 3 | `PVEL = 5 deg/s`, `SLEW = 5 deg/s`. These bound nothing C2-A does, and they are what C2-B will inherit |
-| 4 | Reboot with `GCMI = 0`, `GRUN = 1`, `GDLY = 12000`. Watch the GCS, not the mount |
-| 5 | Expect: three `C2 ... VERIFIED` lines, `INIT -> ALIGN`, `ALIGN -> HOLD`, the hold line with the three measured angles, six rate lines, `HOLD -> RUN` |
-| 6 | **Watch the shaft through the whole window.** `moved` should read 0.00 on every axis. Any visible motion is an abort |
-| 7 | Record `@SYS/can0_stats.txt`, the `GHLD` rows and the `GIMB` records. Compare the worst gap and missed count against the SITL figures above |
-| 8 | Power down. **`GRUN` must not be left set**, and a C2-A session cannot fly: the mount reports unhealthy and arming faults it |
+| 2 | **Leave `MRLL`/`MPIT`/`MYAW` alone.** They are not a precondition for C2-A and widening them to swallow the measured angles would be worse than the warning: the encoder zero is **not** calibrated against the mechanical centre, so a clamp widened to fit an uncalibrated reading is a looser limit around an unknown origin. C2-A holds an out-of-clamp seed by design - see A4 - and the warning in step 5 is the correct outcome, not a configuration error to tidy away. `GIMBAL-007` closes this, not this test |
+| 3 | `PVEL = 5 deg/s`, `SLEW = 5 deg/s`. See the note below on what each one does here |
+| 4 | Reboot with `GCMI = 0`, `GRUN = 1`, `GDLY = 12000`. One person on the GCS, **one person watching the mount with a hand on the power disconnect** |
+| 5 | Expect: three `C2 ... VERIFIED` lines, `INIT -> ALIGN`, `ALIGN -> HOLD`, the hold line with the three measured angles, **the out-of-clamp warning for any axis outside its limit**, three lines per axis, `HOLD -> RUN` |
+| 6 | **Watch the shaft through the whole hold window.** Any visible motion is an abort |
+| 7 | Let RUN continue **at least 30 s** so four or five RUN windows are recorded, then power down from a deliberate disconnect rather than a fault |
+| 8 | Record `@SYS/can0_stats.txt`, the `GHLD` rows and the `GIMB` records |
+| 9 | **The movement result is `max abs(GIMB.Pos - GIMB.Pos at HOLD entry)` per axis**, not `GHLD.Mov`. `Mov` is sampled once when the window closes and an excursion that returns is invisible to it; `GIMB.Pos` is per axis at 50 Hz and carries the transients. A5 has the detail |
+| 10 | **`GRUN` must not be left set.** A C2-A session cannot fly: the mount reports unhealthy and arming faults it |
+
+**What `PVEL` and `SLEW` actually do on this path.**
+
+| | Effect on C2-A |
+|---|---|
+| `PNU_PVEL` | **Directly on the wire.** It is the speed-limit field of every hold frame, `encode_pos_vel(target.position_rad, _posvel_speed_rads, ...)`, and it is the only non-zero speed limit C2-A ever sends. It bounds the reference slew, **not the effort** - it is not a torque limit and must not be read as one |
+| `PNU_SLEW` | **No effect, by construction.** `advance_commanded()` runs only in RUN, and there `target` already equals `commanded`, so the error is zero and the step is zero whatever the rate. It does not run in HOLD at all. `SLEW > 0` is required so the parameter set signed off on this bench is the one C2-B inherits |
+| 5 deg/s for both | `PVEL` below `SLEW` makes the motor the binding limit and `protocol_init()` warns about it; equal values avoid that while keeping both small. Neither number is tuned - they are the smallest sensible pair, and C2-B is where they start mattering |
 
 **Abort immediately on:** any shaft movement, any status but `0x1`, any non-zero CAN TX failure
-count, or any axis that fails to verify.
+count, or any axis that fails to verify. **Disconnect power rather than waiting for the
+firmware to fault** if the mount moves - the firmware's own abort ends in `DISABLE`, which
+drops an unbalanced axis.
 
 **On `Gap`, read it, do not gate on it yet.** The 100 ms criterion written here before the
 measurement was corrected was a threshold against a metric that under-reported, so it is
