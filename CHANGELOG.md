@@ -21,6 +21,56 @@ A feature exercised only in SITL is **not** hardware-verified. Entries say so ex
 
 ---
 
+## Verification, 2026-12-07 - D1, D2 and D3 pass on hardware (no version bump)
+
+**No code changed in this entry.** It records the bench result for the C1 hardening committed
+immediately below, and a stage C2 architecture review that is **not implemented**.
+`PNU_OFP V5.1.31` is unchanged.
+
+**Bench** - the *hardened C1 run*, three GL60 II drives, `GDLY = 12000`, disarmed:
+
+| Axis | Motor id | Verdict | Status | Probes / answers | Worst gap | Window |
+|---|---|---|---|---|---|---|
+| roll | 3 | **VERIFIED** | `0x1` | 6 / 6 | 102 ms | 500-502 ms |
+| pitch | 2 | **VERIFIED** | `0x1` | 6 / 6 | 93 ms | 500-502 ms |
+| yaw | 1 | **VERIFIED** | `0x1` | 6 / 6 | 93 ms | 500-502 ms |
+
+`C1 COMPLETE (all axes verified)`, `COMMISSION -> FAULT`, zero-set lockout announced, expected
+feedback-stop messages after shutdown. No Zero Setting, no RUN. **All three fixes confirmed on
+hardware.**
+
+**The worst-gap figures are the first real measurement of how reliably these drives answer.**
+Two of three came in below the 100 ms probe period, which is only possible if the reply beat
+the following probe - no probe was missed on any axis. **It does not measure latency**: a
+100 ms probe period cannot resolve anything finer than itself, and says nothing about a 10 ms
+command period.
+
+**`GIMBAL-001` stays OPEN.** Verified: initial detection, cold-start reproducibility, sustained
+verification. Not verified: normal RUN communication at the control rate, and SAR ICD 14.7's
+40 ms `ATT_FRESH` budget. Not implemented: stage C2, and stage 5 Pos-Vel homing.
+
+**A stage C2 architecture review is recorded, and it corrects the previous one.** The earlier
+review said the seeded position is the first transmitted frame. It is not: `transmit()` gates
+on `commanded_valid()`, which only `set_target()` sets, so **nothing is transmitted until the
+mount's first target arrives at 50 Hz** and the seed survives only as the slew limiter's
+starting point. That is safer than claimed - but `CAN_Dn_PNU_SLEW = 0` disables the limiter
+entirely and would make the first frame a step, and the clamp still sets a destination the
+shaft is not at while unhomed.
+
+The review also covers: hoisting C1's detect-then-verify machinery into a helper shared with
+INIT, so the path that flies is held to the same standard D1 imposed on the bench; 50 Hz
+against 100 Hz, where bus load is 3.3 % against 6.7 % and **100 Hz is recommended for
+`ATT_FRESH` margin, not for rate** - at 50 Hz one late tick exhausts half the budget, and
+`PMU-004` is precedent for that happening silently; a listen-only CAN analyser as the right
+instrument for latency, gaps and losses, with an FC-side fallback; and a staged first no-load
+motion test. **Nothing in it is implemented.**
+
+`GIMBAL-006` remains an open safety prerequisite for any loaded motion, no automatic Zero
+Setting, and no Pos-Vel contact-based homing - `homing_supported()` still refuses any mode but
+MIT.
+
+---
+
 ## Firmware, 2026-12-07 - C1 verifies sustained feedback, not one frame (no version bump)
 
 **`GIMBAL-001` stage C1 hardening: D1, D2 and D3. `GCMI` is still OFF by default and still has

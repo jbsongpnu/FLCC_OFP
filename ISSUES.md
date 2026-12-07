@@ -30,7 +30,7 @@ Current status and plan are in `README.md`; the version-by-version record is in 
 
 | | |
 |---|---|
-| **Status** | OPEN. **Blocks step 3f**, and therefore 3g. Status by part: C1 initial communication detection **HARDWARE VERIFIED**; cold-start reproducibility **HARDWARE VERIFIED for the 2026-12-07 test**; sustained feedback communication **NOT YET VERIFIED on hardware** - implemented and SITL-tested 2026-12-07, never measured on a drive; stage C2 RUN operation **NOT IMPLEMENTED**; stage 5 Pos-Vel homing **NOT IMPLEMENTED**. The feedback RATE remains unmeasured and is what blocks 3f. Automatic Zero Setting remains prohibited |
+| **Status** | OPEN. **Blocks step 3f**, and therefore 3g. Status by part: C1 initial communication detection **HARDWARE VERIFIED**; cold-start reproducibility **HARDWARE VERIFIED**; C1 sustained communication verification **HARDWARE VERIFIED** - three axes, 6/6 answered probes, worst gap 93-102 ms; normal RUN communication at the control rate **NOT VERIFIED**; SAR ICD 14.7 40 ms `ATT_FRESH` **NOT VERIFIED**; stage C2 RUN operation **NOT IMPLEMENTED**; stage 5 Pos-Vel homing **NOT IMPLEMENTED**. The RUN feedback rate is what still blocks 3f. Automatic Zero Setting remains prohibited |
 | **Component** | `libraries/AP_PNUGimbal/AP_PNUGimbal_Backend.cpp`, `AP_PNUGimbal_CubeMars.{h,cpp}` |
 | **Versions** | present since 5.1.13; exposed by the fake gimbal 2026-10-30; stage B instrumentation, stage C1 commissioning and the C1 hardening (D1-D3) all added 2026-12-07 within V5.1.31 |
 | **Related** | `SAR-001`, `GIMBAL-004`, `GIMBAL-006` (bench evidence capture), `GIMBAL-009` (log coverage), `CHANGELOG.md` V5.1.23 |
@@ -1561,6 +1561,11 @@ it will not be acceptable for C2's motion tests, which will want to be repeatabl
 
 ### Stage C2 design review, 2026-12-07 - PROPOSED. Nothing below is implemented
 
+> **REFINED by *Stage C2 architecture review* at the end of this issue.** `C2-A` there corrects
+> this section's claim that the seeded position is the first transmitted frame - it is not, and
+> the correction changes what the first-motion guards have to do. Where the two differ, the
+> later section is correct.
+
 C2 is the step that lets a drive which has answered a probe go on to `ALIGN` and `RUN`. It is
 the step at which **a real CubeMars motor moves under FC command for the first time**, so the
 review below is deliberately more conservative than C1's.
@@ -1999,6 +2004,347 @@ reliably these drives answer, and it is the number that matters for C2. Capture
 
 **A one-motor bench still ends FAILED**, with the one motor `VERIFIED` and the next axis
 `FAILED - no feedback`. That is the correct result; read the per-axis lines.
+### Stage C1 sustained verification, 2026-12-07 - HARDWARE VERIFIED
+
+**VERIFIED BENCH OBSERVATION.** Three GL60 II drives, hardened C1 firmware, `GDLY = 12000`,
+disarmed. This is the *hardened C1 run*, the fourth bench run of the day.
+
+| Axis | Motor id | Verdict | Status | Probes / answers | Worst gap | Window |
+|---|---|---|---|---|---|---|
+| roll | 3 | **VERIFIED** | `0x1` | 6 / 6 | **102 ms** | 500-502 ms |
+| pitch | 2 | **VERIFIED** | `0x1` | 6 / 6 | **93 ms** | 500-502 ms |
+| yaw | 1 | **VERIFIED** | `0x1` | 6 / 6 | **93 ms** | 500-502 ms |
+
+`C1 COMPLETE (all axes verified)`, `COMMISSION -> FAULT`, the zero-set lockout announced, and
+the expected feedback-stop messages after shutdown. No Zero Setting, no RUN.
+
+**D1, D2 and D3 are all confirmed on hardware.** Six answered probes per axis over a 500 ms
+window replaces the single frame the earlier runs accepted; the zero lockout fired; and the
+post-shutdown silence was reported as expected rather than as a warning.
+
+**The worst-gap figures are the first real measurement of how reliably these drives answer.**
+
+| | Worst gap | Probe period | Read as |
+|---|---|---|---|
+| SITL, fake gimbal | 101-103 ms | 100 ms | the fake answers within the tick it is asked |
+| **Hardware, three GL60 II** | **93-102 ms** | 100 ms | **every probe was answered before the next one went out** |
+
+Two of the three axes came in *below* the probe period, which is only possible if the answer
+arrived in less than a period - the gap is measured between arrivals, so 93 ms means the
+drive's reply beat the following probe by 7 ms. **No probe was missed on any axis.**
+
+**What this does NOT establish, and the limit is the instrument, not the drive.** A 100 ms
+probe period cannot resolve a command-to-answer latency finer than itself. These numbers say
+the drive answers *within* a period; they do not say whether that is 1 ms or 90 ms, and they
+say nothing at all about behaviour at a 10 ms command period. Measuring that needs a different
+instrument - see `C2-E` below.
+
+**`GIMBAL-001` stays OPEN.** Status by part:
+
+| Part | Status |
+|---|---|
+| C1 initial communication detection | **HARDWARE VERIFIED** |
+| Cold-start reproducibility | **HARDWARE VERIFIED** |
+| C1 sustained communication verification | **HARDWARE VERIFIED** - this run |
+| Normal RUN communication at the control rate | **NOT VERIFIED** - blocks step 3f |
+| SAR ICD 14.7 40 ms `ATT_FRESH` freshness | **NOT VERIFIED** |
+| Stage C2 RUN operation | **NOT IMPLEMENTED** |
+| Stage 5 Pos-Vel homing | **NOT IMPLEMENTED** |
+
+### Stage C2 architecture review, 2026-12-07 - PROPOSED. Nothing below is implemented
+
+This refines the earlier *Stage C2 design review* against a second reading of the source. Where
+the two differ, **this section is correct** and the difference is called out.
+
+#### C2-A. CORRECTION - the seeded position is never transmitted
+
+The earlier review said that on reaching RUN "the very first Pos-Vel frame carries the full
+configured speed limit" and treated the seeded position as the first command. **That is wrong.**
+
+`AP_PNUGimbal_CubeMars::transmit()` gates every motion frame on
+`allow_motion() && commanded_valid(axis)`, and `commanded_valid()` is `_axis[axis].target_valid`
+- which **only `set_target()` ever sets true**, and which `set_state(FAULT)` and
+`enter_commission()` set false. `seed_commanded_from_feedback()` writes `state.commanded` and
+does **not** touch `target_valid`.
+
+So the real sequence on entering RUN is:
+
+1. `set_state(ALIGN)` calls `seed_commanded_from_feedback()`: `commanded.position_rad` becomes
+   the measured motor angle on each axis. `target_valid` is still false.
+2. ALIGN is a one-shot; the next tick is RUN.
+3. **Nothing is transmitted.** `commanded_valid()` is false, so `transmit()` skips every axis,
+   and `advance_commanded()` skips every axis for the same reason.
+4. `AP_Mount_PNUGimbal::update()` runs at **50 Hz** (`Copter.cpp:237`) and calls `set_target()`
+   on all three axes. That is the first moment `target_valid` becomes true.
+5. From the next driver tick, `advance_commanded()` ramps `commanded` from the **seed** toward
+   the mount target at `CAN_Dn_PNU_SLEW`, and `transmit()` sends that ramped value at 100 Hz.
+
+**The seed is the starting point of the ramp, not a command.** That is better than the earlier
+review claimed, and it makes the slew limiter - not the seed - the thing that bounds the first
+motion.
+
+**Two consequences that are still real:**
+
+- **`CAN_Dn_PNU_SLEW = 0` disables the limit entirely.** `advance_commanded()` then assigns
+  `state.commanded = state.target` whole, and the first transmitted frame is the full mount
+  target as a step from the measured angle, at `PNU_PVEL` deg/s. The parameter documents `0` as
+  "disables the limit"; for C2 it must be refused, or RUN must refuse to start with it.
+- **The ramp still ends where the clamp puts it.** `set_target()` applies
+  `mount_to_motor(target, dir, offset, mech)` = `offset + dir * clamp(mount, -mech, +mech)`
+  with `offset = 0` while unhomed. The cold-start angles were roll -31.1, pitch +17.1, yaw
+  +35.4 deg against default clamps of 30/30/20, so the ramp's destination is **outside the
+  shaft's present position by 1.1 deg on roll and 15.3 deg on yaw** no matter what the mount
+  asks for. The motion is slew-limited, not absent.
+
+#### C2-B. The first RUN command, point by point
+
+| Question | Answer, from the source |
+|---|---|
+| How does measured feedback seed the commanded position? | `seed_commanded_from_feedback()` zeroes the target struct and copies `feedback.position_rad` into `commanded.position_rad` **when `feedback.valid`**. `kp`, `kd` and `torque_nm` stay zero, which in MIT mode is genuinely torque-free |
+| Can a Mount target replace the seeded target? | **Yes, completely** - and it is the only thing that can make the driver transmit at all. The seed survives only as `held_angle` in the first `advance_commanded()` call |
+| How is a non-zero Velocity Limit first introduced? | `send_motion()` encodes `_posvel_speed_rads` from `CAN_Dn_PNU_PVEL` (default 60 deg/s) on **every** Pos-Vel frame. There is no ramp; `protocol_init()` refuses to start if it is not positive. The first frame therefore carries the full configured limit |
+| Can the mechanical clamp cause an initial position step? | **Not a step** - the slew limiter is between the clamp and the wire - but it does set a destination the shaft is not at. With `SLEW = 0` it *is* a step |
+| How do offsets and origin validity interact? | `offset` is `_mid_offset_rad[axis]` when `_mid_offset_valid[axis]`, else **0**. `invalidate_origin()` clears both the offsets and `_homed_this_boot` together, and `set_state(FAULT)` calls it alongside the all-axis disable. While invalid the clamp is centred on the encoder zero, and the firmware says so every boot: `position UNCALIBRATED, stops not protected` |
+
+**The first-tick slew step is bounded either way.** `advance_commanded()` runs **only in RUN**,
+so on the first entry of a boot `_slew_last_valid` is false and the call uses
+`AP_PNUGIMBAL_SLEW_DT_NOM_US` (10 ms) - a first step of 0.45 deg at the default 45 deg/s -
+rather than an interval measured from whenever the driver last happened to call it. On a
+**second** entry to RUN the stamp is stale, but `dt_us` is clamped to
+`AP_PNUGIMBAL_SLEW_DT_MAX_US` (50 ms), so the worst first step is 2.25 deg. That second entry
+is not reachable today - `request_clear_errors()` has no caller (`GIMBAL-008`) - and C2 must not
+make it reachable without re-stamping the slew clock on entry. `PNUCAN-001` is why this
+interval is measured rather than assumed.
+
+**Proposed for C2, in priority order:**
+
+1. **Ramp `_posvel_speed_rads`** from a small value to `PNU_PVEL` over a defined interval after
+   RUN is entered. Local to `send_motion()`, and it is the only thing that bounds the drive's
+   own travel rate.
+2. **Refuse RUN with `SLEW = 0`**, or clamp it to a safe maximum while unhomed.
+3. **Require a fresh seed.** `feedback.valid` means "newer than 500 ms". Require an age below
+   `AP_PNUGIMBAL_SLEW_DT_NOM_US * 2` (20 ms) at the ALIGN instant, and fault rather than seed
+   stale. A 490 ms old seed on a shaft that has been moved by hand is a step command.
+4. **Refuse RUN when the measured angle is outside `+-mech`**, or require the operator to widen
+   the clamp or calibrate the origin. Walking the payload into the permitted interval silently
+   is what the code does today and is the worst of the three options.
+
+#### C2-C. INIT to ALIGN to RUN, using the probe that works
+
+**The structural problem is unchanged.** `all_axes_enabled()` needs valid, enabled feedback on
+all three axes; `allow_motion()` is `RUN || HOMING`; so INIT transmits no motion frame and, on a
+drive that answers only what it is asked, can never be satisfied. That is `GIMBAL-001`.
+
+**Shape A is still recommended** - the probe moves into INIT, and `COMMISSION` keeps its
+property of having no exit to RUN. Shape B (a `COMMISSION -> ALIGN` edge) deletes the one thing
+that makes C1 safe to leave enabled on a bench.
+
+**What the hardened C1 adds to that recommendation.** D1 exists because one answered frame is
+not evidence of a link. **The same argument applies with more force to the path that flies**:
+if INIT advanced on the first answered probe, `all_axes_enabled()` would be satisfied by exactly
+the evidence D1 was written to reject, and the next transition is commanded motion.
+
+So the proposal is to **hoist C1's detect-then-verify machinery into a shared helper** used by
+both `COMMISSION` and `INIT`, rather than writing a second, weaker version of it:
+
+| | `COMMISSION` (C1, shipped) | `INIT` (C2, proposed) |
+|---|---|---|
+| Entry | `GCMI = 1` | `GRUN = 1`, proposed index 35, default 0 |
+| Per-axis sequence | CLEAR, ENABLE, probes at 100 ms | identical |
+| Detection | `comm_judge()` | identical |
+| Verification | `comm_verify_judge()`, 5 answers / 500 ms / 250 ms worst gap | identical |
+| On all axes VERIFIED | `comm_finish(true)` -> FAULT | **fall through to the existing `all_axes_enabled()` branch** |
+| On any failure | FAULT, all-axis disable | FAULT, all-axis disable - unchanged |
+| Budget | `AP_PNUGIMBAL_COMM_TOTAL_MS`, 5100 ms | **`AP_PNUGIMBAL_INIT_TIMEOUT_MS`, 5000 ms, unchanged** |
+
+**The INIT timeout accommodates it.** Detection is sequential at up to 1000 ms per axis but
+verification runs concurrently, so a healthy three-axis run measured 630 ms in SITL and the
+bench run completed its windows in 500-502 ms. The worst realistic case - three axes each
+taking most of their detection budget - is about 3500 ms, inside 5000 ms. A pathological case
+is not: that is what the existing timeout is for, and it still ends in FAULT.
+
+**Non-negotiable under shape A**, and all of these are existing behaviour that C2 must leave
+alone: the probe keeps carrying a **zero** speed limit; `all_axes_enabled()` is not weakened;
+the `armed and not homed` refusal, the `PNU_HOME` handling and the `position UNCALIBRATED`
+warnings stay; `GIMBAL-009`'s RUN status fault stays; and `GRUN` defaults to **0**, as `GDLY`,
+`GPRB` and `GCMI` all do.
+
+#### C2-D. Feedback rate - 50 Hz against 100 Hz
+
+**In RUN the command stream is the stimulus; no probe is needed.**
+`AP_PNUGIMBAL_CUBEMARS_CMD_DIVISOR` is 1 and `AP_PNU_CAN_LOOP_HZ` is 100, so RUN already sends
+one motion frame per axis per driver tick. Note that this is **not** the rate `set_target()`
+arrives at - `AP_Mount::update()` is a 50 Hz scheduler task - because `send_motion()` transmits
+`commanded()` every tick whether or not it changed.
+
+**Bus utilisation is not the constraint.** A standard 11-bit data frame with 8 data bytes is
+108 bits plus 3 bits of intermission, and bit stuffing can add up to about 24 more. At
+1 Mbit/s:
+
+| Command rate | Frames/s (3 axes, command + 1:1 feedback) | Bus, nominal | Bus, worst-case stuffing |
+|---|---|---|---|
+| **50 Hz** | 300 | **3.3 %** | 4.1 % |
+| **100 Hz** | 600 | **6.7 %** | 8.1 % |
+
+Either fits comfortably alongside the PMU and the SAR on a 1 Mbit/s bus. **The drive's own
+processing, and the FC's scheduling, are the real constraints.**
+
+**Against ICD 14.7's 40 ms `ATT_FRESH` budget** - which is **off today**, because
+`AP_PNUSAR_SCHK_ATT_AGE` is excluded from `AP_PNUSAR_SCHK_ICD` and `0x404` carries ICD 16.4's
+unavailable sentinels rather than a measured attitude (`SAR-001`):
+
+| | Nominal period | Margin inside 40 ms | Ticks lost before the budget is blown |
+|---|---|---|---|
+| 50 Hz | 20 ms | 20 ms for decode, snapshot and transport | **1** |
+| 100 Hz | 10 ms | 30 ms | **3** |
+
+**100 Hz is recommended, and the reason is margin rather than rate.** Both clear the 25 Hz the
+budget implies, but on a command-response drive the feedback rate is a property of the **FC's**
+command loop: any scheduler stall becomes an attitude-freshness failure directly. `PMU-004`
+recorded that loop running at about 81 Hz rather than 100 Hz before 5.1.26, with no symptom
+other than a realised slew limit 0.70-0.72 of the parameter. At 50 Hz a single late tick
+exhausts half the budget.
+
+**Keeping 100 Hz costs nothing that has been measured**, and the one number that would change
+that - the drive's command-to-answer latency at a 10 ms period - is exactly what `C2-E`
+proposes to measure before C2 ships.
+
+#### C2-E. Measuring command-to-feedback delay, gaps and losses
+
+**C1's worst-gap figure cannot answer this.** It is measured between feedback arrivals at a
+100 ms probe period, so it resolves nothing finer than a period and says nothing about a 10 ms
+one. Three quantities are needed, per axis:
+
+| Quantity | Why |
+|---|---|
+| **Command-to-answer latency**, distribution not mean | the `ATT_FRESH` budget is end to end; a 30 ms mean with a 60 ms tail fails it |
+| **Inter-arrival gap**, worst and histogram | what `GIMBAL-009`'s 500 ms fault and any future shortening of it must be set against |
+| **Unanswered commands**, as a fraction | distinguishes "the drive is slow" from "the drive drops frames" |
+
+**Preferred instrument: a CAN analyser, listen-only, no firmware change.** It timestamps both
+directions on the wire, needs no FC changes, and is the only method that is not measuring the
+FC's own scheduling as well as the drive's response. It would also settle the open stage B / C1
+question of which command causes the first feedback frame.
+
+**If an analyser is not available**, the FC-side alternative is small and belongs in C2 rather
+than in C1:
+
+- stamp `AP_HAL::micros()` into `_last_cmd_us[axis]` at the end of `send_motion()`;
+- in `handle_frame()`, compute `micros() - _last_cmd_us[axis]` as the latency for that axis,
+  and `now - feedback.last_update_ms` as the inter-arrival gap;
+- count commands sent since the last answer, per axis, as the loss measure;
+- log all three in `GIMB` or a dedicated record, at the existing `AP_PNUGIMBAL_LOG_DIVISOR`
+  rate of 50 Hz.
+
+**Two caveats that must be in the code if this is written.** `send_motion()` runs on the driver
+thread and `handle_frame()` on the CAN RX thread, so `_last_cmd_us[axis]` is written by one and
+read by the other - a word-aligned `uint32_t`, benign on this target, but it must say so. And
+the latency it yields is **command-to-decode**, which includes the FC's own RX scheduling; only
+the analyser measures the wire.
+
+#### C2-F. C1 stays a commissioning path, and keeps its protections
+
+C2 adds a second, separate parameter. **Nothing about `GCMI` changes**: `COMMISSION` keeps no
+exit to ALIGN or RUN, commands nothing, latches no origin, terminates on `get_soft_armed()`
+before anything else runs, ends in FAULT through the all-axis disable, and locks zero-setting
+out of that FAULT. A failed C2 is then diagnosed by rebooting with `GCMI = 1`, which is the
+reason for keeping the two apart rather than merging them.
+
+#### C2-G. Mechanical and torque safety
+
+**`GIMBAL-006` remains an open safety prerequisite for any loaded or mechanically constrained
+motion, and C2 does not change it.** No verified continuous output torque limit exists for these
+drives. `PNU_PVEL` bounds travel **rate**, not effort; bench observation `V3` is that
+`Pos-Vel(0, 0)` already generates resisting holding torque of unmeasured magnitude.
+
+Three further constraints, none of which C2 may relax:
+
+- **No automatic Zero Setting**, in any state, and the C1 FAULT lockout stays. The two bench
+  runs agreed to within 0.1 deg across a motor power cycle, which is supporting evidence that
+  the reference persists.
+- **No Pos-Vel contact-based homing.** `homing_supported()` refuses any mode but MIT, because
+  MIT is the only mode in which the **host** bounds the torque pushed into a hard stop. Stage 5
+  homing is unchanged and remains unavailable on these Pos-Vel drives; `GIMBAL-002` owns that.
+- **The origin must come from a measurement**, not from C2. One physical measurement per axis -
+  payload at a known attitude, reported motor angle recorded - yields `offset` directly, and
+  where it lives is a `GIMBAL-007` decision.
+
+#### C2-H. SITL test matrix
+
+| # | Test | Expected |
+|---|---|---|
+| 1 | `GRUN = 0` default | behaviour identical to today; INIT still times out on a command-response drive |
+| 2 | `GRUN = 1`, three healthy axes | INIT probes, all three VERIFY, `INIT -> ALIGN -> RUN` |
+| 3 | `GRUN = 1`, one axis answers once then dies | INIT **does not** advance; FAULT at the verification failure, not at the timeout |
+| 4 | `GRUN = 1`, one axis never answers | bounded failure, then the 5000 ms INIT timeout, FAULT |
+| 5 | `GRUN = 1` and `GCMI = 1` together | `GCMI` wins; `COMMISSION` still has no exit to RUN |
+| 6 | First RUN tick | **no frame transmitted** until the mount's first `set_target()` |
+| 7 | First transmitted frame | position = seed + one slew step toward the clamped target; speed limit = the ramp's starting value, not `PNU_PVEL` |
+| 8 | Speed-limit ramp | reaches `PNU_PVEL` over the defined interval and not before |
+| 9 | `SLEW = 0` | RUN refused, or the limit clamped - never a step |
+| 10 | Stale seed | feedback aged past the freshness bound at ALIGN: re-seed or fault, never seed stale |
+| 11 | Measured angle outside `+-mech` | refused, with the axis and both numbers in the message |
+| 12 | Feedback lost in RUN | `GIMBAL-009` unchanged: fault on `!valid` and on any non-enabled status, every tick |
+| 13 | Command/answer instrumentation | latency, gap and loss recorded per axis at 50 Hz |
+| 14 | 50 Hz against 100 Hz command rate | feedback follows the command rate 1:1 against the fake |
+| 15 | Armed entry to RUN | `armed and not homed` refusal unchanged |
+| 16 | Existing C1 matrix | all twelve cases unchanged |
+| 17 | Normal operation with autonomous feedback | `--fb-mode periodic` still reaches RUN exactly as today |
+
+#### C2-I. First no-load motor motion test
+
+**Preconditions, all of them.** Motor only, **no payload and no coupled mechanical load**; the
+drive's continuous output current limit configured and verified in the vendor utility
+(`GIMBAL-006`); an emergency power disconnect within reach and **tested before the FC is
+powered**; aircraft disarmed, propellers removed; and the hardened C1 passing on the same
+hardware in the same session.
+
+| Step | What | Abort if |
+|---|---|---|
+| 1 | `PNU_PVEL` to a few deg/s, `SLEW` to match, `MNT1_*_MIN/MAX` clamped to a couple of degrees either side of the measured angle, `MRLL`/`MPIT`/`MYAW` widened to contain it | - |
+| 2 | One axis only. Reach RUN and confirm the first frames command the measured position | any motion at all |
+| 3 | Hold at least ten seconds. Record latency, gap and loss per `C2-E` | any status but `0x1`, any gap over 100 ms |
+| 4 | Command **1 degree**. Confirm direction matches `DRLL`/`DPIT`/`DYAW` and the reported angle tracks | wrong direction, overshoot, or an angle that does not follow |
+| 5 | Increase the step and the speed limit in stages, holding and recording at each | torque or current near the configured limit, oscillation, any status change |
+| 6 | Repeat per axis, and only then with more than one axis live | - |
+
+Record `@SYS/can0_stats.txt`, the `GIMB` records, commanded against reported angle, and the
+drive's own current if the utility can show it live. **Stop at the first surprise** - the value
+of this sequence is entirely in stopping early.
+
+#### C2-J. Source files and functions C2 touches
+
+| File | Function | Change |
+|---|---|---|
+| `AP_PNU_CAN.{h,cpp}` | parameter table | `GRUN`, proposed index 35, `AP_Int8`, default 0, `@RebootRequired`, plus an accessor |
+| `AP_PNUGimbal_Backend.h` | constants, members | the ramp interval and its starting speed; the seed freshness bound; `_last_cmd_us[]` |
+| `AP_PNUGimbal_Backend.cpp` | `run_state_machine()` INIT arm | run the shared detect-verify helper before `all_axes_enabled()` |
+| | `run_commission()` | factor the per-axis machinery out so INIT and COMMISSION share one implementation |
+| | `seed_commanded_from_feedback()` | the freshness requirement, and fault rather than seed stale |
+| | `set_state()` ALIGN arm | the outside-the-clamp refusal |
+| | `advance_commanded()` | the `SLEW = 0` decision |
+| `AP_PNUGimbal_CubeMars.{h,cpp}` | `send_motion()` | the speed-limit ramp; stamp `_last_cmd_us[axis]` |
+| | `handle_frame()` | latency, gap and loss accounting |
+| | `probe_due()` / `transmit()` | widen the probe gate from `COMMISSION` to `COMMISSION or INIT` |
+| `Tools/pnu/sitl_can/fake_gimbal.py` | - | a configurable answer latency, so the instrumentation can be tested against a known value |
+
+#### C2-K. The CAN command sequence C2 produces
+
+Per axis on `(mode << 8) | motor_id`, Pos-Vel mode:
+
+```text
+INIT       FF FF FF FF FF FF FF FB   CLEAR
+           FF FF FF FF FF FF FF FC   ENABLE
+           00 00 00 00 00 00 00 00   Pos-Vel probe, repeated at 100 ms until VERIFIED
+ALIGN      (nothing - a one-shot that only seeds)
+RUN        <pos float32 LE><speed float32 LE>   at 100 Hz, speed ramping to PNU_PVEL
+FAULT      FF FF FF FF FF FF FF FD   DISABLE, all axes
+```
+
+The INIT frames are byte-identical to C1's. **The only new frame C2 puts on the wire is the RUN
+motion frame with a non-zero speed limit**, which is also the only frame in the whole sequence
+that is intended to move anything.
+
 ## GIMBAL-002 - homing must be redesigned for Pos-Vel, and its values are unmeasured
 
 | | |
