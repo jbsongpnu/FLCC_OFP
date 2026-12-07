@@ -32,8 +32,14 @@ Current status and plan are in `README.md`; the version-by-version record is in 
 |---|---|
 | **Status** | OPEN. **Blocks step 3f**, and therefore 3g. Status by part: C1 initial communication detection **HARDWARE VERIFIED**; cold-start reproducibility **HARDWARE VERIFIED for the 2026-12-07 test**; sustained feedback communication **NOT YET VERIFIED on hardware** - implemented and SITL-tested 2026-12-07, never measured on a drive; stage C2 RUN operation **NOT IMPLEMENTED**; stage 5 Pos-Vel homing **NOT IMPLEMENTED**. The feedback RATE remains unmeasured and is what blocks 3f. Automatic Zero Setting remains prohibited |
 | **Component** | `libraries/AP_PNUGimbal/AP_PNUGimbal_Backend.cpp`, `AP_PNUGimbal_CubeMars.{h,cpp}` |
-| **Versions** | present since 5.1.13; exposed by the fake gimbal 2026-10-30; stage B instrumentation 2026-12-07, stage C1 commissioning 2026-12-08, C1 hardening (D1-D3) 2026-12-07, all within V5.1.31 |
+| **Versions** | present since 5.1.13; exposed by the fake gimbal 2026-10-30; stage B instrumentation, stage C1 commissioning and the C1 hardening (D1-D3) all added 2026-12-07 within V5.1.31 |
 | **Related** | `SAR-001`, `GIMBAL-004`, `GIMBAL-006` (bench evidence capture), `GIMBAL-009` (log coverage), `CHANGELOG.md` V5.1.23 |
+
+**A NOTE ON DATES.** Every bench run and every firmware change recorded in this issue happened
+on **2026-12-07**. An earlier revision of these sections dated some of them 2026-12-08, which
+was wrong; the dates were normalised against the commit record. Same-day runs are therefore
+distinguished by **event name** - *first boot*, *stage B run*, *first C1 run*, *cold-start C1
+run* - and not by date.
 
 **Description and impact.** `AP_PNUGimbal_Backend` treats feedback as a stream and faults when
 none arrives for `AP_PNUGIMBAL_FB_TIMEOUT_MS` (500 ms). With the fake gimbal in
@@ -347,7 +353,7 @@ minutes later from any GCS (MAVProxy `ftp get @SYS/can0_stats.txt`; Mission Plan
 |---|---|
 | `rx_received` | Non-zero proves the FC's CAN controller received frames. On a bus holding only the FC and one motor, that is the motor |
 | `tx_success` vs `tx_requests` | A CAN frame counts as transmitted only when acknowledged. `tx_success > 0` proves another node ACKed - a live peer at the correct bitrate - even before any feedback exists |
-| `tx_timedout` | **The signature of no ACKing peer** - wrong bitrate, no transceiver, motor unpowered, or wiring. See the correction below: it is `tx_timedout` and not `tx_abort` that counts this, and the 2026-12-07 bench reading proves it |
+| `tx_timedout` | **The signature of no ACKing peer** - wrong bitrate, no transceiver, motor unpowered, or wiring. See the correction below: it is `tx_timedout` and not `tx_abort` that counts this, and the first-boot bench reading proves it |
 | `tx_abort` | `AbortOnError` is passed at `AP_PNU_CAN.cpp:636` and honoured at `CANFDIface.cpp:836`, but **it essentially cannot fire in this driver** - see the correction below. Treat a zero here as uninformative, not as good news |
 | `rx_overflow`, `rx_errors`, `num_busoff_err`, `ECR` | bus health |
 | `Std Timings: bitrate=` | confirms the bitrate the controller is actually running, which also answers the open bitrate question in the checklist above |
@@ -410,7 +416,7 @@ needed.
 
 #### Stage B - repeat the universal ENABLE during INIT (preferred probe)
 
-> **SUPERSEDED, 2026-12-08.** Stage B was implemented and its premise was then disproved on
+> **SUPERSEDED, 2026-12-07.** Stage B was implemented and its premise was then disproved on
 > hardware: 150 repeated `ENABLE` commands, all acknowledged, produced `rx_received = 0`.
 > Read *Stage B bench result* below before acting on anything in this subsection.
 
@@ -427,7 +433,7 @@ commands no motion under any reading of section 3.
 
 #### Stage C - a Pos-Vel hold frame (the operator's proposal)
 
-> **SUPERSEDED, 2026-12-08** by *Stage C design review* below, which is written against real
+> **SUPERSEDED, 2026-12-07** by *Stage C design review* below, which is written against real
 > bench observations rather than against the assumption recorded here. The zero-speed-limit
 > behaviour this subsection calls unverified has since been observed; the holding torque it
 > did not anticipate has not been bounded.
@@ -739,7 +745,7 @@ including the ones sent 5 s apart.
 - Stage C - a Pos-Vel frame with a zero speed limit - remains proposed and unimplemented, and
   the zero-speed-limit semantics remain unverified.
 
-### Stage B bench result, 2026-12-08 - VERIFIED. The premise of stage B is disproved
+### Stage B bench result, 2026-12-07 - VERIFIED. The premise of stage B is disproved
 
 **VERIFIED BENCH OBSERVATION.** One GL60 II, Pos-Vel mode, `GPRB = 1`, from
 `@SYS/can0_stats.txt`:
@@ -761,13 +767,15 @@ drive in Pos-Vel mode.** Stage B's premise - that repeating the universal `ENABL
 command-response drive answer - is **disproved on hardware**. The feature remains useful as a
 delay and as a bus-liveness test, and its default is still 0.
 
-**Something changed on the bus between 2026-12-07 and 2026-12-08.** The earlier reading was
-`tx_success = 0, tx_timedout = 9`; this one is `156 / 0`. The wiring, termination, transceiver
-or drive bitrate is not the same. **What changed must be recorded before either reading is
-cited again**, because the first one is the evidence behind the "nothing is on the bus"
-hypothesis and it is now stale.
+**Something changed on the bus between the first bench boot and this run.** The earlier
+reading was `tx_success = 0, tx_timedout = 9`; this one is `156 / 0`. The wiring, termination,
+transceiver or drive bitrate is not the same. **What changed must be recorded before either
+reading is cited again**, because the first one is the evidence behind the "nothing is on the
+bus" hypothesis and it is now stale.
 
-### Stage C bench evidence, 2026-12-08 - VERIFIED observations
+**ANSWERED LATER THE SAME DAY**, by Q4 below: the first boot had CAN_H and CAN_L reversed.
+
+### Stage C bench evidence, 2026-12-07 - VERIFIED observations
 
 One GL60 II, Pos-Vel mode, **no external mechanical load**, manual repositioning and manual
 torque. These are physical observations under the conditions tested. They are not proof of
@@ -794,7 +802,7 @@ up to the drive's configured torque". Against `GIMBAL-006` - where no verified, 
 mechanically safe continuous torque bound has been established - that is a new mechanical
 event, not a neutral one.
 
-### Stage C design review, 2026-12-08 - PROPOSED. Nothing below is implemented
+### Stage C design review, 2026-12-07 - PROPOSED. Nothing below is implemented
 
 #### C-1. The headline finding: Zero Setting is not needed, and must not be automatic
 
@@ -1058,7 +1066,7 @@ needs a new mode, proposed `--fb-mode posvel-only`, plus a speed-limit-aware mod
 - Nothing here changes the fact that the feedback **rate** is still unchosen, which is the part
   of `GIMBAL-001` that blocks step 3f.
 
-### Stage C1 implemented, 2026-12-08 - sequential Pos-Vel communication commissioning
+### Stage C1 implemented, 2026-12-07 - sequential Pos-Vel communication commissioning
 
 Everything in this subsection is implemented in the working tree and exercised in SITL.
 It supersedes the implementation sketch in `C-8` above; the reasoning in `C-1` to `C-7`
@@ -1066,7 +1074,7 @@ still stands and is not repeated.
 
 #### Q1-Q4, as resolved on the bench, and what the firmware does about each
 
-| Q | Resolution (operator, 2026-12-08) | What C1 does |
+| Q | Resolution (operator, 2026-12-07) | What C1 does |
 |---|---|---|
 | Q1 | The drive answers a Pos-Vel command **with no preceding `ENABLE`**. `D[0]` upper nibble is the status/ERR code, lower nibble the motor id | **A frame is not a pass.** `comm_judge()` requires a fresh frame **and** `status_is_enabled()`. `CLEAR` and `ENABLE` are kept as one-time per-axis steps, and **no feedback is expected from either** |
 | Q2 | Zero Setting was issued **over CAN**, not UART | Verified against the source, below. **Not added to any automatic path** |
@@ -1075,12 +1083,15 @@ still stands and is not repeated.
 
 #### The wiring fault, and why both readings must stay on the record
 
-| Date | `tx_requests` | `tx_success` | `tx_timedout` | `rx_received` | Bus condition |
-|---|---|---|---|---|---|
-| 2026-12-07 | 9 | 0 | 9 | 0 | **CAN_H/CAN_L reversed.** Nothing acknowledged a single frame |
-| 2026-12-08 | 156 | 156 | 0 | 0 | Wiring corrected, `ECR = 0`. Every frame acknowledged; the drive still transmitted nothing |
+All four bench runs below happened on **2026-12-07**, so they are named by event rather than by
+date.
 
-**The 2026-12-07 reading is not the current bus condition and must not be cited as one.**
+| Reading | `tx_requests` | `tx_success` | `tx_timedout` | `rx_received` | Bus condition |
+|---|---|---|---|---|---|
+| **First boot** | 9 | 0 | 9 | 0 | **CAN_H/CAN_L reversed.** Nothing acknowledged a single frame |
+| **Stage B run** | 156 | 156 | 0 | 0 | Wiring corrected, `ECR = 0`. Every frame acknowledged; the drive still transmitted nothing |
+
+**The first-boot reading is not the current bus condition and must not be cited as one.**
 It remains on the record because it is the evidence behind the `tx_timedout` analysis in
 "Correction - `tx_timedout`, not `tx_abort`, is the no-peer signature" above, which is still
 the correct reading of the HAL and is still how a disconnected bus will present.
@@ -1206,7 +1217,7 @@ against disturbance (`V3`); after the disable it is not, and an axis carrying a 
 move under gravity. That hazard belongs to the mechanical setup, and the bench procedure
 requires an unloaded axis because of it.
 
-#### SITL results, 2026-12-08
+#### SITL results, 2026-12-07
 
 SITL, three fake CAN devices on `vcan0`, `CAN_D1_PNU_OPTS = 7`, `CAN_D1_PNU_MODE = 1`
 (Pos-Vel), fake gimbal `--fb-mode posvel-only`. That mode was added to the fake for this work
@@ -1331,7 +1342,7 @@ it is enabled when it does.** It does not close `GIMBAL-001`.
   reaching `RUN` for the first time, with the mechanical consequences of `C-7` and
   `GIMBAL-006` live. That is a separate review, not a flag.
 
-### Stage C1 bench result, 2026-12-08 - VERIFIED on three GL60 II motors
+### Stage C1 bench result, 2026-12-07 - VERIFIED on three GL60 II motors (first run)
 
 **VERIFIED BENCH OBSERVATION.** Three GL60 II drives, Pos-Vel mode, `GDLY = 12000`,
 `GCMI = 1`, disarmed.
@@ -1548,7 +1559,7 @@ automatic reinitialisation and no new recovery path; a reboot remains the intend
 So each commissioning attempt costs a full FC reboot plus `GDLY`. Acceptable for commissioning;
 it will not be acceptable for C2's motion tests, which will want to be repeatable.
 
-### Stage C2 design review, 2026-12-08 - PROPOSED. Nothing below is implemented
+### Stage C2 design review, 2026-12-07 - PROPOSED. Nothing below is implemented
 
 C2 is the step that lets a drive which has answered a probe go on to `ALIGN` and `RUN`. It is
 the step at which **a real CubeMars motor moves under FC command for the first time**, so the
@@ -1798,7 +1809,7 @@ produced no feedback whatsoever. It remains valid evidence and it remains in con
 
 #### Position-reference persistence - supporting evidence, not proof
 
-| Axis | 2026-12-08 run | 2026-12-07 cold-start run | Difference |
+| Axis | First C1 run | Cold-start C1 run | Difference |
 |---|---|---|---|
 | roll | -31.1 deg | -31.1 deg | 0.0 |
 | pitch | +17.2 deg | +17.1 deg | 0.1 |

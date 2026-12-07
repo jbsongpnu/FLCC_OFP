@@ -226,7 +226,7 @@ class FakeGimbal(object):
         # as every other feedback trigger, so they follow --fb-mode like anything else.
         #
         # 'posvel-only' is deliberately absent here.  It models what the GL60 II on the
-        # bench actually did on 2026-12-08: CLEAR and ENABLE drew no frame at all, an
+        # bench actually did on 2026-12-07: CLEAR and ENABLE drew no frame at all, an
         # ordinary motion command drew one whether or not the drive had been enabled.
         # That asymmetry is the whole reason GIMBAL-001 stage C exists, so the fake has
         # to be able to reproduce it rather than being told about it.

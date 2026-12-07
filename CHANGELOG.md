@@ -26,6 +26,12 @@ A feature exercised only in SITL is **not** hardware-verified. Entries say so ex
 **`GIMBAL-001` stage C1 hardening: D1, D2 and D3. `GCMI` is still OFF by default and still has
 no path to RUN.** `PNU_OFP V5.1.31` is unchanged.
 
+**Dates normalised in this commit.** Every stage B and stage C bench run and firmware change
+happened on **2026-12-07**; three earlier entries and several source comments dated some of
+them 2026-12-08, which was wrong, and have been corrected against the commit record. The
+same-day bench runs are now named by event - *first boot*, *stage B run*, *first C1 run*,
+*cold-start C1 run* - because a date no longer tells them apart.
+
 **Bench first, because it is what prompted this.** All three GL60 II drives **power-cycled**,
 unchanged C1 firmware, `GDLY = 12000`, commissioning from `t = 12410 ms`: roll id 3 at
 -31.1 deg, pitch id 2 at +17.1 deg, yaw id 1 at +35.4 deg, all DETECTED with status `0x1` on
@@ -98,12 +104,13 @@ recovery path; a reboot remains the way to repeat commissioning.
 
 ---
 
-## Verification, 2026-12-08 - stage C1 passes on three real GL60 II motors (no version bump)
+## Verification, 2026-12-07 - stage C1 passes on three real GL60 II motors (no version bump)
 
 **No code changed in this entry.** It records a hardware result against the firmware committed
 immediately below, and the analysis of what that result does and does not establish.
 
-**Bench**, three GL60 II drives, Pos-Vel mode, `GDLY = 12000`, `GCMI = 1`, disarmed:
+**Bench** - the *first C1 run*, warm drives; the *cold-start C1 run* is in the entry above -
+three GL60 II drives, Pos-Vel mode, `GDLY = 12000`, `GCMI = 1`, disarmed:
 
 | Axis | Motor id | Verdict | Status | Reported position | Probes / answers |
 |---|---|---|---|---|---|
@@ -149,13 +156,13 @@ first-motion procedure. **Nothing in it is implemented.**
 
 ---
 
-## Firmware, 2026-12-08 - sequential Pos-Vel commissioning for the gimbal (no version bump)
+## Firmware, 2026-12-07 - sequential Pos-Vel commissioning for the gimbal (no version bump)
 
 **`GIMBAL-001` stage C1: a disarmed-only commissioning mode that proves a drive answers, and
 goes no further. OFF by default; at its defaults this firmware behaves exactly as
 `038b2d47f3` did.** `PNU_OFP V5.1.31` is unchanged.
 
-**The readings this answers.** Correcting reversed CAN_H/CAN_L turned the 2026-12-07 bench
+**The readings this answers.** Correcting reversed CAN_H/CAN_L turned the first-boot bench
 result (`tx_requests=9, tx_success=0, tx_timedout=9`) into `156 / 156 / 0` with `ECR = 0`.
 Every frame is now acknowledged - and `rx_received` is **still 0** after 3 `CLEAR` and 150
 repeated `ENABLE` frames. Stage B's premise is disproved on hardware: this drive does not

@@ -650,7 +650,7 @@ void AP_PNUGimbal_Backend::run_probe(uint32_t now_ms)
 // ---------------------------------------------------------------------------
 // GIMBAL-001 stage C1 : sequential Pos-Vel communication commissioning.
 //
-// WHAT THE BENCH ESTABLISHED, 2026-12-08, one unloaded GL60 II:
+// WHAT THE BENCH ESTABLISHED, 2026-12-07, one unloaded GL60 II:
 //   - a Pos-Vel command is answered with feedback even when NO enable was ever sent;
 //   - Pos-Vel(0 rad, 0 rad/s) does not rotate the shaft toward the target, at 10 Hz or
 //     at 100 Hz;

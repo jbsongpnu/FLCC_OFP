@@ -244,7 +244,7 @@ def test_feedback_modes():
 
 
 def test_posvel_only_answers_motion_and_ignores_the_universal_commands():
-    """GIMBAL-001 stage C, bench 2026-12-08.
+    """GIMBAL-001 stage C, bench 2026-12-07.
 
     What the GL60 II actually did: CLEAR drew nothing, ENABLE drew nothing, and an
     ordinary Pos-Vel command drew a feedback frame whether or not the drive had ever

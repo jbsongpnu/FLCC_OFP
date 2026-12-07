@@ -436,7 +436,7 @@ void AP_PNUGimbal_CubeMars::send_motion(uint8_t axis)
 //
 // THE POSITION FIELD IS ALWAYS 0.0 AND THE SPEED LIMIT IS ALWAYS 0.0.  Both are literals
 // rather than parameters or state, so no configuration and no earlier target can make this
-// frame command motion.  Bench, 2026-12-08: at a zero speed limit the drive does not rotate
+// frame command motion.  Bench, 2026-12-07: at a zero speed limit the drive does not rotate
 // toward the target, which is why the target's value does not matter - but it holds its
 // current position against disturbance, so this is a hold, not a release.
 //

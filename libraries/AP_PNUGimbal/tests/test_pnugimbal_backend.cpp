@@ -445,7 +445,7 @@ using Verdict = AP_PNUGimbal_Backend::CommVerdict;
 
 TEST(PNUGimbalCommission, C1_AFrameAloneIsNotAPass)
 {
-    // Q1, 2026-12-08: this drive answers a Pos-Vel command whether or not it was ever
+    // Q1, 2026-12-07: this drive answers a Pos-Vel command whether or not it was ever
     // enabled.  So a frame proves the wire and says nothing about control mode.
     EXPECT_EQ(TestBackend::judge(true, true, false, false, true, 0, 1000),
               Verdict::WAIT);

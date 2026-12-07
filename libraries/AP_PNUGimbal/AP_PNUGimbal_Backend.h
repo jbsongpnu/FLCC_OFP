@@ -73,7 +73,7 @@
 
 // GIMBAL-001 STAGE C1 - SEQUENTIAL Pos-Vel COMMUNICATION COMMISSIONING.
 //
-// Stage B answered its question with a NO.  On 2026-12-08, with the CAN_H/CAN_L swap
+// Stage B answered its question with a NO.  On 2026-12-07, with the CAN_H/CAN_L swap
 // corrected, 150 repeated universal ENABLE commands were all acknowledged - tx_success=156,
 // tx_timedout=0, ECR=0 - and the drive transmitted NOTHING: rx_received=0.  CLEAR and ENABLE
 // do not make this drive talk.  An ordinary Pos-Vel command does, with no ENABLE needed.
@@ -84,7 +84,7 @@
 // bench with one motor can prove communication without three motors being present and
 // without all_axes_enabled() being weakened.
 //
-// Pos-Vel(0, 0) IS NOT A TORQUE-FREE FRAME.  Bench, 2026-12-08: under manual torque the
+// Pos-Vel(0, 0) IS NOT A TORQUE-FREE FRAME.  Bench, 2026-12-07: under manual torque the
 // drive generates resisting torque and holds its current position.  The speed limit bounds
 // how fast the drive's internal position REFERENCE may slew, not how hard it pulls.  Do not
 // describe this frame as passive, safe under load, or equivalent to disabling the drive.
