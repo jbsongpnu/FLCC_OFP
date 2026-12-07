@@ -314,6 +314,14 @@ const AP_Param::GroupInfo AP_PNU_CAN::var_info[] = {
     // @RebootRequired: True
     AP_GROUPINFO("GPRB", 33, AP_PNU_CAN, _gimbal_probe, 0),
 
+    // @Param: GCMI
+    // @DisplayName: PNU gimbal communication commissioning
+    // @Description: Run the GIMBAL-001 stage C1 commissioning sequence instead of normal startup. Each configured axis in turn is sent one CLEAR, one ENABLE and then repeated Pos-Vel probes carrying position 0 and speed limit 0, until it answers with a decodable frame reporting ENABLED. An axis that has answered keeps being probed while later axes are tested. The sequence NEVER reaches ALIGN or RUN: it ends by disabling every motor, so a bench with one motor can prove communication without three motors being present. Refused while armed. The probe commands no motion, but at a zero speed limit the drive still holds its position against disturbance, so it is not torque free - do not run it on a loaded axis.
+    // @Values: 0:Disabled,1:Sequential Pos-Vel commissioning
+    // @User: Advanced
+    // @RebootRequired: True
+    AP_GROUPINFO("GCMI", 34, AP_PNU_CAN, _gimbal_commission, 0),
+
     AP_GROUPEND
 };
 

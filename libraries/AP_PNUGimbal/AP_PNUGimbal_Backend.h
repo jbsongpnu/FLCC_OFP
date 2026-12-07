@@ -71,6 +71,31 @@
 // where the un-probed driver sends six frames and stops.
 #define AP_PNUGIMBAL_PROBE_MAX_TX_FAILS (30U)
 
+// GIMBAL-001 STAGE C1 - SEQUENTIAL Pos-Vel COMMUNICATION COMMISSIONING.
+//
+// Stage B answered its question with a NO.  On 2026-12-08, with the CAN_H/CAN_L swap
+// corrected, 150 repeated universal ENABLE commands were all acknowledged - tx_success=156,
+// tx_timedout=0, ECR=0 - and the drive transmitted NOTHING: rx_received=0.  CLEAR and ENABLE
+// do not make this drive talk.  An ordinary Pos-Vel command does, with no ENABLE needed.
+//
+// C1 is therefore a commissioning mode and not a fix.  It walks the configured axes in
+// order, sends each one a Pos-Vel(0 rad, 0 rad/s) probe until that axis answers with a
+// decodable frame reporting ENABLED, and then STOPS - it never reaches ALIGN or RUN, so a
+// bench with one motor can prove communication without three motors being present and
+// without all_axes_enabled() being weakened.
+//
+// Pos-Vel(0, 0) IS NOT A TORQUE-FREE FRAME.  Bench, 2026-12-08: under manual torque the
+// drive generates resisting torque and holds its current position.  The speed limit bounds
+// how fast the drive's internal position REFERENCE may slew, not how hard it pulls.  Do not
+// describe this frame as passive, safe under load, or equivalent to disabling the drive.
+
+// How long one axis gets, from its CLEAR going out to a frame that passes every check.
+// Three of these plus the universal sends must fit inside AP_PNUGIMBAL_INIT_TIMEOUT_MS'
+// worth of bench patience; at the probe period below it is ten attempts, and the probe IS
+// the retry - an explicit retry count multiplying a timeout that already contains repeats
+// would be counting the same thing twice.
+#define AP_PNUGIMBAL_COMM_AXIS_MS    (1000U)
+
 // SLEW LIMITER TIMING.  advance_commanded() measures the interval between its own calls
 // rather than assuming AP_PNU_CAN_LOOP_HZ, so that CAN_Dn_PNU_SLEW means degrees per
 // second whatever the driver thread is actually doing - PNUCAN-001.  Two bounds are
@@ -154,6 +179,31 @@ public:
         MAINTENANCE = 4,    // FC off the bus so a PC can configure a motor over UART
         FAULT       = 5,    // motors disabled; operator must clear
         STANDBY     = 6,    // CAN_Dn_PNU_GDLY: nothing queued, nothing transmitted
+        COMMISSION  = 7,    // CAN_Dn_PNU_GCMI: GIMBAL-001 stage C1, never reaches RUN
+    };
+
+    // GIMBAL-001 stage C1, per axis.  COMM_DETECTED is DELIBERATELY NOT a health state:
+    // it says one frame passed every check, and nothing about sustained feedback, about
+    // mechanical homing, or about readiness to fly.  check_feedback_timeout() can take an
+    // axis' validity away again 500 ms later and C1 treats that as a failure.
+    enum class CommState : uint8_t {
+        IDLE     = 0,   // not reached yet
+        CLEARING = 1,   // CLEAR queued, waiting for it to leave the mailbox
+        ENABLING = 2,   // ENABLE queued, waiting for it to leave the mailbox
+        PROBING  = 3,   // Pos-Vel probes going out, waiting for an answer
+        DETECTED = 4,   // one frame passed every check; this axis joins the probe set
+        FAILED   = 5,   // the per-axis budget ran out, or the axis went quiet again
+    };
+    static const char *comm_state_str(CommState state);
+
+    // Why a commissioning tick decided what it did.  Pure, and reported through a return
+    // value rather than a statustext, so the policy is testable in a binary with no GCS.
+    enum class CommVerdict : uint8_t {
+        WAIT           = 0,
+        DETECTED       = 1,
+        FAILED_FAULT   = 2,   // the drive reported a fault code - Appendix 1 item 6
+        FAILED_STATUS  = 3,   // frames arrived, none of them ever said ENABLED
+        FAILED_SILENT  = 4,   // the budget ran out with no frame at all
     };
 
     // AP_PNU_CAN_Backend.  update() and healthy() are final: the lifecycle is this
@@ -246,6 +296,15 @@ protected:
                                          uint32_t tx_success_delta,
                                          uint32_t tx_failed_delta);
 
+    // GIMBAL-001 stage C1.  One tick's judgement on the axis currently under test.
+    //
+    // A FRAME IS NOT A PASS.  @new_frame says a frame arrived after a probe went out;
+    // @enabled says its status nibble was 0x1.  Both are required, because Q1 established
+    // that this drive answers a Pos-Vel command whether or not it was ever enabled - so
+    // the arrival of feedback proves communication and says nothing about control mode.
+    static CommVerdict comm_judge(bool fb_valid, bool new_frame, bool enabled, bool fault,
+                                  bool seen_any, uint32_t elapsed_ms, uint32_t budget_ms);
+
     // Whether a proposed midpoint may be accepted.  Pure, and it reports through @reason
     // rather than a statustext so that every refusal is testable off-vehicle.
     static bool mid_offset_acceptable(State state, bool feedback_valid, bool enabled,
@@ -286,6 +345,15 @@ protected:
     virtual void queue_zero(uint8_t axis) = 0;
     virtual void queue_clear_errors(uint8_t axis) = 0;
 
+    // GIMBAL-001 stage C1 needs ONE axis enabled at a time, which queue_enable() cannot
+    // express.  queue_enable(false) STAYS ALL-AXIS: set_state(FAULT) depends on disabling
+    // every motor, and narrowing that would be a safety regression, not a refactor.
+    virtual void queue_enable_axis(uint8_t axis, bool enable) = 0;
+
+    // True while THIS axis still has a queued universal.  any_pending() is bus-wide and
+    // cannot sequence one axis behind another.
+    virtual bool axis_pending(uint8_t axis) const = 0;
+
     // True while any axis still has a queued command that has not gone out.  The state
     // machine uses it to know when a disable has actually reached the motors.
     virtual bool any_pending(void) const = 0;
@@ -321,6 +389,19 @@ protected:
     // the same as what the mount asked for.
     const AP_PNUGimbal_Target &commanded(uint8_t axis) const { return _axis[axis].commanded; }
     bool commanded_valid(uint8_t axis) const { return _axis[axis].target_valid; }
+
+    // ---- GIMBAL-001 stage C1, for the protocol backend's transmit() ------------------
+    // True when this axis is due a commissioning probe on this tick.  GATED ON THE STATE
+    // as well as on the flag, so no probe can escape once commissioning has ended - which
+    // matters because the state it ends in queues an all-axis DISABLE.
+    bool probe_due(uint8_t axis) const {
+        return (_state == State::COMMISSION) && (axis < AP_PNUGIMBAL_NUM_AXES) &&
+               _probe_due[axis];
+    }
+
+    // The protocol backend calls this ONLY after send_frame() returned true, so the count
+    // is frames that reached the interface rather than frames that were prepared.
+    void probe_sent(uint8_t axis);
 
     // Record the position a protocol backend has just put on the wire, for GIMB's Cmd
     // column.  Called ONLY after a successful send_frame(), and only by a mode that
@@ -410,6 +491,18 @@ private:
 
     // GIMBAL-001 stage B.  Called once per tick from INIT only.
     void run_probe(uint32_t now_ms);
+
+    // GIMBAL-001 stage C1.  Called once per tick from COMMISSION only.
+    void enter_commission(void);
+    void run_commission(uint32_t now_ms);
+    void comm_begin_axis(uint8_t axis, uint32_t now_ms);
+    void comm_set(uint8_t axis, CommState state);
+    bool comm_account(uint8_t axis);      // count a new frame; true if one arrived
+    void comm_schedule_probe(uint8_t axis, uint32_t now_ms);
+    void comm_finish(bool ok, const char *reason);
+#if HAL_LOGGING_ENABLED
+    void log_commission(uint32_t tick);
+#endif
     uint32_t probe_tx_success_delta(void) const;
     uint32_t probe_tx_failed_delta(void) const;
     bool probe_busoff(void) const;
@@ -455,6 +548,19 @@ private:
     uint32_t _probe_base_tx_abort = 0;      // deferred: aborted on a bus error
     uint32_t _probe_base_tx_err = 0;        // immediate: send_frame() refusals
     uint32_t _probe_base_busoff = 0;
+
+    // GIMBAL-001 stage C1.  Read once in init(); false is the production behaviour.
+    bool _commission_enabled = false;        // CAN_Dn_PNU_GCMI
+    CommState _comm[AP_PNUGIMBAL_NUM_AXES] = {};
+    uint8_t _comm_axis = 0;                  // the axis currently under test
+    uint32_t _comm_axis_started_ms = 0;      // when that axis' budget started
+    uint32_t _comm_probe_last_ms[AP_PNUGIMBAL_NUM_AXES] = {};
+    uint32_t _comm_probes[AP_PNUGIMBAL_NUM_AXES] = {};   // probe frames that went out
+    uint32_t _comm_valid[AP_PNUGIMBAL_NUM_AXES] = {};    // answers that passed every check
+    uint32_t _comm_last_fc[AP_PNUGIMBAL_NUM_AXES] = {};  // frame_cnt at the previous tick
+    bool _comm_seen_any[AP_PNUGIMBAL_NUM_AXES] = {};     // any frame at all, pass or not
+    const char *_comm_fail[AP_PNUGIMBAL_NUM_AXES] = {};  // nullptr while no failure
+    bool _probe_due[AP_PNUGIMBAL_NUM_AXES] = {};
 
     // HOMING.  All angles are in the pre-zero encoder frame, which is relative to wherever
     // the mount powered up - that is the whole reason this sequence exists.

@@ -175,6 +175,7 @@ public:
         return (v > 0) ? uint32_t(v) : 0U;
     }
     uint8_t  get_gimbal_probe(void) const { return uint8_t(_gimbal_probe.get()); }
+    uint8_t  get_gimbal_commission(void) const { return uint8_t(_gimbal_commission.get()); }
 
     // ---- CAN interface health, for backends that must stop when the bus is not working -
     // How many times send_frame() has been refused by the interface, bus-wide.  Pairs with
@@ -286,6 +287,7 @@ private:
     AP_Int8  _sar_start_checks;
     AP_Int32 _gimbal_startup_delay_ms;
     AP_Int8  _gimbal_probe;
+    AP_Int8  _gimbal_commission;
 };
 
 namespace AP {

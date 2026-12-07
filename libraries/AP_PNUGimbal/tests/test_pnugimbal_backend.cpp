@@ -36,7 +36,9 @@ public:
     void queue_enable(bool) override {}
     void queue_zero(uint8_t) override {}
     void queue_clear_errors(uint8_t) override {}
+    void queue_enable_axis(uint8_t, bool) override {}
     bool any_pending(void) const override { return false; }
+    bool axis_pending(uint8_t) const override { return false; }
     void transmit(uint32_t) override {}
     bool status_is_enabled(uint8_t status) const override { return status == 1; }
     bool status_is_fault(uint8_t status) const override { return status >= 8; }
@@ -104,6 +106,15 @@ public:
     static const char *probe_stop(bool armed, bool busoff, uint32_t ok, uint32_t failed)
     {
         return probe_stop_reason(armed, busoff, ok, failed);
+    }
+
+    // GIMBAL-001 stage C1.  Same reasoning: the decision is pure so it can be exercised
+    // without a CAN interface, a drive or a GCS singleton.
+    static CommVerdict judge(bool fb_valid, bool new_frame, bool enabled, bool fault,
+                             bool seen_any, uint32_t elapsed_ms, uint32_t budget_ms)
+    {
+        return comm_judge(fb_valid, new_frame, enabled, fault, seen_any, elapsed_ms,
+                          budget_ms);
     }
 };
 
@@ -413,6 +424,96 @@ TEST(PNUGimbalProbe, P7_StandbyIsAppendedNotInserted)
     EXPECT_EQ((uint8_t)AP_PNUGimbal_Backend::State::STANDBY, 6);
     EXPECT_STREQ(AP_PNUGimbal_Backend::state_str(AP_PNUGimbal_Backend::State::STANDBY),
                  "STANDBY");
+}
+
+// ---------------------------------------------------------------------------
+// GIMBAL-001 stage C1 : what one commissioning tick decides, and why.
+// ---------------------------------------------------------------------------
+
+using Verdict = AP_PNUGimbal_Backend::CommVerdict;
+
+TEST(PNUGimbalCommission, C1_AFrameAloneIsNotAPass)
+{
+    // Q1, 2026-12-08: this drive answers a Pos-Vel command whether or not it was ever
+    // enabled.  So a frame proves the wire and says nothing about control mode.
+    EXPECT_EQ(TestBackend::judge(true, true, false, false, true, 0, 1000),
+              Verdict::WAIT);
+    EXPECT_EQ(TestBackend::judge(true, true, true, false, true, 0, 1000),
+              Verdict::DETECTED);
+}
+
+TEST(PNUGimbalCommission, C1_BothHalvesAreRequired)
+{
+    // enabled but no new frame: nothing has answered yet
+    EXPECT_EQ(TestBackend::judge(true, false, true, false, false, 0, 1000),
+              Verdict::WAIT);
+    // a new frame on an axis whose feedback is not valid cannot pass either
+    EXPECT_EQ(TestBackend::judge(false, true, true, false, true, 0, 1000),
+              Verdict::WAIT);
+}
+
+TEST(PNUGimbalCommission, C1_AFaultCodeAbortsImmediately)
+{
+    // Appendix 1 item 6, and it outranks everything - even a frame that would otherwise
+    // have passed on the same tick
+    EXPECT_EQ(TestBackend::judge(true, true, true, true, true, 0, 1000),
+              Verdict::FAILED_FAULT);
+    EXPECT_EQ(TestBackend::judge(true, false, false, true, false, 0, 1000),
+              Verdict::FAILED_FAULT);
+}
+
+TEST(PNUGimbalCommission, C1_SilenceAndWrongStatusAreDifferentFailures)
+{
+    // nothing ever arrived: a wiring, id or bitrate problem
+    EXPECT_EQ(TestBackend::judge(false, false, false, false, false, 1000, 1000),
+              Verdict::FAILED_SILENT);
+    // frames arrived but never said ENABLED: a drive that talks but is not in control
+    // mode.  Reporting these as one failure would send an operator to the wrong place.
+    EXPECT_EQ(TestBackend::judge(true, false, false, false, true, 1000, 1000),
+              Verdict::FAILED_STATUS);
+}
+
+TEST(PNUGimbalCommission, C1_TheBudgetIsAFloorNotACeiling)
+{
+    EXPECT_EQ(TestBackend::judge(false, false, false, false, false, 999, 1000),
+              Verdict::WAIT);
+    EXPECT_EQ(TestBackend::judge(false, false, false, false, false, 1000, 1000),
+              Verdict::FAILED_SILENT);
+    // and a pass still wins on the very tick the budget expires
+    EXPECT_EQ(TestBackend::judge(true, true, true, false, true, 5000, 1000),
+              Verdict::DETECTED);
+}
+
+TEST(PNUGimbalCommission, C1_ThreeAxesFitInsideTheInitTimeout)
+{
+    // the budget is per axis and three of them run in sequence
+    EXPECT_LE(AP_PNUGIMBAL_NUM_AXES * AP_PNUGIMBAL_COMM_AXIS_MS,
+              AP_PNUGIMBAL_INIT_TIMEOUT_MS);
+    // ten probe attempts per axis, and the probe IS the retry
+    EXPECT_GE(AP_PNUGIMBAL_COMM_AXIS_MS / AP_PNUGIMBAL_PROBE_PERIOD_MS, 10U);
+    // one answered probe must hold an axis valid on its own
+    EXPECT_LT(AP_PNUGIMBAL_PROBE_PERIOD_MS, AP_PNUGIMBAL_FB_TIMEOUT_MS);
+}
+
+TEST(PNUGimbalCommission, C1_CommissionIsAppendedAndNamed)
+{
+    EXPECT_EQ((uint8_t)AP_PNUGimbal_Backend::State::COMMISSION, 7);
+    EXPECT_STREQ(AP_PNUGimbal_Backend::state_str(AP_PNUGimbal_Backend::State::COMMISSION),
+                 "COMMISSION");
+    // GCMI logs CSt as the raw value, so these are a wire format
+    EXPECT_EQ((uint8_t)AP_PNUGimbal_Backend::CommState::IDLE, 0);
+    EXPECT_EQ((uint8_t)AP_PNUGimbal_Backend::CommState::DETECTED, 4);
+    EXPECT_EQ((uint8_t)AP_PNUGimbal_Backend::CommState::FAILED, 5);
+}
+
+TEST(PNUGimbalCommission, C1_LatchingAMidpointIsStillRefusedHere)
+{
+    // commissioning measures nothing mechanical, so it must not be able to establish an
+    // origin either - GIMBAL-007
+    const char *why = nullptr;
+    EXPECT_FALSE(TestBackend::acceptable(AP_PNUGimbal_Backend::State::COMMISSION,
+                                         true, true, 12.0f, 30.0f, 12.5f, why));
+    EXPECT_STREQ(why, "not homing");
 }
 
 #endif  // AP_PNUGIMBAL_ENABLED

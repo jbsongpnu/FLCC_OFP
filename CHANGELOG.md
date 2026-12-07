@@ -21,6 +21,71 @@ A feature exercised only in SITL is **not** hardware-verified. Entries say so ex
 
 ---
 
+## Firmware, 2026-12-08 - sequential Pos-Vel commissioning for the gimbal (no version bump)
+
+**`GIMBAL-001` stage C1: a disarmed-only commissioning mode that proves a drive answers, and
+goes no further. OFF by default; at its defaults this firmware behaves exactly as
+`038b2d47f3` did.** `PNU_OFP V5.1.31` is unchanged.
+
+**The readings this answers.** Correcting reversed CAN_H/CAN_L turned the 2026-12-07 bench
+result (`tx_requests=9, tx_success=0, tx_timedout=9`) into `156 / 156 / 0` with `ECR = 0`.
+Every frame is now acknowledged - and `rx_received` is **still 0** after 3 `CLEAR` and 150
+repeated `ENABLE` frames. Stage B's premise is disproved on hardware: this drive does not
+answer the universal commands. What it does answer, on the bench, is an ordinary Pos-Vel
+command - **whether or not it was ever enabled**.
+
+**What was added**
+
+| | |
+|---|---|
+| `CAN_Dn_PNU_GCMI` | index 34, `AP_Int8`, default **0**, `0:Disabled, 1:Sequential Pos-Vel commissioning`, `@RebootRequired` |
+| `State::COMMISSION` | **appended as 7**, for the same reason STANDBY was appended as 6 |
+| `CommState`, `comm_judge()` | per-axis progress, and the verdict as a pure function |
+| `queue_enable_axis()`, `axis_pending()` | per-axis `ENABLE`. `queue_enable(false)` stays all-axis - `set_state(FAULT)` depends on it |
+| `send_probe()` | the no-motion frame for the **configured** mode |
+| `GCMI` log record | probe count, valid count, feedback age, status and position, per axis |
+
+No parameter index was renumbered and no existing default changed.
+
+**A frame is not a pass.** Because the drive answers without ever having been enabled, counting
+frames would certify a drive that is not in control mode. `comm_judge()` requires fresh
+feedback **and** a frame that this tick did not have before **and** `status_is_enabled()`, with
+a reported fault outranking all of it. Silence and wrong-status are reported as different
+failures because they send an operator to different places.
+
+**Sequential onset, cumulative maintenance.** Axes start in order, 1000 ms each, but an axis
+that has passed keeps being probed for the rest of the run. Strictly sequential cannot work:
+the feedback timeout is 500 ms, so on a drive that answers only what it is asked, axis 0 would
+go stale while axis 2 was still being probed. Three axes at 1000 ms fit inside the unchanged
+5000 ms INIT timeout, and the probe is the retry - there is no separate retry counter.
+
+**It ends in FAULT, pass or fail**, through the existing all-axis `DISABLE` path. It never
+reaches ALIGN or RUN, commands nothing, latches no origin, and terminates on `get_soft_armed()`
+before anything else runs. **No Zero Setting is transmitted in any state** - the bench now
+indicates the zero may persist across power cycles, so `request_zero()` keeps its
+MAINTENANCE/FAULT-only gate and nothing automatic may issue it.
+
+**The disable removes holding torque.** `Pos-Vel(0, 0)` is a position hold, not a passive
+frame; a loaded axis will move under gravity when commissioning ends. The bench procedure
+requires an unloaded axis.
+
+**Verification**
+
+- **Build**: CubeOrangePlus, 1,748,016 B flash used (+2,464 against stage B), 218,056 B free.
+  SITL copter clean.
+- **Unit test**: 29 gtests in `test_pnugimbal_backend` (8 new), 10 in `test_pnugimbal_cubemars`,
+  12 in `test_pnusar_nav`; 140 Python tests in `Tools/pnu/sitl_can/` (1 new).
+- **SITL**: twelve runs against the fake gimbal's new `posvel-only` feedback mode, covering all
+  20 required cases - sequential detection, one-motor detection, cumulative freshness, missing
+  pitch and yaw, wrong Master ID, wrong motor id, mid-sequence feedback loss, a faulted drive, a
+  drive that answers but never reports ENABLED, arming refused and forced arming terminating the
+  run, the unchanged INIT timeout, stage B `GDLY`/`GPRB`, and normal operation still reaching
+  RUN. Results in `ISSUES.md`.
+- **NOT Bench, NOT Flight.** SITL has no CAN acknowledgement, so the no-peer signature cannot be
+  reproduced there, and the fake is a model of six observations from one unloaded motor.
+
+---
+
 ## Firmware, 2026-12-07 - a delayed gimbal INIT and a repeated-ENABLE probe (no version bump)
 
 **`GIMBAL-001` stage B: commissioning instrumentation. Both features are OFF by default and a

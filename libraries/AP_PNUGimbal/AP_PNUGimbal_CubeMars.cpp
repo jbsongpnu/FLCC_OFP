@@ -275,6 +275,17 @@ void AP_PNUGimbal_CubeMars::transmit(uint32_t tick)
             continue;
         }
 
+        // GIMBAL-001 stage C1.  AFTER the universals, so the wire order is deterministic -
+        // CLEAR, then ENABLE, then probes - and BEFORE the motion gate, because the whole
+        // point is a frame sent while allow_motion() is false.  probe_due() is itself
+        // gated on State::COMMISSION, so this branch cannot run in any other state.
+        if (probe_due(axis)) {
+            if (send_probe(axis)) {
+                probe_sent(axis);
+            }
+            continue;
+        }
+
         // allow_motion() is the state machine's gate and it is true only in RUN.  Nothing
         // moves in INIT, ALIGN, MAINTENANCE or FAULT, whatever targets are sitting here.
         if (!allow_motion() || !commanded_valid(axis)) {
@@ -293,6 +304,14 @@ bool AP_PNUGimbal_CubeMars::any_pending(void) const
         }
     }
     return false;
+}
+
+bool AP_PNUGimbal_CubeMars::axis_pending(uint8_t axis) const
+{
+    if (axis >= AP_PNUGIMBAL_NUM_AXES) {
+        return false;
+    }
+    return _pending[axis] != 0;
 }
 
 // sec 7 : 0 is disabled and 1 is enabled; everything the table lists above that is a
@@ -413,6 +432,54 @@ void AP_PNUGimbal_CubeMars::send_motion(uint8_t axis)
     }
 }
 
+// GIMBAL-001 stage C1.  A frame whose only job is to make the drive answer.
+//
+// THE POSITION FIELD IS ALWAYS 0.0 AND THE SPEED LIMIT IS ALWAYS 0.0.  Both are literals
+// rather than parameters or state, so no configuration and no earlier target can make this
+// frame command motion.  Bench, 2026-12-08: at a zero speed limit the drive does not rotate
+// toward the target, which is why the target's value does not matter - but it holds its
+// current position against disturbance, so this is a hold, not a release.
+//
+// note_position_sent() is deliberately NOT called.  GIMB's Cmd column means "the last
+// position a MOTION command put on the wire", and a commissioning probe is not one; the
+// bench rule that a non-NaN Cmd means something commanded motion has to keep working.
+// The probe is logged in GCMI instead.
+bool AP_PNUGimbal_CubeMars::send_probe(uint8_t axis)
+{
+    if (axis >= AP_PNUGIMBAL_NUM_AXES) {
+        return false;
+    }
+
+    uint8_t data[8] = {};
+    uint8_t dlc;
+
+    switch (_mode) {
+    case Mode::MIT: {
+        // sec 4.1's mapping is an unsigned offset, so an all-zero payload is NOT a zero
+        // command - it has to be built from a zeroed target.  kp = 0 and kd = 0 mean no
+        // position and no velocity feedback term, so this is the one probe form that
+        // commands no torque at all.
+        const AP_PNUGimbal_Target idle;
+        encode_mit(idle, _limits, data);
+        dlc = AP_PNUGIMBAL_CUBEMARS_MIT_DLC;
+        break;
+    }
+    case Mode::POS_VEL:
+        encode_pos_vel(0.0f, 0.0f, data);
+        dlc = AP_PNUGIMBAL_CUBEMARS_POSVEL_DLC;
+        break;
+    case Mode::VEL:
+        // a zero RATE, which the drive holds - not a release either
+        encode_vel(0.0f, data);
+        dlc = AP_PNUGIMBAL_CUBEMARS_VEL_DLC;
+        break;
+    default:
+        return false;
+    }
+
+    return send_frame(command_id(_mode, _motor_id[axis]), data, dlc);
+}
+
 // ---------------------------------------------------------------------------
 // Receive
 // ---------------------------------------------------------------------------
@@ -487,6 +554,23 @@ void AP_PNUGimbal_CubeMars::queue_enable(bool enable)
         } else {
             _pending[axis] = (_pending[axis] & ~PENDING_ENABLE) | PENDING_DISABLE;
         }
+    }
+}
+
+// GIMBAL-001 stage C1.  ONE axis, where queue_enable() does all three.
+//
+// queue_enable(false) IS NOT REPLACED BY THIS.  set_state(FAULT) and set_state(MAINTENANCE)
+// disable every motor, and that has to stay all-axis: a fault on one axis of a three-axis
+// mount is not a reason to leave the other two holding a payload.
+void AP_PNUGimbal_CubeMars::queue_enable_axis(uint8_t axis, bool enable)
+{
+    if (axis >= AP_PNUGIMBAL_NUM_AXES) {
+        return;
+    }
+    if (enable) {
+        _pending[axis] = (_pending[axis] & ~PENDING_DISABLE) | PENDING_ENABLE;
+    } else {
+        _pending[axis] = (_pending[axis] & ~PENDING_ENABLE) | PENDING_DISABLE;
     }
 }
 

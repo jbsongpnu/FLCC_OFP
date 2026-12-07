@@ -31,6 +31,20 @@ const char *AP_PNUGimbal_Backend::state_str(State state)
     case State::MAINTENANCE: return "MAINTENANCE";
     case State::FAULT:       return "FAULT";
     case State::STANDBY:     return "STANDBY";
+    case State::COMMISSION:  return "COMMISSION";
+    }
+    return "?";
+}
+
+const char *AP_PNUGimbal_Backend::comm_state_str(CommState state)
+{
+    switch (state) {
+    case CommState::IDLE:     return "idle";
+    case CommState::CLEARING: return "clearing";
+    case CommState::ENABLING: return "enabling";
+    case CommState::PROBING:  return "probing";
+    case CommState::DETECTED: return "DETECTED";
+    case CommState::FAILED:   return "FAILED";
     }
     return "?";
 }
@@ -143,6 +157,7 @@ bool AP_PNUGimbal_Backend::init(void)
         _startup_delay_ms = AP_PNUGIMBAL_MAX_STARTUP_DELAY_MS;
     }
     _probe_enabled = (_frontend.get_gimbal_probe() != 0);
+    _commission_enabled = (_frontend.get_gimbal_commission() != 0);
 
     _state_entered_ms = AP_HAL::millis();
 
@@ -161,6 +176,15 @@ bool AP_PNUGimbal_Backend::init(void)
         // called on every tick exactly as before - it simply has a state to be in that
         // transmits nothing.
         _state = State::STANDBY;
+        return true;
+    }
+
+    if (_commission_enabled) {
+        // GIMBAL-001 stage C1.  Same reason enter_init() is called directly below:
+        // set_state() early-returns on a state it is already in, and at boot there is no
+        // GCS to hear the transition anyway.
+        _state = State::COMMISSION;
+        enter_commission();
         return true;
     }
 
@@ -220,6 +244,9 @@ void AP_PNUGimbal_Backend::update(uint32_t tick)
     // LAST, so that Cmd reflects whatever transmit() just put on the wire rather than
     // the tick before it.  Logging only - nothing above this line reads anything it writes.
     log_feedback(tick);
+    if (_state == State::COMMISSION) {
+        log_commission(tick);
+    }
 #endif
 }
 
@@ -284,6 +311,10 @@ void AP_PNUGimbal_Backend::set_state(State state, const char *reason)
         // so the switch stays exhaustive and a future entry action has an obvious home.
         break;
 
+    case State::COMMISSION:
+        enter_commission();
+        break;
+
     case State::RUN:
         // The slew limiter measures the interval between its own calls and only runs in
         // RUN, so on entry there is no previous call to measure from.  Saying so here
@@ -318,7 +349,8 @@ void AP_PNUGimbal_Backend::run_state_machine(void)
         if ((now_ms - _state_entered_ms) < _startup_delay_ms) {
             return;
         }
-        set_state(State::INIT, "startup delay elapsed");
+        set_state(_commission_enabled ? State::COMMISSION : State::INIT,
+                  "startup delay elapsed");
 
         // The one line this feature exists to produce.  It is emitted at ACTUAL INIT
         // ENTRY, carries the boot time of that moment, and names the configuration - so a
@@ -330,8 +362,8 @@ void AP_PNUGimbal_Backend::run_state_machine(void)
         // that takes several seconds to enumerate is usually listening by the time a ten
         // second delay expires, which the 20 ms original never allowed for.
         GCS_SEND_TEXT(MAV_SEVERITY_INFO,
-                      "PNUGimbal: delayed INIT at t=%u ms (GDLY=%u, probe %s)",
-                      (unsigned)now_ms, (unsigned)_startup_delay_ms,
+                      "PNUGimbal: delayed %s at t=%u ms (GDLY=%u, probe %s)",
+                      state_str(_state), (unsigned)now_ms, (unsigned)_startup_delay_ms,
                       _probe_enabled ? "on" : "off");
         return;
 
@@ -394,6 +426,13 @@ void AP_PNUGimbal_Backend::run_state_machine(void)
         }
         return;
 
+    case State::COMMISSION:
+        // GIMBAL-001 stage C1.  It has NO path to ALIGN or RUN: every exit is
+        // comm_finish(), which lands in FAULT and takes the existing all-axis DISABLE
+        // with it.  That is what keeps a one-motor bench from ever being flyable.
+        run_commission(now_ms);
+        return;
+
     case State::HOMING:
         run_homing();
         return;
@@ -442,6 +481,7 @@ bool AP_PNUGimbal_Backend::allow_transmit(void) const
     case State::HOMING:
     case State::ALIGN:
     case State::RUN:
+    case State::COMMISSION:
         return true;
     case State::MAINTENANCE:
     case State::FAULT:
@@ -604,6 +644,300 @@ void AP_PNUGimbal_Backend::run_probe(uint32_t now_ms)
     // PENDING_DISABLE; transmit() then sends one universal per axis per tick and clears
     // each bit only on a successful send.  Nothing new reaches the bus.
     queue_enable(true);
+}
+
+// ---------------------------------------------------------------------------
+// GIMBAL-001 stage C1 : sequential Pos-Vel communication commissioning.
+//
+// WHAT THE BENCH ESTABLISHED, 2026-12-08, one unloaded GL60 II:
+//   - a Pos-Vel command is answered with feedback even when NO enable was ever sent;
+//   - Pos-Vel(0 rad, 0 rad/s) does not rotate the shaft toward the target, at 10 Hz or
+//     at 100 Hz;
+//   - but under manual torque the drive RESISTS and holds its current position, so the
+//     frame is not torque free and the speed limit bounds the reference slew, not the
+//     effort;
+//   - the position field reports where the shaft actually is, not the commanded zero.
+//
+// WHAT IT DID NOT ESTABLISH: any bound on that holding torque, anything under load, and
+// anything about a drive that is faulted.  GIMBAL-006 is unchanged by all of this.
+//
+// SEQUENTIAL ONSET, CUMULATIVE MAINTENANCE.  Axes start in order, but an axis that has
+// answered KEEPS BEING PROBED for the rest of the run.  Stopping it would be wrong rather
+// than merely wasteful: AP_PNUGIMBAL_FB_TIMEOUT_MS is 500 ms and check_feedback_timeout()
+// runs every tick in every state, so on a drive that answers only what it is asked, the
+// first axis would go stale while the third was still being probed.
+// ---------------------------------------------------------------------------
+
+AP_PNUGimbal_Backend::CommVerdict
+AP_PNUGimbal_Backend::comm_judge(bool fb_valid, bool new_frame, bool enabled, bool fault,
+                                 bool seen_any, uint32_t elapsed_ms, uint32_t budget_ms)
+{
+    // Appendix 1 item 6 - "abort if the feedback Status/Error value is not 1" - and the
+    // fault half of it comes first, because a drive reporting overcurrent or an
+    // overtemperature is not a commissioning result to wait out.
+    if (fault) {
+        return CommVerdict::FAILED_FAULT;
+    }
+    // BOTH HALVES ARE REQUIRED.  A frame proves the wire works; the status nibble is the
+    // only thing that says the drive is in control mode, and Q1 established that this
+    // drive answers whether or not it was ever enabled.
+    if (fb_valid && new_frame && enabled) {
+        return CommVerdict::DETECTED;
+    }
+    if (elapsed_ms >= budget_ms) {
+        // The two failures are different faults with different fixes: one is a wiring,
+        // id or bitrate problem, the other is a drive that is talking but not in control
+        // mode.  Reporting them as one would send an operator to the wrong place.
+        return seen_any ? CommVerdict::FAILED_STATUS : CommVerdict::FAILED_SILENT;
+    }
+    return CommVerdict::WAIT;
+}
+
+void AP_PNUGimbal_Backend::enter_commission(void)
+{
+    const uint32_t now_ms = AP_HAL::millis();
+
+    for (uint8_t axis = 0; axis < AP_PNUGIMBAL_NUM_AXES; axis++) {
+        _comm[axis] = CommState::IDLE;
+        _comm_probe_last_ms[axis] = 0;
+        _comm_probes[axis] = 0;
+        _comm_valid[axis] = 0;
+        _comm_last_fc[axis] = 0;
+        _comm_seen_any[axis] = false;
+        _comm_fail[axis] = nullptr;
+        _probe_due[axis] = false;
+        // NOTHING IS COMMANDED DURING COMMISSIONING.  allow_motion() is false in this
+        // state so send_motion() cannot run anyway; this makes it true of the data as
+        // well as of the control flow.
+        _axis[axis].target_valid = false;
+    }
+
+    GCS_SEND_TEXT(MAV_SEVERITY_INFO,
+                  "PNUGimbal: C1 commissioning, %s probe, no zero-set, no RUN",
+                  "Pos-Vel(0,0)");
+
+    comm_begin_axis(0, now_ms);
+}
+
+void AP_PNUGimbal_Backend::comm_set(uint8_t axis, CommState state)
+{
+    if (axis >= AP_PNUGIMBAL_NUM_AXES) {
+        return;
+    }
+    _comm[axis] = state;
+}
+
+void AP_PNUGimbal_Backend::comm_begin_axis(uint8_t axis, uint32_t now_ms)
+{
+    if (axis >= AP_PNUGIMBAL_NUM_AXES) {
+        return;
+    }
+    _comm_axis = axis;
+    _comm_axis_started_ms = now_ms;
+    comm_set(axis, CommState::CLEARING);
+
+    // One axis, one CLEAR.  The ENABLE follows only once this has left the mailbox, so
+    // the order on the wire is deterministic: CLEAR, then ENABLE, then probes.
+    queue_clear_errors(axis);
+
+    GCS_SEND_TEXT(MAV_SEVERITY_INFO, "PNUGimbal: C1 %s: CLEAR+ENABLE requested (id %u)",
+                  axis_name(axis), (unsigned)_frontend.get_motor_id(axis));
+}
+
+// Count whatever arrived since the last tick.  Returns true if this tick saw a frame the
+// previous one did not - which, in PROBING and after at least one probe has gone out, is
+// a response to that probe.  frame_cnt is incremented by handle_frame() on every ACCEPTED
+// frame, so it has already passed the Master ID, DLC and motor-id checks.
+bool AP_PNUGimbal_Backend::comm_account(uint8_t axis)
+{
+    if (axis >= AP_PNUGIMBAL_NUM_AXES) {
+        return false;
+    }
+    const AP_PNUGimbal_Feedback &fb = _axis[axis].feedback;
+    if (fb.frame_cnt == _comm_last_fc[axis]) {
+        return false;
+    }
+    _comm_last_fc[axis] = fb.frame_cnt;
+    _comm_seen_any[axis] = true;
+    if (fb.valid && status_is_enabled(fb.status)) {
+        _comm_valid[axis]++;
+    }
+    return true;
+}
+
+void AP_PNUGimbal_Backend::comm_schedule_probe(uint8_t axis, uint32_t now_ms)
+{
+    if (axis >= AP_PNUGIMBAL_NUM_AXES) {
+        return;
+    }
+    // FIRST PROBE IMMEDIATELY, then on the period.  Waiting a period before the first one
+    // would spend a tenth of the axis budget proving nothing.
+    if ((_comm_probes[axis] != 0) &&
+        ((now_ms - _comm_probe_last_ms[axis]) < AP_PNUGIMBAL_PROBE_PERIOD_MS)) {
+        return;
+    }
+    _probe_due[axis] = true;
+}
+
+void AP_PNUGimbal_Backend::probe_sent(uint8_t axis)
+{
+    if (axis >= AP_PNUGIMBAL_NUM_AXES) {
+        return;
+    }
+    _probe_due[axis] = false;
+    _comm_probe_last_ms[axis] = AP_HAL::millis();
+    _comm_probes[axis]++;
+}
+
+void AP_PNUGimbal_Backend::run_commission(uint32_t now_ms)
+{
+    // ARMED ENDS IT, AND IS CHECKED BEFORE ANYTHING ELSE.  A commissioning mode has no
+    // business on a bus with an armed aircraft on it, whatever else is true.
+    if (hal.util->get_soft_armed()) {
+        comm_finish(false, "armed");
+        return;
+    }
+
+    // ---- keep every detected axis alive, and watch how fresh it actually is ----------
+    // The period is a REQUEST, not a guarantee: the driver thread can be late and a send
+    // can be refused.  So freshness is judged from feedback.valid, which
+    // check_feedback_timeout() maintains from the frame's own arrival time.
+    for (uint8_t axis = 0; axis < AP_PNUGIMBAL_NUM_AXES; axis++) {
+        if (_comm[axis] != CommState::DETECTED) {
+            continue;
+        }
+        if (!_axis[axis].feedback.valid) {
+            comm_set(axis, CommState::FAILED);
+            _comm_fail[axis] = "went quiet after detection";
+            comm_finish(false, "feedback lost");
+            return;
+        }
+        comm_schedule_probe(axis, now_ms);
+        IGNORE_RETURN(comm_account(axis));
+    }
+
+    // ---- the axis under test ---------------------------------------------------------
+    const uint8_t axis = _comm_axis;
+    if (axis >= AP_PNUGIMBAL_NUM_AXES) {
+        return;
+    }
+    AxisState &state = _axis[axis];
+
+    switch (_comm[axis]) {
+
+    case CommState::CLEARING:
+        if (axis_pending(axis)) {
+            return;         // the CLEAR has not left the mailbox yet
+        }
+        comm_set(axis, CommState::ENABLING);
+        // Kept as a one-time step even though Q1 showed the drive answers without it:
+        // the status nibble has to read ENABLED for this axis to pass, and asking is
+        // cheap.  No feedback is EXPECTED from it - stage B proved none comes.
+        queue_enable_axis(axis, true);
+        return;
+
+    case CommState::ENABLING:
+        if (axis_pending(axis)) {
+            return;
+        }
+        comm_set(axis, CommState::PROBING);
+        // Baseline here, so "a new frame" means one that arrived after the probing began
+        // rather than one left over from a previous axis' traffic.
+        _comm_last_fc[axis] = state.feedback.frame_cnt;
+        _comm_seen_any[axis] = false;
+        return;
+
+    case CommState::PROBING: {
+        comm_schedule_probe(axis, now_ms);
+
+        const bool new_frame = comm_account(axis);
+        // A frame only counts as an ANSWER once a probe has actually reached the
+        // interface.  Without this, an autonomously transmitting drive would be credited
+        // to a probe that had not gone out.
+        const bool answered = new_frame && (_comm_probes[axis] > 0);
+        const bool fault = state.feedback.valid && status_is_fault(state.feedback.status);
+
+        const CommVerdict verdict =
+            comm_judge(state.feedback.valid, answered,
+                       status_is_enabled(state.feedback.status), fault,
+                       _comm_seen_any[axis], now_ms - _comm_axis_started_ms,
+                       AP_PNUGIMBAL_COMM_AXIS_MS);
+
+        switch (verdict) {
+        case CommVerdict::WAIT:
+            return;
+
+        case CommVerdict::DETECTED:
+            comm_set(axis, CommState::DETECTED);
+            GCS_SEND_TEXT(MAV_SEVERITY_INFO,
+                          "PNUGimbal: C1 %s DETECTED st 0x%x pos %.1fdeg %u/%u",
+                          axis_name(axis), (unsigned)state.feedback.status,
+                          (double)degrees(state.feedback.position_rad),
+                          (unsigned)_comm_valid[axis], (unsigned)_comm_probes[axis]);
+            // next axis, or done
+            for (uint8_t next = 0; next < AP_PNUGIMBAL_NUM_AXES; next++) {
+                if (_comm[next] == CommState::IDLE) {
+                    comm_begin_axis(next, now_ms);
+                    return;
+                }
+            }
+            comm_finish(true, "all axes detected");
+            return;
+
+        case CommVerdict::FAILED_FAULT:
+            _comm_fail[axis] = "drive reported a fault";
+            break;
+        case CommVerdict::FAILED_STATUS:
+            _comm_fail[axis] = "answered but never ENABLED";
+            break;
+        case CommVerdict::FAILED_SILENT:
+            _comm_fail[axis] = "no feedback";
+            break;
+        }
+
+        comm_set(axis, CommState::FAILED);
+        GCS_SEND_TEXT(MAV_SEVERITY_CRITICAL,
+                      "PNUGimbal: C1 %s FAILED - %s (st 0x%x, %u probes)",
+                      axis_name(axis), _comm_fail[axis],
+                      (unsigned)state.feedback.status, (unsigned)_comm_probes[axis]);
+        // THE SEQUENCE STOPS AT THE FIRST FAILURE and does not try the next axis.  A
+        // bench with one motor therefore ends with that motor DETECTED and the run
+        // FAILED, which is the honest description of what happened.
+        comm_finish(false, _comm_fail[axis]);
+        return;
+    }
+
+    case CommState::IDLE:
+    case CommState::DETECTED:
+    case CommState::FAILED:
+        return;
+    }
+}
+
+void AP_PNUGimbal_Backend::comm_finish(bool ok, const char *reason)
+{
+    for (uint8_t axis = 0; axis < AP_PNUGIMBAL_NUM_AXES; axis++) {
+        _probe_due[axis] = false;
+        GCS_SEND_TEXT(MAV_SEVERITY_INFO, "PNUGimbal: C1 %s %s, %u probes %u answers%s%s",
+                      axis_name(axis), comm_state_str(_comm[axis]),
+                      (unsigned)_comm_probes[axis], (unsigned)_comm_valid[axis],
+                      (_comm_fail[axis] != nullptr) ? " - " : "",
+                      (_comm_fail[axis] != nullptr) ? _comm_fail[axis] : "");
+    }
+
+    GCS_SEND_TEXT(ok ? MAV_SEVERITY_INFO : MAV_SEVERITY_CRITICAL,
+                  "PNUGimbal: C1 %s (%s) - motors now disabled",
+                  ok ? "COMPLETE" : "FAILED", reason);
+
+    // THE EXISTING SAFE SHUTDOWN, unchanged: set_state(FAULT) invalidates the origin,
+    // queues the ALL-AXIS disable and clears every target, and allow_transmit() then
+    // returns any_pending() so the disable goes out and the driver falls silent.
+    //
+    // THE DISABLE REMOVES HOLDING TORQUE.  During commissioning the drive is holding its
+    // position against disturbance; after the disable it is not, and an axis carrying a
+    // payload will move under gravity.  That hazard belongs to the mechanical setup, not
+    // to this code, and the bench procedure requires an unloaded axis for it.
+    set_state(State::FAULT, ok ? "commissioning complete" : "commissioning failed");
 }
 
 void AP_PNUGimbal_Backend::report_axis_fault(uint8_t axis, const char *reason)
@@ -1094,6 +1428,48 @@ void AP_PNUGimbal_Backend::log_feedback(uint32_t tick)
                            (uint8_t)_state,
                            (uint8_t)_homing_phase,
                            _homing_axis);
+    }
+}
+// GCMI : GIMBAL-001 stage C1 progress, one row per axis per logged tick.
+//
+// A SEPARATE RECORD RATHER THAN MORE GIMB COLUMNS.  GIMB's fifteen fields are a stated
+// verification property of this driver and every analysis of an existing log assumes them;
+// and this record only exists for the few seconds commissioning runs, so it costs nothing
+// in flight where GIMB costs something on every tick.
+//
+// CSt is the CommState enum: 0 idle, 1 clearing, 2 enabling, 3 probing, 4 DETECTED,
+// 5 FAILED.  Prb counts probe frames the interface ACCEPTED - not frames acknowledged on
+// the wire, which is @SYS/can0_stats.txt's tx_success and nothing this driver can see.
+// Vld counts answers that passed every check INCLUDING the ENABLED status nibble, so
+// Prb > 0 with Vld == 0 is a drive that is talking but not in control mode.
+void AP_PNUGimbal_Backend::log_commission(uint32_t tick)
+{
+    if ((tick % AP_PNUGIMBAL_LOG_DIVISOR) != 0) {
+        return;
+    }
+
+    const uint32_t now_ms = AP_HAL::millis();
+    const uint64_t now_us = AP_HAL::micros64();
+
+    for (uint8_t axis = 0; axis < AP_PNUGIMBAL_NUM_AXES; axis++) {
+        const AP_PNUGimbal_Feedback &fb = _axis[axis].feedback;
+        const uint16_t age_ms = fb.valid ? (uint16_t)MIN(now_ms - fb.last_update_ms,
+                                                         (uint32_t)UINT16_MAX)
+                                         : UINT16_MAX;
+        AP::logger().Write("GCMI",
+                           "TimeUS,I,CSt,Prb,Vld,FCnt,Age,Stat,Pos",
+                           "s#----s-d",
+                           "F-----C-0",
+                           "QBBIIIHBf",
+                           now_us,
+                           axis,
+                           (uint8_t)_comm[axis],
+                           _comm_probes[axis],
+                           _comm_valid[axis],
+                           fb.frame_cnt,
+                           age_ms,
+                           fb.status,
+                           degrees(fb.position_rad));
     }
 }
 #endif  // HAL_LOGGING_ENABLED

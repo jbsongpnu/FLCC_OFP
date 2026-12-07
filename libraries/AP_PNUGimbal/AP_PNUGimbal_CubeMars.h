@@ -80,9 +80,11 @@ protected:
     // AP_PNUGimbal_Backend protocol primitives
     bool protocol_init(void) override;
     void queue_enable(bool enable) override;
+    void queue_enable_axis(uint8_t axis, bool enable) override;
     void queue_zero(uint8_t axis) override;
     void queue_clear_errors(uint8_t axis) override;
     bool any_pending(void) const override;
+    bool axis_pending(uint8_t axis) const override;
     void transmit(uint32_t tick) override;
     bool status_is_enabled(uint8_t status) const override { return status == STATUS_ENABLED; }
     bool status_is_fault(uint8_t status) const override;
@@ -150,6 +152,12 @@ private:
 
     bool send_universal(uint8_t axis);
     void send_motion(uint8_t axis);
+
+    // GIMBAL-001 stage C1.  The no-motion probe frame for the CONFIGURED mode, which is
+    // not the same frame in each: Pos-Vel carries a zero speed limit, MIT carries zero
+    // gains and zero feed-forward torque, velocity mode carries a zero rate.  Only the
+    // MIT form is genuinely torque free - see the header of run_commission().
+    bool send_probe(uint8_t axis);
 
     void report_unmatched_feedback(uint8_t motor_id_low4);
     void report_status_change(uint8_t axis, uint8_t status);
