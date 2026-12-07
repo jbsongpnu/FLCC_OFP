@@ -1,6 +1,9 @@
 #pragma once
 
 #include "AP_PNUSAR_config.h"
+// BENCH DEBUG, temporary.  Defines PNU_SAR_BENCH_DEBUG as 0 unless the build sets it,
+// and nothing else when it is 0.  Delete with AP_PNUSAR_BenchDebug.{h,cpp}.
+#include "AP_PNUSAR_BenchDebug.h"
 
 #include <AP_Common/AP_Common.h>
 #include <stdint.h>
@@ -309,6 +312,15 @@ private:
     // goes off, so a confirmed Stop and an automatic termination both produce it.
     void session_summary(void);
 
+#if PNU_SAR_BENCH_DEBUG
+    // BENCH DEBUG, temporary - AP_PNUSAR_BenchDebug.cpp.  Four methods and five members,
+    // all of them inside this guard, so the production class is unchanged without it.
+    void bench_init(void);              // the boot banner
+    void bench_update(void);            // the arm/disarm trigger and the SARDBG narration
+    void bench_nav_snapshot(void);      // one synthetic bundle, vehicle thread
+    void bench_log_nav(void);           // SARD, the synthetic-content marker
+#endif
+
     bool handle_heartbeat(const AP_HAL::CANFrame &frame);
     bool handle_response(const AP_HAL::CANFrame &frame, PNUSAR_Pending expect,
                          PNUSAR_State confirmed);
@@ -378,6 +390,16 @@ private:
     uint32_t _last_reserved_warn_ms = 0;
     uint32_t _stray_resp_cnt = 0;       // 0x521/0x522 that matched no open window
     uint32_t _last_stray_resp_warn_ms = 0;
+
+#if PNU_SAR_BENCH_DEBUG
+    // BENCH DEBUG, temporary.  Edge memory only - nothing here is read by any production
+    // path, and the arm flag starts false so a boot into the normal disarmed state
+    // produces no edge and therefore no Stop.
+    bool _bench_armed_prev = false;
+    bool _bench_hb_seen = false;
+    bool _bench_nav_prev = false;
+    PNUSAR_Pending _bench_pending_prev = PNUSAR_Pending::NONE;
+#endif
 };
 
 #endif  // AP_PNUSAR_ENABLED

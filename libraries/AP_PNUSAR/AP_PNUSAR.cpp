@@ -54,6 +54,12 @@ bool AP_PNUSAR::init(void)
 
     SAR_Status.status = uint8_t(PNUSAR_State::DISCONNECTED);
     SAR_Status.live_counter = 0;
+
+#if PNU_SAR_BENCH_DEBUG
+    // BENCH DEBUG, temporary.  Says what this build is before anything else happens.
+    bench_init();
+#endif
+
     return true;
 }
 
@@ -92,6 +98,12 @@ void AP_PNUSAR::update(uint32_t tick)
 #if HAL_LOGGING_ENABLED
     // After check_health(), so a status this tick decided is the one logged.
     log_status();
+#endif
+
+#if PNU_SAR_BENCH_DEBUG
+    // BENCH DEBUG, temporary.  LAST, after check_pending(), so every edge it reports is
+    // the state this tick actually reached rather than the previous one.
+    bench_update();
 #endif
 }
 
@@ -279,7 +291,12 @@ void AP_PNUSAR::handle_stop_request(void)
 // -------------------------------------------------------------------------
 const char *AP_PNUSAR::start_blocked_reason(void) const
 {
-    const uint8_t checks = _frontend.get_sar_start_checks();
+    // BENCH DEBUG, temporary.  PNU_SAR_BENCH_CHECKS() is the identity unless the bench
+    // macro is set, in which case it is 0 and every SENSOR-DEPENDENT check below is
+    // bypassed - RTK Fixed, GPS age, SAR attitude age and navigation health.  The
+    // DEVICE checks above them are untouched: disconnected and recovery-pending still
+    // refuse a Start, because those are facts about the SAR and not about a sensor.
+    const uint8_t checks = PNU_SAR_BENCH_CHECKS(_frontend.get_sar_start_checks());
 
     if (!_ever_connected || !_link_up) {
         return "disconnected";

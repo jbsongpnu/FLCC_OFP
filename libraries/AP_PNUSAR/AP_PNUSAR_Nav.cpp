@@ -156,6 +156,17 @@ void AP_PNUSAR::nav_snapshot(bool nav_failsafe)
         return;
     }
 
+#if PNU_SAR_BENCH_DEBUG
+    // BENCH DEBUG, temporary.  The synthetic source replaces everything below, and the
+    // ICD 14.7 termination conditions with it: every one of them is a statement about a
+    // GPS that is not fitted, and @nav_failsafe a statement about an EKF with no sensors
+    // to build a solution from.  Skipped HERE, inside the SAR path, FOR THE SAR PATH
+    // ONLY - the vehicle's own EKF failsafe is untouched and acts as it always does.
+    (void)nav_failsafe;
+    bench_nav_snapshot();
+    return;
+#endif
+
     // ICD 14.7 : "FC navigation/EKF failsafe - terminate immediately; do not add a wait
     // for age thresholds."  Checked first, and NOT gated on CAN_Dn_PNU_SCHK: the other
     // conditions describe the quality of the data, this one is the vehicle saying it no
