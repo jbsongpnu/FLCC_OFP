@@ -30,9 +30,9 @@ Current status and plan are in `README.md`; the version-by-version record is in 
 
 | | |
 |---|---|
-| **Status** | OPEN. **Blocks step 3f**, and therefore 3g. Status by part: C1 initial communication detection **HARDWARE VERIFIED**; cold-start reproducibility **HARDWARE VERIFIED**; C1 sustained communication verification **HARDWARE VERIFIED** - three axes, 6/6 answered probes, worst gap 93-102 ms; normal RUN communication at the control rate **NOT VERIFIED**; SAR ICD 14.7 40 ms `ATT_FRESH` **NOT VERIFIED**; stage C2 RUN operation **NOT IMPLEMENTED**; stage 5 Pos-Vel homing **NOT IMPLEMENTED**. The RUN feedback rate is what still blocks 3f. Automatic Zero Setting remains prohibited |
+| **Status** | OPEN. **Blocks step 3f**, and therefore 3g. Status by part: C1 initial communication detection **HARDWARE VERIFIED**; cold-start reproducibility **HARDWARE VERIFIED**; C1 sustained communication verification **HARDWARE VERIFIED** - three axes, 6/6 answered probes, worst gap 93-102 ms; stage C2-A, the INIT probe and the initial current-position hold, **IMPLEMENTED, SITL ONLY** behind `CAN_Dn_PNU_GRUN` (default 0) and **commands no movement**; normal RUN communication at the control rate **NOT VERIFIED**; SAR ICD 14.7 40 ms `ATT_FRESH` **NOT VERIFIED**; stage C2-B controlled movement **NOT IMPLEMENTED**; stage 5 Pos-Vel homing **NOT IMPLEMENTED**. The RUN feedback rate is what still blocks 3f. Automatic Zero Setting remains prohibited |
 | **Component** | `libraries/AP_PNUGimbal/AP_PNUGimbal_Backend.cpp`, `AP_PNUGimbal_CubeMars.{h,cpp}` |
-| **Versions** | present since 5.1.13; exposed by the fake gimbal 2026-10-30; stage B instrumentation, stage C1 commissioning and the C1 hardening (D1-D3) all added 2026-12-07 within V5.1.31 |
+| **Versions** | present since 5.1.13; exposed by the fake gimbal 2026-10-30; stage B instrumentation, stage C1 commissioning, the C1 hardening (D1-D3) and stage C2-A all added 2026-12-07 within V5.1.31 |
 | **Related** | `SAR-001`, `GIMBAL-004`, `GIMBAL-006` (bench evidence capture), `GIMBAL-009` (log coverage), `CHANGELOG.md` V5.1.23 |
 
 **A NOTE ON DATES.** Every bench run and every firmware change recorded in this issue happened
@@ -2048,7 +2048,7 @@ instrument - see `C2-E` below.
 | C1 sustained communication verification | **HARDWARE VERIFIED** - this run |
 | Normal RUN communication at the control rate | **NOT VERIFIED** - blocks step 3f |
 | SAR ICD 14.7 40 ms `ATT_FRESH` freshness | **NOT VERIFIED** |
-| Stage C2 RUN operation | **NOT IMPLEMENTED** |
+| Stage C2 RUN operation | **NOT IMPLEMENTED** at the time of this run. Stage C2-A was implemented later the same day - see below |
 | Stage 5 Pos-Vel homing | **NOT IMPLEMENTED** |
 
 ### Stage C2 architecture review, 2026-12-07 - PROPOSED. Nothing below is implemented
@@ -2344,6 +2344,245 @@ FAULT      FF FF FF FF FF FF FF FD   DISABLE, all axes
 The INIT frames are byte-identical to C1's. **The only new frame C2 puts on the wire is the RUN
 motion frame with a non-zero speed limit**, which is also the only frame in the whole sequence
 that is intended to move anything.
+
+### Stage C2-A implemented, 2026-12-07 - SITL only, no hardware run
+
+**What shipped.** `CAN_Dn_PNU_GRUN`, index 35, default **0**. With it set, INIT runs **the same
+detect-then-verify sequence C1 runs**, then seeds the command from a measurement no older than
+20 ms, holds exactly that angle for 1000 ms while measuring the command and feedback rates, and
+enters RUN **still holding it**. Mount targets are refused for the whole session.
+
+**C2-A never commands movement.** That is the point of the stage, not a limitation discovered
+afterwards: the thing that would move the mount is a mount target, and `set_target()` returns
+early whenever `GRUN` is set. The driver reaches RUN so that the rate measurement continues past
+the window and so that `GIMBAL-009`'s RUN status rules apply to it - not so that it can fly.
+
+#### A1. The state machine, and the one new state
+
+```text
+STANDBY --GDLY--> INIT --verify--> ALIGN --fresh seed--> HOLD --1000 ms--> RUN
+                   |                 |                     |               |
+                   +--- any failure, armed, or stale seed, or lost axis ---+
+                                            |
+                                          FAULT  (all-axis DISABLE, origin invalidated)
+```
+
+`State::HOLD = 8`, **appended** - `GIMB`'s `St` column logs the raw value and 0 to 7 are fixed by
+every log already recorded on hardware. It sits between ALIGN and RUN in time and at the end of
+the enumeration on the wire.
+
+| State | What C2-A does there | Transmits |
+|---|---|---|
+| `INIT` | `comm_reset`, then C1's sequence per axis: CLEAR, ENABLE, Pos-Vel(0,0) at 100 ms, detect, then verify over 500 ms | universals, then probes |
+| `ALIGN` | keeps probing - **all three axes on one clock** - until every axis has a sample under 20 ms old, then re-seeds | probes |
+| `HOLD` | commands the measured angle, unclamped, with `PNU_PVEL` as the speed limit. Watches freshness, status and arming | the hold frame at 100 Hz |
+| `RUN` | identical frames, identical angle. `GIMBAL-009`'s rules apply. Arming faults | the hold frame at 100 Hz |
+
+**ALIGN needed a shared probe clock, and the reason is worth recording.** Each axis carries its
+own probe phase during detection, because each one starts at the moment the axis before it was
+detected - 40 ms apart in SITL. Their answers are staggered by the same amount, so **no single
+tick ever sees all three axes fresh at once** and a freshness rule that wants all three
+simultaneously can never be met. The first SITL run failed exactly this way, faulting at
+`stale seed` after the full 1000 ms ALIGN budget. ALIGN now probes the three together and is
+satisfied on the next tick.
+
+#### A2. The exact Pos-Vel frames C2-A puts on the wire
+
+Per axis on `(1 << 8) | motor_id`, Pos-Vel mode, DLC 8:
+
+```text
+INIT   FF FF FF FF FF FF FF FB    CLEAR,  one axis at a time
+       FF FF FF FF FF FF FF FC    ENABLE, same axis, after the CLEAR has left the mailbox
+       00 00 00 00 00 00 00 00    Pos-Vel(0 rad, 0 rad/s), repeated at 100 ms
+ALIGN  00 00 00 00 00 00 00 00    the same probe, now on one clock for all three axes
+HOLD   <measured pos f32 LE><PNU_PVEL f32 LE>    at 100 Hz
+RUN    the same frame, at 100 Hz, unchanged until something faults
+FAULT  FF FF FF FF FF FF FF FD    DISABLE, all axes
+```
+
+**The INIT and ALIGN frames are byte-identical to C1's**, which is deliberate: that is the
+sequence three real GL60 II drives have passed twice, and changing it would make the hardware
+evidence stop applying to this path.
+
+**The one tension in the design, stated plainly.** The probe carries a **zero position** with a
+**zero speed limit**, and requirement 5 asks for no commanded zero-position movement. The probe
+was kept because requirement 1 asks for the complete C1 machinery and because the zero speed
+limit is what makes the frame harmless: bench observation `V3` is that the drive holds its
+current position under it, and three hardware runs at -31.1, +17.2 and +35.4 deg produced no
+movement. SITL case 8 below is the same evidence again - an axis parked at 25 deg stayed at
+25 deg through ten seconds of probing. **The first frame carrying a non-zero speed limit is the
+hold frame, and its target is the angle the drive itself reported a moment earlier.**
+
+#### A3. What is refused, and why each refusal refuses the whole backend
+
+| Condition | Result | Why not just disable C2-A |
+|---|---|---|
+| `GRUN = 1` and `SLEW = 0` | `PNU_GRUN needs PNU_SLEW > 0`, backend refuses to start | `SLEW = 0` is the **absence** of a limit, not a safe default. C2-A never accepts a target so it cannot bite today; it is required so the parameter set a bench run is signed off with is the one C2-B inherits |
+| `GRUN = 1` and `HOME = 1` | `PNU_GRUN needs PNU_HOME = 0` | the endpoint search drives into the hard stops and needs MIT. In Pos-Vel `homing_supported()` already refuses first; this is the check that bites in MIT |
+| `GRUN = 1` and `GCMI = 1` | `PNU_GRUN and PNU_GCMI are exclusive` | two commissioning modes that disagree about the ending. Refusing beats a silent precedence rule |
+| any of them | **refusing keeps `healthy()` false and the arming interlock biting**, and says so on the GCS. Silently turning the feature off would leave an operator believing a hold was protecting the payload | |
+
+**A `GRUN` session reports the mount UNHEALTHY throughout**, RUN included.
+`AP_Mount_PNUGimbal::healthy()` feeds the pre-arm check, so that is what actually stops a vehicle
+arming on a mount holding one angle and refusing every target. The armed checks in HOLD and RUN
+are the backstop for an operator who has set `ARMING_SKIPCHK`.
+
+**Zero-setting is locked out for the whole boot** when `GRUN` is set, on exactly the argument
+D2 used for C1: a C2-A session ends in FAULT having printed uncalibrated angles, and FAULT is
+otherwise a state where `request_zero()` is accepted. MAINTENANCE is untouched.
+
+#### A4. The hold target is written directly, and is NOT clamped
+
+`set_target()` applies `mount_to_motor()` = `offset + dir * clamp(mount, -mech, +mech)`, and with
+no homing `offset` is 0, so the clamp is centred on the encoder zero. **Two of the three angles
+measured on the 2026-12-07 bench lie outside it** - roll -31.1 against a 30 deg clamp, yaw +35.4
+against 20. Pushing the hold target through that clamp would turn the hold into a correction
+sweep of up to 15 degrees on its first frame, which is what requirement 8 forbids.
+
+So `hold_seed_targets()` writes `_axis[].target`, `_axis[].commanded` and `target_valid`
+directly from `feedback.position_rad`. **An encoder reading outside the configured bounds is
+reported and held, never corrected.**
+
+**This is a deliberate divergence from the C2 architecture review above**, which proposed
+*refusing* RUN when the measured angle is outside `+-mech`. Refusing would stop the bench test
+for exactly the configuration the bench has. Holding and warning is safe because C2-A commands
+no movement at all; **the refusal, or a measured origin, is a C2-B prerequisite and is not
+closed by this stage.**
+
+#### A5. What is measured, and what the numbers do not mean
+
+Opened by `enter_hold()` and left running into RUN, per axis:
+
+| Quantity | How |
+|---|---|
+| TX rate | `note_position_sent()`, counted where the frame reached the **interface** |
+| RX rate | `feedback.frame_cnt` delta over the window |
+| Worst gap | worst feedback **age** sampled at the driver tick - the true inter-arrival gap to within one tick, never under-reported |
+| Missed | commands after which no new frame had arrived by the **next** command |
+| CAN TX failures | `probe_tx_failed_delta()` against a baseline taken when the window opens |
+
+Reported as six statustexts plus a summary, and written once per axis to a new **`GHLD`**
+dataflash record: `TimeUS,I,TX,RX,El,MxG,Mis,Mov,TxF`. `Mov` is how far the drive drifted from
+the angle it was told to hold.
+
+**None of this is an `ATT_FRESH` result, and the firmware says so on the GCS:**
+`C2 rates are FC-side, not an ATT_FRESH result`. It measures what this driver sent and what it
+processed, which includes the FC's own RX scheduling. ICD 14.7's 40 ms budget is end to end and
+needs the listen-only analyser of `C2-E`.
+
+#### A6. Source changes, file by file
+
+| File | What changed |
+|---|---|
+| `AP_PNU_CAN.{h,cpp}` | `GRUN`, index **35**, `AP_Int8`, default 0, `@RebootRequired`, plus `get_gimbal_run_probe()`. No existing index moved |
+| `AP_PNUGimbal_Backend.h` | `State::HOLD = 8` appended; `CommOutcome`; `AP_PNUGIMBAL_SEED_MAX_AGE_MS` 20, `AP_PNUGIMBAL_ALIGN_FRESH_MS` 1000, `AP_PNUGIMBAL_HOLD_MS` 1000; `allow_motion()` and `allow_transmit()` gain HOLD; `probe_due()` widened to INIT and ALIGN **only while `GRUN` is set**; the rate members |
+| | `_state`, `_run_probe_enabled` and `_probe_due[]` moved private -> protected, and `allow_transmit()`, `align_fresh()` and `hold_seed_targets()` with them. **Only so a derived test fixture can reach them**: every production caller reports to a GCS and `GCS::_singleton` is nullptr off-vehicle |
+| `AP_PNUGimbal_Backend.cpp` | `init()`: read `GRUN`, refuse `SLEW = 0`, `HOME = 1` and `GCMI = 1`, latch the zero lockout |
+| | `enter_init()`: under `GRUN`, `comm_reset(now, "C2")` and `comm_begin_axis(0)` instead of the all-axis CLEAR and broadcast ENABLE |
+| | `run_commission()` split: `run_comm_sequence()` holds the shared machinery and returns `CommOutcome`; `run_commission()` is now a four-line wrapper that calls `comm_finish()`. **No behaviour changed for C1** - see SITL case 1 |
+| | `comm_reset()`, `comm_stop()`, `snapshot_can_base()` extracted; `init_advance()` extracted from the INIT arm so both paths take the same homing decision |
+| | INIT, ALIGN, HOLD and RUN arms; `enter_hold()`, `hold_seed_targets()`, `run_hold()`, `rate_sample()`, `hold_report()`, `log_hold()`, `align_fresh()`, `report_hold_refusal()` |
+| | `set_target()` returns early under `GRUN`; `healthy()` returns false under `GRUN`; `note_position_sent()` counts TX and misses; `zero_allowed()` reason reworded for both C1 and C2 |
+| `tests/test_pnugimbal_backend.cpp` | seven new tests in `PNUGimbalC2A`; `HOLD` added to the zero-lockout refusal list |
+
+**The statustexts the shared sequence emits now carry a `C1` or `C2` tag from `_comm_tag`.**
+Wording only - C1's messages are otherwise unchanged, which SITL case 1 confirms.
+
+#### A7. Verification - 45 unit tests, 18 SITL cases, CubeOrangePlus build
+
+**Unit test** - `./waf --targets tests/test_pnugimbal_backend`, **45 of 45 pass** (38 before):
+
+| Test | Covers |
+|---|---|
+| `HoldIsAppendedAndNamed` | `State::HOLD == 8`, after `COMMISSION == 7` |
+| `TheHoldTargetIsTheMeasuredAngleAndIsNotClamped` | case 8: roll -31.1, pitch +17.2, yaw +35.4 against 30/30/20 clamps are held exactly, and the clamp they bypass is shown to be real |
+| `OnlyAFreshEnabledSampleMayBeSeeded` | case 3: 20 ms boundary, one stale axis, a non-enabled axis, an invalid axis |
+| `TheSeedBoundHangsTogetherWithTheOtherTimings` | 20 < 500 ms validity, 20 < 100 ms probe period, ALIGN budget > 2 periods, hold window > validity timeout |
+| `MotionIsAllowedInHoldAndInNoNewStateBesides` | `allow_motion()` and `allow_transmit()` across all nine states |
+| `ProbingStaysInsideTheTwoPathsThatOwnIt` | case 1: the probe is COMMISSION-only without `GRUN`, INIT and ALIGN with it, and **never** in HOLD, RUN, HOMING, MAINTENANCE, FAULT or STANDBY |
+| `ABenchSessionNeverReportsHealthy` | `healthy()` false under `GRUN` in RUN and in HOLD |
+
+**SITL** - `Tools/pnu/sitl_can/run_all3.sh --gimbal-mode posvel --fb-mode posvel-only`, one
+`AP_PNU_CAN` with the fake PMU, fake gimbal and fake SAR on one `vcan0`. `GRUN = 1`,
+`SLEW = 5 deg/s`, `PVEL = 5 deg/s`, `GDLY` 10000 or 25000 ms.
+
+| # | Case | Result |
+|---|---|---|
+| 1 | C1 isolated from RUN (`GCMI = 1`, `GRUN = 0`) | `C1 ... VERIFIED`, `C1 COMPLETE`, `COMMISSION -> FAULT`, zero lockout, expected-silence messages. **No RUN.** C1 unchanged by the refactor |
+| 2 | three-axis INIT verification | all three VERIFIED in **621-637 ms**, 5 answers each, worst gap 95-122 ms |
+| 2b | one motor on the bench (`--motor-ids 3,14,15`) | roll VERIFIED, `C2 pitch FAILED - no feedback (st 0x0, 10 probes)`, `INIT -> FAULT` at 1045 ms. **Never ALIGN** |
+| 3 | ALIGN with fresh feedback | `ALIGN -> HOLD (seeded from fresh measurement)` **15-35 ms** after entering ALIGN |
+| 4 | RUN entered without a position step | `GIMB.Cmd` bit-identical across `St 8 -> St 3`: -0.010928302071988583 deg on both sides |
+| 5 | 1000 ms hold | `El` = 1002-1066 ms in `GHLD` |
+| 6 | mount targets during the hold | `C2 bench mode, roll target refused`, counting from boot; `Mov = 0.00 deg` on every axis |
+| 7 | `SLEW = 0` | `PNU_CAN: CAN_D1 PNU_GRUN needs PNU_SLEW > 0`; the backend does not start |
+| 8 | encoder outside the clamp | roll parked at 25.0 deg with `MRLL = 20`: hold commands **r25.0**, warns `C2 roll at 25.0 deg is outside its 20.0 deg limit`, `moved 0.00 deg`. Ten seconds of probing beforehand did not drag it toward 0 either |
+| 9 | feedback lost during the hold | `silent` at +300 ms: `HOLD -> FAULT (feedback lost during hold)` at +818 ms. **No `GHLD` row, no RUN** |
+| 10 | abnormal status during the hold | `fault roll A` at +300 ms: `roll overcurrent (0xA)`, `HOLD -> FAULT (fault during hold)` at **+335 ms** |
+| 11a | armed during the hold | force-arm: `C2 is bench only - armed, aborting`, `HOLD -> FAULT (armed during C2 hold)` **34 ms** later |
+| 11b | armed in RUN | force-arm: `RUN -> FAULT (armed during C2 bench test)` **12 ms** later |
+| 12 | no automatic Zero Setting | the fake logs **only** `clear errors` and `enable`, two per axis. No `UNIVERSAL_ZERO` on the wire in any run |
+| 13 | no accidental Stage 5 homing | `GRUN = 1` with `HOME = 1` in MIT mode: `PNU_GRUN needs PNU_HOME = 0`; the backend does not start |
+| 14 | `GRUN = 1` with `GCMI = 1` | `PNU_GRUN and PNU_GCMI are exclusive`; the backend does not start. Neither mode is silently ignored |
+| 15 | regression: `GRUN = 0`, autonomous feedback (`--fb-mode periodic`) | `INIT -> ALIGN` at **t = 0.012 s** and RUN immediately after, exactly as before. `GIMB.St` is 3 for the whole log |
+| 16 | regression: `GRUN = 0`, command-response drive (`--fb-mode posvel-only`) | `INIT -> FAULT (init timeout, no feedback)` at **t = 5.000 s** - the documented `GIMBAL-001` symptom, unchanged |
+
+**Measured rates, three nominal runs.** All three axes identical in each run:
+
+| Run | TX | RX | Window | TX / RX rate | Worst gap | Missed | Moved |
+|---|---|---|---|---|---|---|---|
+| nominal | 101 | 101 | 1003 ms | 100 / 100 Hz | **1 ms** | 1 | 0.00 deg |
+| roll outside clamp | 101 | 101 | 1066 ms | 94 / 94 Hz | 2 ms | 0 | 0.00 deg |
+| loaded machine | 93 | 93 | 1005 ms | 92 / 92 Hz | 2 ms | 6 | 0.00 deg |
+
+**RX tracks TX one for one in every run**, which is what `--fb-mode posvel-only` is built to do
+and says nothing about a real drive. `CAN tx ok 363-393, failed 0` in each. The 92-94 Hz figures
+are the **FC's** driver thread under a loaded development machine, not a drive limitation -
+`PMU-004` is the precedent for that mattering.
+
+**Build** - `./waf configure --board CubeOrangePlus && ./waf copter`:
+
+| | Flash used | Flash free |
+|---|---|---|
+| Before C2-A, the C1 hardening commit | 1 748 924 | 217 152 |
+| **After C2-A** | **1 752 052** | **214 024** |
+| Delta | **+3 128** | -3 128 |
+
+Text 1 747 400, data 4 652, BSS 142 164. **3 128 bytes of flash for a feature that is off by
+default.** SITL built and all 45 unit tests pass on the same tree.
+
+#### A8. The hardware commissioning procedure for C2-A
+
+**Preconditions.** The hardened C1 passing on the same hardware in the same session; **no
+payload and no coupled mechanical load**; `GIMBAL-006`'s continuous current limit configured and
+verified in the vendor utility; an emergency power disconnect within reach and **tested before
+the FC is powered**; aircraft disarmed, propellers removed.
+
+| Step | What |
+|---|---|
+| 1 | Boot with `GCMI = 1`, `GRUN = 0`, `GDLY = 12000`. Confirm all three axes VERIFIED, and **record the three reported angles** |
+| 2 | Set `MRLL`/`MPIT`/`MYAW` **wide enough to contain those angles**, so the warning in step 5 does not fire for a configuration that is merely untidy |
+| 3 | `PVEL = 5 deg/s`, `SLEW = 5 deg/s`. These bound nothing C2-A does, and they are what C2-B will inherit |
+| 4 | Reboot with `GCMI = 0`, `GRUN = 1`, `GDLY = 12000`. Watch the GCS, not the mount |
+| 5 | Expect: three `C2 ... VERIFIED` lines, `INIT -> ALIGN`, `ALIGN -> HOLD`, the hold line with the three measured angles, six rate lines, `HOLD -> RUN` |
+| 6 | **Watch the shaft through the whole window.** `moved` should read 0.00 on every axis. Any visible motion is an abort |
+| 7 | Record `@SYS/can0_stats.txt`, the `GHLD` rows and the `GIMB` records. Compare the worst gap and missed count against the SITL figures above |
+| 8 | Power down. **`GRUN` must not be left set**, and a C2-A session cannot fly: the mount reports unhealthy and arming faults it |
+
+**Abort immediately on:** any shaft movement, any status but `0x1`, a worst gap above 100 ms, any
+non-zero CAN TX failure count, or any axis that fails to verify.
+
+#### A9. Remaining risks before C2-B
+
+| # | Risk | Status |
+|---|---|---|
+| 1 | **The origin is still unmeasured.** The clamp is centred on the encoder zero, and two of three measured angles are outside it. C2-A holds and warns; C2-B must not | **OPEN** - `GIMBAL-007` owns it. A measured origin, or an explicit refusal, is a C2-B prerequisite |
+| 2 | **No verified continuous torque limit** on these drives. `PVEL` bounds travel rate, not effort; `Pos-Vel(0,0)` already generates holding torque of unmeasured magnitude | **OPEN** - `GIMBAL-006`, unchanged by this stage |
+| 3 | **Command-to-answer latency is still unmeasured.** C2-A's worst gap is sampled at the driver tick and its RX rate is a fake answering 1:1. Neither resolves the drive's own latency | **OPEN** - needs the listen-only analyser of `C2-E` |
+| 4 | **ICD 14.7's 40 ms `ATT_FRESH` budget is not verified**, and C2-A's numbers are explicitly not a claim about it | **OPEN** - blocks step 3f |
+| 5 | **The speed-limit ramp is unwritten.** C2-A's hold frame carries the full `PNU_PVEL` from its first frame, which is safe only because its target is the angle already measured. The first frame that carries a **different** target is C2-B's, and that one needs the ramp | **DEFERRED to C2-B** |
+| 6 | **A second entry to RUN re-stamps nothing.** `advance_commanded()` would use the 50 ms clamp, a 2.25 deg first step at 45 deg/s. Not reachable today - `request_clear_errors()` has no caller - and C2-B must not make it reachable without re-stamping the slew clock | **OPEN** - `GIMBAL-008` |
+| 7 | **Nothing here has run on a motor.** Every figure above is SITL against a fake that answers one frame per command by construction | **OPEN** - A8 is the procedure that closes it |
 
 ## GIMBAL-002 - homing must be redesigned for Pos-Vel, and its values are unmeasured
 

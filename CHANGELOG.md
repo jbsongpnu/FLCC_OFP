@@ -21,6 +21,73 @@ A feature exercised only in SITL is **not** hardware-verified. Entries say so ex
 
 ---
 
+## Firmware, 2026-12-07 - C2-A reaches RUN and holds, commanding no movement (no version bump)
+
+**`GIMBAL-001` stage C2-A.** `CAN_Dn_PNU_GRUN`, index 35, default **0**. `PNU_OFP V5.1.31` is
+unchanged. **No hardware has run this.**
+
+**What it does.** With `GRUN` set, INIT runs **the same detect-then-verify sequence C1 runs** -
+one axis at a time, CLEAR, ENABLE, `Pos-Vel(0, 0)` at 100 ms, five answers over 500 ms with a
+250 ms worst-gap bound, all three axes - then seeds the command from a measurement **no older
+than 20 ms**, holds exactly that angle for **1000 ms** while measuring the command and feedback
+rates, and enters RUN still holding it.
+
+**It never commands movement, and that is the stage rather than a limitation.** `set_target()`
+returns early for the whole session, so no mount target is ever accepted; what would move the
+mount is C2-B and C2-B is not written. The driver reaches RUN so the measurement continues past
+the window and so `GIMBAL-009`'s RUN status rules apply to it.
+
+**`State::HOLD = 8`, appended** - `GIMB`'s `St` column logs the raw value and 0 to 7 are fixed by
+every log already recorded on hardware. New dataflash record **`GHLD`**, one row per axis when
+the window closes: `TX, RX, El, MxG, Mis, Mov, TxF`.
+
+**The INIT and ALIGN frames are byte-identical to C1's.** That is the sequence three real
+GL60 II drives have passed twice, and changing it would make the hardware evidence stop applying
+to the path that flies. `run_commission()` was split so both callers share one implementation -
+`run_comm_sequence()` returns a `CommOutcome` and decides nothing about the ending.
+
+**The hold target is written directly and is NOT clamped.** Two of the three angles measured on
+the bench lie outside the default clamps - roll -31.1 against 30 deg, yaw +35.4 against 20 - and
+with no homing the clamp is centred on the encoder zero. Pushing the hold target through it
+would turn the hold into a correction sweep of up to 15 degrees on its first frame. **An encoder
+reading outside the configured bounds is reported and held, never corrected.** This diverges
+deliberately from the architecture review's proposal to *refuse* RUN in that case; the refusal,
+or a measured origin, stays a C2-B prerequisite.
+
+**A `GRUN` session cannot fly.** `healthy()` is false throughout, RUN included, so the pre-arm
+check stops it; arming during the hold or in RUN faults within tens of milliseconds; zero-setting
+is locked out for the boot. The backend **refuses to start** with `SLEW = 0`, with `HOME = 1`, or
+with `GCMI = 1` - refusing rather than silently disabling C2-A, so an operator cannot believe a
+hold is protecting the payload when nothing is.
+
+**Unit test** - 45 of 45 pass, seven new in `PNUGimbalC2A`: the unclamped hold target against the
+three measured bench angles, the 20 ms seed bound and its three failure reasons, the timing
+constants hanging together, `allow_motion()`/`allow_transmit()` across all nine states, the probe
+gate confined to COMMISSION and - only under `GRUN` - INIT and ALIGN, and `healthy()` false.
+
+**SITL** - 18 cases against the fake gimbal in `posvel-only` mode, all passing. Three axes
+verified in **621-637 ms**; ALIGN to HOLD in **15-35 ms**; `GIMB.Cmd` **bit-identical** across
+`HOLD -> RUN`, so there is no position step; **`moved 0.00 deg` on every axis in every run**;
+feedback loss, an injected `0xA` overcurrent, and arming each fault the hold within 34-818 ms and
+**never reach RUN**. An axis parked at 25 deg with a 20 deg clamp was held at 25 deg and warned
+about, not corrected. The two `GRUN = 0` regressions are unchanged: an autonomous drive reaches
+RUN at t = 0.012 s, a command-response drive still times out into FAULT at t = 5.000 s.
+
+**Measured rates, nominal run:** TX 101, RX 101 over 1003 ms = **100 Hz each way**, worst gap
+**1 ms**, 1 missed command, 0 CAN TX failures. **These are not an `ATT_FRESH` result and the
+firmware says so on the GCS** - they are FC-side counts against a fake that answers one frame per
+command by construction. ICD 14.7's 40 ms budget still needs a listen-only analyser.
+
+**Build** - CubeOrangePlus, 1 752 052 B flash used, 214 024 B free: **+3 128 B** over the C1
+hardening commit, for a feature that is off by default.
+
+**Still open before C2-B:** the unmeasured origin (`GIMBAL-007`), the unverified continuous
+torque limit (`GIMBAL-006`), command-to-answer latency, the `ATT_FRESH` budget, the speed-limit
+ramp, and the fact that **nothing here has run on a motor**. The hardware procedure is in
+`ISSUES.md` section A8.
+
+---
+
 ## Verification, 2026-12-07 - D1, D2 and D3 pass on hardware (no version bump)
 
 **No code changed in this entry.** It records the bench result for the C1 hardening committed
