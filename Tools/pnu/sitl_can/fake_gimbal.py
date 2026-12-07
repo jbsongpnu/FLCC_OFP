@@ -35,7 +35,7 @@ timer that must expire - testable without pretending to model a drive nobody has
 
 Console commands on stdin: status, axes, fault AXIS CODE, clear [AXIS], temp AXIS D M,
 pos AXIS DEG, vel AXIS DEG_S, torque AXIS NM, freeze [AXIS], thaw [AXIS],
-travel AXIS LOW HIGH, stiffness X, stall-torque NM, fb per-command|periodic N|off,
+travel AXIS LOW HIGH, stiffness X, stall-torque NM, fb per-command|posvel-only|periodic N|off,
 silent, resume, help, quit.  SIGUSR1 toggles silence, for scripted tests.
 
 AP_FLAKE8_CLEAN
@@ -185,7 +185,7 @@ class FakeGimbal(object):
                         '' if self.verbose else
                         '  (further frames on this id are counted, not logged)'))
 
-        if self.fb_mode == 'per-command':
+        if self.fb_mode in ('per-command', 'posvel-only'):
             self.send_feedback(axis)
 
     def decode_motion(self, axis, mode, dlc, data):
@@ -224,6 +224,12 @@ class FakeGimbal(object):
         # sec 3 : the universal commands have no documented acknowledgement, so none is
         # invented.  Whether they produce a feedback frame is part of the same unknown
         # as every other feedback trigger, so they follow --fb-mode like anything else.
+        #
+        # 'posvel-only' is deliberately absent here.  It models what the GL60 II on the
+        # bench actually did on 2026-12-08: CLEAR and ENABLE drew no frame at all, an
+        # ordinary motion command drew one whether or not the drive had been enabled.
+        # That asymmetry is the whole reason GIMBAL-001 stage C exists, so the fake has
+        # to be able to reproduce it rather than being told about it.
         if self.fb_mode == 'per-command':
             self.send_feedback(axis)
 
@@ -311,7 +317,7 @@ class FakeGimbal(object):
                      'pos AXIS DEG | vel AXIS DEG_S | torque AXIS NM | '
                      'freeze [AXIS] | thaw [AXIS] | travel AXIS LOW HIGH | '
                      'stiffness X | stall-torque NM | '
-                     'fb per-command|periodic N|off | silent | resume | quit')
+                     'fb per-command|posvel-only|periodic N|off | silent | resume | quit')
             self.log('    freeze hands position, velocity and torque to the console - '
                      'script the samples instead of deriving them')
         else:
@@ -449,7 +455,7 @@ class FakeGimbal(object):
 
     def set_fb_mode(self, args):
         if not args:
-            self.log('usage: fb per-command | periodic RATE_HZ | off')
+            self.log('usage: fb per-command | posvel-only | periodic RATE_HZ | off')
             return
         mode = args[0].lower()
         if mode == 'periodic':
@@ -469,6 +475,8 @@ class FakeGimbal(object):
             return 'periodic %.1f Hz per axis' % self.fb_rate
         if self.fb_mode == 'off':
             return 'off'
+        if self.fb_mode == 'posvel-only':
+            return 'one frame per motion command, none for a universal command'
         return 'one frame per command received'
 
     def summary(self):
@@ -561,7 +569,7 @@ def main():
     parser.add_argument('--freeze', action='store_true',
                         help='start with every axis in scripted mode, kinematics off')
     parser.add_argument('--fb-mode', default='per-command',
-                        choices=('per-command', 'periodic', 'off'),
+                        choices=('per-command', 'posvel-only', 'periodic', 'off'),
                         help='what triggers a feedback frame - UNSPECIFIED by the manual')
     parser.add_argument('--fb-rate', type=float, default=50.0,
                         help='frames per second per axis when --fb-mode periodic')

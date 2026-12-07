@@ -44,6 +44,11 @@ LIMITS = icd.Limits()
 # default, not a constant, so take it from the one place that owns it
 ROLL_ID = DEFAULT_MOTOR_IDS[0]
 
+# the stage C1 commissioning probe: Pos-Vel, position 0 rad, speed limit 0 rad/s.
+# Eight zero bytes, which in THIS mode is a well formed command that moves nothing -
+# see AP_PNUGimbal_CubeMars::send_probe().
+PROBE_PAYLOAD = struct.pack('<ff', 0.0, 0.0)
+
 
 def make_gimbal(**kwargs):
     '''a FakeGimbal with no socket, recording what it would have transmitted'''
@@ -236,6 +241,41 @@ def test_feedback_modes():
     periodic._next_fb = 0.0
     periodic.tick(1.0)
     assert len(periodic.sent) == 3, 'periodic mode sends one frame per axis'
+
+
+def test_posvel_only_answers_motion_and_ignores_the_universal_commands():
+    """GIMBAL-001 stage C, bench 2026-12-08.
+
+    What the GL60 II actually did: CLEAR drew nothing, ENABLE drew nothing, and an
+    ordinary Pos-Vel command drew a feedback frame whether or not the drive had ever
+    been enabled.  That last clause is the trap - a frame is evidence of a wire, not
+    of a control mode - and it is why the commissioning verdict needs the status
+    nibble as well as the frame.
+    """
+    gimbal = make_gimbal(mode=icd.MODE_POSVEL, fb_mode='posvel-only')
+    can_id = icd.command_id(icd.MODE_POSVEL, ROLL_ID)
+
+    gimbal.handle_frame(frame(can_id, icd.build_universal(icd.UNIVERSAL_CLEAR_ERRORS)))
+    assert gimbal.sent == [], 'CLEAR must draw no feedback frame'
+    gimbal.handle_frame(frame(can_id, icd.build_universal(icd.UNIVERSAL_ENABLE)))
+    assert gimbal.sent == [], 'ENABLE must draw no feedback frame'
+
+    gimbal.handle_frame(frame(can_id, PROBE_PAYLOAD))
+    assert len(gimbal.sent) == 1, 'a Pos-Vel command must draw exactly one frame'
+    fb = icd.decode_feedback(gimbal.sent[0][1], LIMITS)
+    assert fb['motor_id_low4'] == ROLL_ID & 0x0F
+    assert fb['status'] == icd.STATUS_ENABLED, 'this one was enabled first'
+
+    # and a drive that is NOT in control mode answers the very same command, reporting
+    # DISABLED.  A commissioning pass that only counted frames would call this a success,
+    # which is exactly the mistake comm_judge() is written to refuse.
+    off = make_gimbal(mode=icd.MODE_POSVEL, fb_mode='posvel-only')
+    off.handle_frame(frame(can_id, icd.build_universal(icd.UNIVERSAL_DISABLE)))
+    assert off.sent == [], 'DISABLE must draw no feedback frame either'
+    off.handle_frame(frame(can_id, PROBE_PAYLOAD))
+    assert len(off.sent) == 1
+    fb = icd.decode_feedback(off.sent[0][1], LIMITS)
+    assert fb['status'] == icd.STATUS_DISABLED
 
 
 def test_the_universal_commands_reach_the_model():

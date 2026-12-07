@@ -33,6 +33,7 @@ GIMBAL_HOME=0
 GIMBAL_MODE=mit
 FB_MODE=periodic
 FB_RATE=50
+MOTOR_IDS=
 HOME_LOC=35.2345,129.0789,10,0
 SPEEDUP=1
 WIPE=1
@@ -61,8 +62,13 @@ Starts the three fakes on one vcan0, then SITL, then holds until Ctrl-C.
                     --mode from one place, because the two must agree: the fake drops
                     every frame whose mode bits do not match, so a mismatch looks exactly
                     like a dead motor
-  --fb-mode M       gimbal feedback trigger: periodic|per-command|off (default periodic)
+  --fb-mode M       gimbal feedback trigger: periodic|per-command|posvel-only|off
+                    (default periodic).  posvel-only models what the GL60 II did on the
+                    bench: nothing answers CLEAR or ENABLE, a motion command answers
   --fb-rate HZ      feedback rate for --fb-mode periodic (default 50)
+  --motor-ids L     the fake's three motor ids (default 3,2,1).  Give ids the FC does
+                    not address to model a bench that has fewer than three drives on it:
+                    3,14,15 is the one-motor GIMBAL-001 commissioning setup
   --home L          SITL home as lat,lng,alt,hdg (default 35.2345,129.0789,10,0)
   --speedup X       SITL speedup (default 1; the fakes run in real time, so leave it)
   --no-wipe         keep the existing eeprom.bin instead of starting from the defaults
@@ -110,6 +116,7 @@ while [ $# -gt 0 ]; do
         --gimbal-mode)  GIMBAL_MODE=$2; shift 2 ;;
         --fb-mode)      FB_MODE=$2; shift 2 ;;
         --fb-rate)      FB_RATE=$2; shift 2 ;;
+        --motor-ids)    MOTOR_IDS=$2; shift 2 ;;
         --home)         HOME_LOC=$2; shift 2 ;;
         --speedup)      SPEEDUP=$2; shift 2 ;;
         --no-wipe)      WIPE=0; shift ;;
@@ -277,8 +284,10 @@ exec 8<>"$OUT/sar.fifo"
 exec 9<>"$OUT/pmu.fifo"
 
 echo "--- starting the fakes on $IFACE ---"
+GIMBAL_IDS=
+if [ -n "$MOTOR_IDS" ]; then GIMBAL_IDS="--motor-ids $MOTOR_IDS"; fi
 "$TOOLS/fake_gimbal.py" --interface "$IFACE" --mode "$GIMBAL_MODE" \
-    --fb-mode "$FB_MODE" --fb-rate "$FB_RATE" \
+    --fb-mode "$FB_MODE" --fb-rate "$FB_RATE" $GIMBAL_IDS \
     $VFLAG < "$OUT/gimbal.fifo" 2>&1 | stamp > "$OUT/gimbal.log" &
 "$TOOLS/fake_sar.py" --interface "$IFACE" --counter 777000 \
     $VFLAG < "$OUT/sar.fifo" 2>&1 | stamp > "$OUT/sar.log" &
