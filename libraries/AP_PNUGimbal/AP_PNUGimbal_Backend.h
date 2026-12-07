@@ -151,6 +151,21 @@
 // window and a parameter would cost an index for a number nobody tunes in the field.
 #define AP_PNUGIMBAL_HOLD_MS         (1000U)
 
+// How often the RUN half of the measurement reports and starts a fresh window.  The hold
+// window answers "did the link survive the first second"; this answers "is it still there
+// a minute later", which is a different question and the one a bench session spends its
+// time on.  5 s is 500 commands per axis at the driver rate - enough for a worst-gap
+// figure to mean something, short enough that an operator watching the GCS sees a problem
+// while the mount is still in front of them.
+#define AP_PNUGIMBAL_RUN_REPORT_MS   (5000U)
+
+// The phase marker written to GHLD's Ph column, so a log holds the hold window and the RUN
+// windows as separate, comparable rows rather than one running total.  INIT and ALIGN are
+// deliberately absent: GCMI already carries those, measured at the 100 ms probe period
+// instead of the command period, and the two are not the same measurement.
+#define AP_PNUGIMBAL_RATE_PHASE_HOLD (0U)
+#define AP_PNUGIMBAL_RATE_PHASE_RUN  (1U)
+
 // SLEW LIMITER TIMING.  advance_commanded() measures the interval between its own calls
 // rather than assuming AP_PNU_CAN_LOOP_HZ, so that CAN_Dn_PNU_SLEW means degrees per
 // second whatever the driver thread is actually doing - PNUCAN-001.  Two bounds are
@@ -562,6 +577,38 @@ protected:
     // This is logging state and nothing reads it for control.
     void note_position_sent(uint8_t axis, float position_rad);
 
+    // GIMBAL-001 stage C2-A.  The RECEIVE side of the same measurement, called by the
+    // protocol backend the moment a feedback frame has been accepted and stored - which
+    // is the only place the true arrival time exists.
+    //
+    // WHY IT CANNOT BE DONE FROM THE DRIVER TICK.  update() samples once per tick, and
+    // the tick runs immediately after the RX drain that has just stamped the frame, so a
+    // sampled age reads near zero whatever the inter-arrival time was.  At the 100 ms
+    // probe period of C1 that error is small and the sampled age is a usable proxy; at a
+    // 10 ms command period the proxy collapses entirely.  Measured in SITL, 2026-12-07:
+    // a 100 Hz stream reported a worst "gap" of 1 ms.
+    //
+    // No locking.  rx_spin() and tx_spin() are both called from AP_PNU_CAN::loop(), so
+    // this and note_position_sent() run on the same thread, in that order, every tick.
+    void note_feedback_received(uint8_t axis);
+
+    // TEST FIXTURE ACCESS, read only, and nothing in production uses them.  The window's
+    // counters are read in one place on the vehicle - rate_report(), which reports to a
+    // ground station - and GCS::_singleton is nullptr in a unit test binary, so without
+    // plain readers the measurement cannot be checked off-vehicle at all.
+    uint32_t rate_max_gap_us(uint8_t axis) const {
+        return (axis < AP_PNUGIMBAL_NUM_AXES) ? _rate_max_gap_us[axis] : 0;
+    }
+    uint32_t rate_max_age_ms(uint8_t axis) const {
+        return (axis < AP_PNUGIMBAL_NUM_AXES) ? _rate_max_age_ms[axis] : 0;
+    }
+    bool rate_is_active(void) const { return _rate_active; }
+
+    // Protected for the same fixture: it opens a measurement window without any of the
+    // state machine around it, which is what lets a test feed arrivals by hand.  The
+    // production callers are enter_hold() and the RUN arm.
+    void rate_open(uint32_t now_ms, uint8_t phase);
+
     // Discard the origin - the measured midpoint and the homed flag together.  Protected
     // beside report_axis_fault() and for the same reason: it is lifecycle state that a
     // protocol backend may have cause to invalidate, for instance on a decoded power-on
@@ -678,11 +725,11 @@ private:
     // GIMBAL-001 stage C2-A.
     void enter_hold(void);
     void run_hold(uint32_t now_ms);
-    void rate_sample(uint32_t now_ms);    // worst feedback age, per axis
-    void hold_report(uint32_t now_ms);
+    void rate_sample(uint32_t now_ms);    // worst feedback AGE, per axis - not the gap
+    void rate_report(uint32_t now_ms, bool verbose);
     void report_hold_refusal(uint8_t axis);
 #if HAL_LOGGING_ENABLED
-    void log_hold(uint32_t now_ms);
+    void log_rate(uint32_t now_ms);
 #endif
 
     // AP_PNUGimbal_Homing.cpp
@@ -766,22 +813,39 @@ private:
     uint32_t _hold_refused_cnt = 0;
     uint32_t _last_hold_refusal_ms = 0;
 
-    // C2-A rate instrumentation.  Opened by enter_hold() and left running into RUN, so
-    // the hold window is the first second of a measurement that keeps going.
+    // C2-A rate instrumentation.  Opened by enter_hold() for the hold window, then
+    // re-opened at HOLD -> RUN and every AP_PNUGIMBAL_RUN_REPORT_MS after it, so the three
+    // phases of a session are separate measurements rather than one running total.
+    // INIT and ALIGN are covered by GCMI and are not counted here.
     //
-    // WHAT EACH ONE IS, because three of them are easy to confuse:
+    // WHAT EACH ONE IS, because several of them are easy to confuse:
     //   _rate_tx        position-carrying frames the INTERFACE ACCEPTED, per axis
     //   _rate_rx_base   feedback.frame_cnt when the window opened; RX is the delta
-    //   _rate_max_gap   worst feedback AGE sampled at the driver tick, so it is the true
-    //                   inter-arrival gap to within one tick and never under-reports it
-    //   _rate_miss      commands after which no new frame had arrived by the NEXT command
+    //   _rate_max_gap_us  THE WORST INTERVAL BETWEEN TWO ACCEPTED FRAMES, measured at
+    //                   arrival by note_feedback_received() and in MICROSECONDS.  This is
+    //                   the real inter-arrival gap; nothing sampled at the driver tick can
+    //                   be, for the reason given on that method
+    //   _rate_max_age_ms  the worst feedback age sampled ONCE PER TICK.  Kept because it
+    //                   is what check_feedback_timeout() and GIMBAL-009 actually act on,
+    //                   and it is NOT a gap - on a stream answered every tick it reads
+    //                   near zero by construction
+    //   _rate_miss      commands after which no new frame had arrived by the time the NEXT
+    //                   command went out.  AN UPPER BOUND ON LOSSES, NOT A LOSS COUNT: a
+    //                   response that was merely one tick late counts here.  The losses
+    //                   are TX - RX at the window's close, logged separately as Uns
+    //   _rate_prev_rx_us  arrival time of the previous accepted frame, per axis
     bool _rate_active = false;
+    uint8_t _rate_phase = 0;             // 0 = the initial hold window, 1 = RUN
     uint32_t _rate_started_ms = 0;
+    uint32_t _rate_report_ms = 0;        // when the current window opened, for the period
     uint32_t _rate_tx[AP_PNUGIMBAL_NUM_AXES] = {};
     uint32_t _rate_rx_base[AP_PNUGIMBAL_NUM_AXES] = {};
-    uint32_t _rate_max_gap_ms[AP_PNUGIMBAL_NUM_AXES] = {};
+    uint32_t _rate_max_gap_us[AP_PNUGIMBAL_NUM_AXES] = {};
+    uint32_t _rate_max_age_ms[AP_PNUGIMBAL_NUM_AXES] = {};
     uint32_t _rate_miss[AP_PNUGIMBAL_NUM_AXES] = {};
     uint32_t _rate_last_fc[AP_PNUGIMBAL_NUM_AXES] = {};
+    uint32_t _rate_prev_rx_us[AP_PNUGIMBAL_NUM_AXES] = {};
+    bool _rate_prev_rx_valid[AP_PNUGIMBAL_NUM_AXES] = {};
 
     // HOMING.  All angles are in the pre-zero encoder frame, which is relative to wherever
     // the mount powered up - that is the whole reason this sequence exists.

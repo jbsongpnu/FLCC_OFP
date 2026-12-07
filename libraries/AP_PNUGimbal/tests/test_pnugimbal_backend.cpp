@@ -160,6 +160,11 @@ public:
     bool probe_allowed(uint8_t axis) const { return probe_due(axis); }
     void arm_probe(uint8_t axis) { _probe_due[axis] = true; }
 
+    void open_window(uint8_t phase) { rate_open(AP_HAL::millis(), phase); }
+    void note_rx(uint8_t axis) { note_feedback_received(axis); }
+    uint32_t gap_us(uint8_t axis) const { return rate_max_gap_us(axis); }
+    bool window_open(void) const { return rate_is_active(); }
+
     // ONE AP_PNU_CAN EXISTS IN THIS BINARY and therefore one backend, so a test that
     // leaves state behind changes what the next one sees.  Everything the C2-A tests
     // touch is put back here, at the top of each of them.
@@ -904,6 +909,73 @@ TEST(PNUGimbalC2A, ABenchSessionNeverReportsHealthy)
 
     backend.force_state(Gimbal::State::HOLD);
     EXPECT_FALSE(backend.healthy());
+}
+
+// Spin until the microsecond clock has advanced.  A busy wait rather than a sleep: the
+// quantity under test is read from AP_HAL::micros() inside the driver, so the test has to
+// move that same clock and not a scheduler the driver never consults.
+static void burn_us(uint32_t us)
+{
+    const uint32_t start_us = AP_HAL::micros();
+    while ((AP_HAL::micros() - start_us) < us) {
+    }
+}
+
+// THE DEFECT THIS PINS.  Until 2026-12-07 the "worst gap" was the worst feedback AGE
+// sampled once per driver tick, and the tick runs immediately after the RX drain that
+// stamped the frame - so a 100 Hz stream reported a worst gap of 1 ms.  The gap has to be
+// measured where the frame arrives.
+TEST(PNUGimbalC2A, TheGapIsMeasuredBetweenArrivalsAndNotAtTheTick)
+{
+    TestBackend &backend = gimbal();
+    backend.reset_c2();
+    backend.open_window(AP_PNUGIMBAL_RATE_PHASE_HOLD);
+    EXPECT_TRUE(backend.window_open());
+
+    // ONE ARRIVAL IS NOT A GAP.  There is nothing to measure an interval from, and
+    // inventing one from the window's start would report the acquisition delay as a gap.
+    backend.note_rx(0);
+    EXPECT_EQ(0U, backend.gap_us(0));
+
+    burn_us(2000);
+    backend.note_rx(0);
+    EXPECT_GE(backend.gap_us(0), 1500U);
+
+    // PER AXIS.  Axis 0 has now seen a gap; the axes that received nothing report none.
+    EXPECT_EQ(0U, backend.gap_us(1));
+    EXPECT_EQ(0U, backend.gap_us(2));
+
+    // THE WORST, not the last: a shorter interval afterwards does not lower it.
+    const uint32_t worst_us = backend.gap_us(0);
+    backend.note_rx(0);
+    EXPECT_EQ(worst_us, backend.gap_us(0));
+}
+
+// A window boundary must not manufacture a figure.  rate_open() deliberately forgets the
+// previous arrival, so the first frame of a new window is measured from the second one and
+// never from however long the gap to the old window happened to be.
+TEST(PNUGimbalC2A, AWindowBoundaryCannotManufactureAGap)
+{
+    TestBackend &backend = gimbal();
+    backend.reset_c2();
+    backend.open_window(AP_PNUGIMBAL_RATE_PHASE_HOLD);
+
+    backend.note_rx(1);
+    burn_us(3000);
+    backend.note_rx(1);
+    EXPECT_GE(backend.gap_us(1), 2500U);
+
+    backend.open_window(AP_PNUGIMBAL_RATE_PHASE_RUN);
+    EXPECT_EQ(0U, backend.gap_us(1));
+
+    burn_us(1000);
+    backend.note_rx(1);
+    EXPECT_EQ(0U, backend.gap_us(1));
+
+    burn_us(1000);
+    backend.note_rx(1);
+    EXPECT_GE(backend.gap_us(1), 500U);
+    EXPECT_LT(backend.gap_us(1), 2500U);
 }
 
 #endif  // AP_PNUGIMBAL_ENABLED

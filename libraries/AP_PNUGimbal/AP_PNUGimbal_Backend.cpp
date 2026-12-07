@@ -575,9 +575,16 @@ void AP_PNUGimbal_Backend::run_state_machine(void)
                 return;
             }
         }
-        // C2-A's measurement does not stop at the end of the hold window - the window is
-        // its first second.  Does nothing unless enter_hold() opened it.
+        // C2-A's measurement does not stop at the end of the hold window, and it does not
+        // run on as one total either: RUN gets its own windows, so "the link during the
+        // hold" and "the link a minute into RUN" are separate numbers.  Both calls do
+        // nothing unless enter_hold() opened the measurement.
         rate_sample(now_ms);
+        if (_rate_active &&
+            ((now_ms - _rate_report_ms) >= AP_PNUGIMBAL_RUN_REPORT_MS)) {
+            rate_report(now_ms, false);
+            rate_open(now_ms, AP_PNUGIMBAL_RATE_PHASE_RUN);
+        }
         return;
 
     case State::MAINTENANCE:
@@ -1360,17 +1367,7 @@ void AP_PNUGimbal_Backend::enter_hold(void)
 
     hold_seed_targets();
 
-    // Open the measurement window.  It stays open into RUN: the hold is its first second.
-    _rate_active = true;
-    _rate_started_ms = now_ms;
-    for (uint8_t axis = 0; axis < AP_PNUGIMBAL_NUM_AXES; axis++) {
-        _rate_tx[axis] = 0;
-        _rate_miss[axis] = 0;
-        _rate_max_gap_ms[axis] = 0;
-        _rate_rx_base[axis] = _axis[axis].feedback.frame_cnt;
-        _rate_last_fc[axis] = _axis[axis].feedback.frame_cnt;
-    }
-    snapshot_can_base();
+    rate_open(now_ms, AP_PNUGIMBAL_RATE_PHASE_HOLD);
 
     GCS_SEND_TEXT(MAV_SEVERITY_INFO,
                   "PNUGimbal: C2 hold %u ms at r%.1f p%.1f y%.1f deg, PVEL %.1f deg/s",
@@ -1393,8 +1390,78 @@ void AP_PNUGimbal_Backend::enter_hold(void)
     }
 }
 
-// The worst feedback age seen since the window opened, per axis.  Sampled at the driver
-// tick, so it is the true inter-arrival gap to within one tick and never under-reports it.
+// Start a measurement window, discarding whatever the previous one accumulated.
+//
+// EVERY COUNTER IS RE-BASELINED, including the CAN interface statistics, so each window's
+// numbers belong to that window alone.  The arrival-time history is deliberately NOT
+// carried across: the first frame of a new window has no predecessor inside it, and
+// measuring a gap across the boundary would charge one window with the other's silence.
+void AP_PNUGimbal_Backend::rate_open(uint32_t now_ms, uint8_t phase)
+{
+    _rate_active = true;
+    _rate_phase = phase;
+    _rate_started_ms = now_ms;
+    _rate_report_ms = now_ms;
+
+    for (uint8_t axis = 0; axis < AP_PNUGIMBAL_NUM_AXES; axis++) {
+        const uint32_t fc = _axis[axis].feedback.frame_cnt;
+        _rate_tx[axis] = 0;
+        _rate_miss[axis] = 0;
+        _rate_max_gap_us[axis] = 0;
+        _rate_max_age_ms[axis] = 0;
+        _rate_rx_base[axis] = fc;
+        _rate_last_fc[axis] = fc;
+        _rate_prev_rx_valid[axis] = false;
+        _rate_prev_rx_us[axis] = 0;
+    }
+
+    snapshot_can_base();
+}
+
+// THE REAL INTER-ARRIVAL GAP, measured where the frame actually arrives.
+//
+// This is the correction to the first C2-A measurement.  rate_sample() below samples the
+// feedback AGE once per driver tick, and the tick runs immediately after the RX drain that
+// has just stamped the frame - so on a stream that answers every command the age is near
+// zero at every sample, and the first SITL run duly reported a worst "gap" of 1 ms on a
+// 10 ms stream.  Worse, a genuinely missed answer showed up as roughly one tick LESS than
+// the gap it caused, because the age resets as soon as the late frame lands.  A metric
+// that UNDER-reports the quantity GIMBAL-009's fault threshold is set against is worse
+// than no metric at all.
+//
+// Microseconds, not milliseconds: the interval being measured is about 10 000 us, and a
+// 1 ms quantisation is a 10 per cent error on every sample of it.
+//
+// ONE LIMIT, STATED RATHER THAN HIDDEN.  This is the interval between frames being
+// ACCEPTED BY THIS DRIVER, which includes the RX drain's own scheduling.  It is NOT the
+// interval between frames on the wire and must never be reported as CAN latency; only a
+// listen-only analyser measures that - GIMBAL-001 section C2-E.
+//
+// No locking: rx_spin() and tx_spin() are both called from AP_PNU_CAN::loop(), so this
+// and note_position_sent() run on the same thread, in that order, every tick.
+void AP_PNUGimbal_Backend::note_feedback_received(uint8_t axis)
+{
+    if ((axis >= AP_PNUGIMBAL_NUM_AXES) || !_rate_active) {
+        return;
+    }
+
+    const uint32_t now_us = AP_HAL::micros();
+    if (_rate_prev_rx_valid[axis]) {
+        // Unsigned, so micros() wrapping at 71 minutes still yields the true interval.
+        const uint32_t gap_us = now_us - _rate_prev_rx_us[axis];
+        if (gap_us > _rate_max_gap_us[axis]) {
+            _rate_max_gap_us[axis] = gap_us;
+        }
+    }
+    _rate_prev_rx_us[axis] = now_us;
+    _rate_prev_rx_valid[axis] = true;
+}
+
+// The worst feedback AGE seen since the window opened, per axis, sampled once per driver
+// tick.  KEPT, AND IT IS NOT A GAP - see note_feedback_received() for why a sampled age
+// cannot be one at this command rate.  It is retained because age is exactly what
+// check_feedback_timeout() and GIMBAL-009 act on, so the number that drives the 500 ms
+// fault is worth having beside the number that describes the link.
 void AP_PNUGimbal_Backend::rate_sample(uint32_t now_ms)
 {
     if (!_rate_active) {
@@ -1406,8 +1473,8 @@ void AP_PNUGimbal_Backend::rate_sample(uint32_t now_ms)
             continue;
         }
         const uint32_t age_ms = now_ms - fb.last_update_ms;
-        if (age_ms > _rate_max_gap_ms[axis]) {
-            _rate_max_gap_ms[axis] = age_ms;
+        if (age_ms > _rate_max_age_ms[axis]) {
+            _rate_max_age_ms[axis] = age_ms;
         }
     }
 }
@@ -1445,79 +1512,143 @@ void AP_PNUGimbal_Backend::run_hold(uint32_t now_ms)
         return;
     }
 
-    hold_report(now_ms);
+    rate_report(now_ms, true);
 
     // NO STEP AT THE END OF THE WINDOW.  commanded already equals target, set_target() is
     // refused for the whole session, and set_state(RUN) only clears the slew limiter's
     // interval - so the first RUN tick computes a zero error and sends the same frame.
+    //
+    // The command stream itself does not pause either: allow_motion() and allow_transmit()
+    // are true in both states and transmit() runs after run_state_machine() on this very
+    // tick, so the frame that goes out on the transition is the same frame as the one
+    // before it.  Only the measurement window is restarted.
     set_state(State::RUN, "initial hold complete");
+    rate_open(now_ms, AP_PNUGIMBAL_RATE_PHASE_RUN);
 }
 
-void AP_PNUGimbal_Backend::hold_report(uint32_t now_ms)
+// Close the current window: say what it measured, write it to the log.
+//
+// @verbose is true for the initial hold, which is the window an operator is watching the
+// shaft through and wants every number from.  The RUN windows that follow repeat every
+// five seconds, so they get one line naming the worst axis and leave the per-axis detail
+// to the GHLD record.
+void AP_PNUGimbal_Backend::rate_report(uint32_t now_ms, bool verbose)
 {
     const uint32_t elapsed_ms = now_ms - _rate_started_ms;
+    const char *phase = (_rate_phase == AP_PNUGIMBAL_RATE_PHASE_HOLD) ? "hold" : "run";
+
+    uint8_t worst_axis = 0;
+    uint32_t worst_gap_us = 0;
+    uint32_t total_unanswered = 0;
 
     for (uint8_t axis = 0; axis < AP_PNUGIMBAL_NUM_AXES; axis++) {
         const AP_PNUGimbal_Feedback &fb = _axis[axis].feedback;
         const uint32_t rx = fb.frame_cnt - _rate_rx_base[axis];
+        // UNANSWERED IS THE LOSS COUNT, and _rate_miss is not.  A command whose answer
+        // arrived one tick late is counted by _rate_miss and is not a loss; what was
+        // never answered at all is the shortfall of RX against TX at the close.  They are
+        // reported side by side because the pair is what tells the two cases apart.
+        const uint32_t unanswered = (_rate_tx[axis] > rx) ? (_rate_tx[axis] - rx) : 0;
+        total_unanswered += unanswered;
+
+        if (_rate_max_gap_us[axis] > worst_gap_us) {
+            worst_gap_us = _rate_max_gap_us[axis];
+            worst_axis = axis;
+        }
+
+        if (!verbose) {
+            continue;
+        }
+
         // Integer hertz from the counts and the window, so the number in the log is
         // arithmetic on what was counted rather than the rate anybody configured.
         const uint32_t tx_hz = (elapsed_ms > 0) ? ((_rate_tx[axis] * 1000U) / elapsed_ms) : 0;
         const uint32_t rx_hz = (elapsed_ms > 0) ? ((rx * 1000U) / elapsed_ms) : 0;
 
         GCS_SEND_TEXT(MAV_SEVERITY_INFO,
-                      "PNUGimbal: C2 %s tx %u (%u Hz) rx %u (%u Hz) in %u ms",
-                      axis_name(axis), (unsigned)_rate_tx[axis], (unsigned)tx_hz,
+                      "PNUGimbal: C2 %s %s tx %u (%u Hz) rx %u (%u Hz) in %u ms",
+                      phase, axis_name(axis), (unsigned)_rate_tx[axis], (unsigned)tx_hz,
                       (unsigned)rx, (unsigned)rx_hz, (unsigned)elapsed_ms);
         GCS_SEND_TEXT(MAV_SEVERITY_INFO,
-                      "PNUGimbal: C2 %s worst gap %u ms, %u missed, moved %.2f deg",
-                      axis_name(axis), (unsigned)_rate_max_gap_ms[axis],
-                      (unsigned)_rate_miss[axis],
+                      "PNUGimbal: C2 %s gap %u.%01u ms age %u ms late %u unans %u",
+                      axis_name(axis), (unsigned)(_rate_max_gap_us[axis] / 1000U),
+                      (unsigned)((_rate_max_gap_us[axis] % 1000U) / 100U),
+                      (unsigned)_rate_max_age_ms[axis], (unsigned)_rate_miss[axis],
+                      (unsigned)unanswered);
+        GCS_SEND_TEXT(MAV_SEVERITY_INFO,
+                      "PNUGimbal: C2 %s moved %.2f deg during the hold",
+                      axis_name(axis),
                       (double)degrees(fb.position_rad - _hold_rad[axis]));
     }
 
-    // Bus-wide, not per axis: the interface counts frames and not senders.
-    GCS_SEND_TEXT(MAV_SEVERITY_INFO, "PNUGimbal: C2 hold done, CAN tx ok %u failed %u",
-                  (unsigned)probe_tx_success_delta(), (unsigned)probe_tx_failed_delta());
+    if (!verbose) {
+        GCS_SEND_TEXT(MAV_SEVERITY_INFO,
+                      "PNUGimbal: C2 run %u ms, worst %s gap %u.%01u ms, unans %u, txfail %u",
+                      (unsigned)elapsed_ms, axis_name(worst_axis),
+                      (unsigned)(worst_gap_us / 1000U),
+                      (unsigned)((worst_gap_us % 1000U) / 100U),
+                      (unsigned)total_unanswered, (unsigned)probe_tx_failed_delta());
+    } else {
+        // Bus-wide, not per axis: the interface counts frames and not senders.
+        GCS_SEND_TEXT(MAV_SEVERITY_INFO, "PNUGimbal: C2 hold done, CAN tx ok %u failed %u",
+                      (unsigned)probe_tx_success_delta(),
+                      (unsigned)probe_tx_failed_delta());
 
-    // NOT A COMPLIANCE CLAIM.  The numbers above are an FC-side measurement of what this
-    // driver sent and what it processed; ICD 14.7's 40 ms ATT_FRESH budget is an end-to-end
-    // property that needs a listen-only analyser on the bus to settle.  Said here so the
-    // line cannot be read off a GCS log as a pass.
-    GCS_SEND_TEXT(MAV_SEVERITY_INFO,
-                  "PNUGimbal: C2 rates are FC-side, not an ATT_FRESH result");
+        // NOT A COMPLIANCE CLAIM, and not a wire measurement either.  The gap above is the
+        // interval between frames this driver ACCEPTED, which includes the RX drain's own
+        // scheduling; ICD 14.7's 40 ms ATT_FRESH budget is an end-to-end property and the
+        // wire needs a listen-only analyser.  Said on the GCS so the line cannot be read
+        // off a log as either one.
+        GCS_SEND_TEXT(MAV_SEVERITY_INFO,
+                      "PNUGimbal: C2 rates are FC-side, not wire or ATT_FRESH");
+    }
 
 #if HAL_LOGGING_ENABLED
-    log_hold(now_ms);
+    log_rate(now_ms);
 #endif
 }
 
 #if HAL_LOGGING_ENABLED
-// GHLD : one row per axis, written once, when the initial hold window closes.
+// GHLD : one row per axis, written when a measurement window closes - once for the initial
+// hold, then every AP_PNUGIMBAL_RUN_REPORT_MS while RUN keeps holding.
 //
 // GIMB already carries the per-sample evidence at 50 Hz and FCnt there gives the achieved
-// rate over any window.  This record is the SUMMARY of the one window that matters, in a
-// form that does not need deriving - including the two things GIMB cannot show, the count
-// of commands that went unanswered and the worst gap as the driver itself saw it.
-void AP_PNUGimbal_Backend::log_hold(uint32_t now_ms)
+// rate over any window.  This record is the SUMMARY of one window, in a form that does not
+// need deriving - including the things GIMB cannot show at all: the true inter-arrival
+// gap, the commands answered late, and the commands never answered.
+//
+// Ph SEPARATES THE PHASES, which is the whole reason the window restarts rather than
+// running on: 0 is the initial current-position hold, 1 is RUN. INIT and ALIGN are not
+// here - GCMI carries those, at the probe period rather than the command period.
+//
+// Gap IS IN MICROSECONDS and Age IS IN MILLISECONDS, and they are different quantities.
+// Gap is measured between arrivals; Age is sampled once per tick and reads near zero on a
+// healthy stream by construction.  See note_feedback_received().
+void AP_PNUGimbal_Backend::log_rate(uint32_t now_ms)
 {
     const uint32_t elapsed_ms = now_ms - _rate_started_ms;
     const uint32_t tx_fail = probe_tx_failed_delta();
 
     for (uint8_t axis = 0; axis < AP_PNUGIMBAL_NUM_AXES; axis++) {
         const AP_PNUGimbal_Feedback &fb = _axis[axis].feedback;
+        const uint32_t rx = fb.frame_cnt - _rate_rx_base[axis];
+        const uint32_t unanswered = (_rate_tx[axis] > rx) ? (_rate_tx[axis] - rx) : 0;
+
         AP::logger().Write("GHLD",
-                           "TimeUS,I,TX,RX,El,MxG,Mis,Mov,TxF",
-                           "s#--ss-d-",
-                           "F---CC-0-",
-                           "QBIIIHIfI",
+                           "TimeUS,I,Ph,TX,RX,El,Gap,Age,Late,Uns,Mov,TxF",
+                           "s#---sss--d-",
+                           "F----CFC--0-",
+                           "QBBIIIIHIIfI",
                            AP_HAL::micros64(),
                            axis,
+                           _rate_phase,
                            _rate_tx[axis],
-                           fb.frame_cnt - _rate_rx_base[axis],
+                           rx,
                            elapsed_ms,
-                           (uint16_t)MIN(_rate_max_gap_ms[axis], (uint32_t)UINT16_MAX),
+                           _rate_max_gap_us[axis],
+                           (uint16_t)MIN(_rate_max_age_ms[axis], (uint32_t)UINT16_MAX),
                            _rate_miss[axis],
+                           unanswered,
                            degrees(fb.position_rad - _hold_rad[axis]),
                            tx_fail);
     }
@@ -1996,10 +2127,16 @@ void AP_PNUGimbal_Backend::note_position_sent(uint8_t axis, float position_rad)
     }
     _rate_tx[axis]++;
     const uint32_t fc = _axis[axis].feedback.frame_cnt;
-    // A MISS IS A COMMAND THE DRIVE DID NOT ANSWER BEFORE THE NEXT ONE WENT OUT.  Judged
-    // from the second command onwards, because the first has nothing to be compared with,
-    // and from frame_cnt rather than a timer so a frame that arrived late still counts for
-    // the command it answered.
+    // "LATE", NOT "LOST".  This counts commands after which no new frame had arrived by
+    // the time the NEXT command went out - which a drive one tick behind produces just as
+    // readily as a drive that dropped the answer entirely.  It is an UPPER BOUND on
+    // losses.  The losses themselves are the shortfall of RX against TX at the window's
+    // close, which rate_report() computes separately and logs as Uns.
+    //
+    // Judged from the second command onwards, because the first has nothing to compare
+    // against - so the window's own boundary cannot manufacture a count.  The last command
+    // is never judged either: it is judged by its successor, which falls in the next
+    // window.  Both ends are therefore clean.
     if ((_rate_tx[axis] > 1) && (fc == _rate_last_fc[axis])) {
         _rate_miss[axis]++;
     }

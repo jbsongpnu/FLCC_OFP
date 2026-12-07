@@ -275,10 +275,11 @@ void AP_PNUGimbal_CubeMars::transmit(uint32_t tick)
             continue;
         }
 
-        // GIMBAL-001 stage C1.  AFTER the universals, so the wire order is deterministic -
-        // CLEAR, then ENABLE, then probes - and BEFORE the motion gate, because the whole
-        // point is a frame sent while allow_motion() is false.  probe_due() is itself
-        // gated on State::COMMISSION, so this branch cannot run in any other state.
+        // GIMBAL-001 stages C1 and C2-A.  AFTER the universals, so the wire order is
+        // deterministic - CLEAR, then ENABLE, then probes - and BEFORE the motion gate,
+        // because the whole point is a frame sent while allow_motion() is false.
+        // probe_due() decides the states: COMMISSION always, and INIT or ALIGN only while
+        // CAN_Dn_PNU_GRUN is set.  It cannot run in any other state.
         if (probe_due(axis)) {
             if (send_probe(axis)) {
                 probe_sent(axis);
@@ -286,8 +287,10 @@ void AP_PNUGimbal_CubeMars::transmit(uint32_t tick)
             continue;
         }
 
-        // allow_motion() is the state machine's gate and it is true only in RUN.  Nothing
-        // moves in INIT, ALIGN, MAINTENANCE or FAULT, whatever targets are sitting here.
+        // allow_motion() is the state machine's gate: RUN, HOMING, and the C2-A initial
+        // hold.  Nothing moves in INIT, ALIGN, STANDBY, COMMISSION, MAINTENANCE or FAULT,
+        // whatever targets are sitting here - and in ALIGN nothing could anyway, because
+        // seed_commanded_from_feedback() deliberately leaves target_valid clear.
         if (!allow_motion() || !commanded_valid(axis)) {
             continue;
         }
@@ -527,6 +530,11 @@ bool AP_PNUGimbal_CubeMars::handle_frame(const AP_HAL::CANFrame &frame)
         feedback.last_update_ms = AP_HAL::millis();
         feedback.valid = true;
         state.feedback = feedback;
+
+        // THE ONE PLACE A GAP CAN BE MEASURED.  Timed here, where the frame was accepted,
+        // because every later observer runs on the driver tick and a tick-sampled age is
+        // not an inter-arrival interval.  Does nothing unless a C2-A window is open.
+        note_feedback_received(axis);
         state.timeout_reported = false;
 
         if (status != prev_status) {
