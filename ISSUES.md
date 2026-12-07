@@ -30,9 +30,9 @@ Current status and plan are in `README.md`; the version-by-version record is in 
 
 | | |
 |---|---|
-| **Status** | OPEN. **Blocks step 3f**, and therefore 3g. A fix is proposed but **NOT IMPLEMENTED** - see *The commissioning blocker, and a plan to fix it*, below |
+| **Status** | OPEN. **Blocks step 3f**, and therefore 3g. **Stage B is implemented and SITL-verified, off by default, not bench-verified**; stage C is proposed only - see the two sections at the end of this issue |
 | **Component** | `libraries/AP_PNUGimbal/AP_PNUGimbal_Backend.cpp`, `AP_PNUGimbal_CubeMars.{h,cpp}` |
-| **Versions** | present since 5.1.13; exposed by the fake gimbal 2026-10-30 |
+| **Versions** | present since 5.1.13; exposed by the fake gimbal 2026-10-30; stage B instrumentation added 2026-12-07 within V5.1.31 |
 | **Related** | `SAR-001`, `GIMBAL-004`, `GIMBAL-006` (bench evidence capture), `GIMBAL-009` (log coverage), `CHANGELOG.md` V5.1.23 |
 
 **Description and impact.** `AP_PNUGimbal_Backend` treats feedback as a stream and faults when
@@ -347,7 +347,8 @@ minutes later from any GCS (MAVProxy `ftp get @SYS/can0_stats.txt`; Mission Plan
 |---|---|
 | `rx_received` | Non-zero proves the FC's CAN controller received frames. On a bus holding only the FC and one motor, that is the motor |
 | `tx_success` vs `tx_requests` | A CAN frame counts as transmitted only when acknowledged. `tx_success > 0` proves another node ACKed - a live peer at the correct bitrate - even before any feedback exists |
-| `tx_abort` | `AbortOnError` is passed at `AP_PNU_CAN.cpp:636` and honoured at `CANFDIface.cpp:836`. Non-zero with `tx_success == 0` is the signature of no ACKing peer: wrong bitrate, no transceiver, or motor unpowered |
+| `tx_timedout` | **The signature of no ACKing peer** - wrong bitrate, no transceiver, motor unpowered, or wiring. See the correction below: it is `tx_timedout` and not `tx_abort` that counts this, and the 2026-12-07 bench reading proves it |
+| `tx_abort` | `AbortOnError` is passed at `AP_PNU_CAN.cpp:636` and honoured at `CANFDIface.cpp:836`, but **it essentially cannot fire in this driver** - see the correction below. Treat a zero here as uninformative, not as good news |
 | `rx_overflow`, `rx_errors`, `num_busoff_err`, `ECR` | bus health |
 | `Std Timings: bitrate=` | confirms the bitrate the controller is actually running, which also answers the open bitrate question in the checklist above |
 
@@ -402,7 +403,7 @@ read `@SYS/can0_stats.txt`.
 |---|---|---|
 | `tx_success > 0`, `rx_received > 0` | The drive answered CLEAR and/or ENABLE. The drive is command-response and the only gap is that the FC stops asking | Stage B is sufficient |
 | `tx_success > 0`, `rx_received == 0` | A node is ACKing but answering nothing. Either the universal commands do not elicit feedback, or the drive is mis-configured | Stage B first, then Stage C |
-| `tx_success == 0`, `tx_abort > 0` | Nothing is on the bus at this bitrate | Not a firmware problem - bitrate, transceiver, termination, wiring |
+| `tx_success == 0`, `tx_timedout > 0` | Nothing is on the bus at this bitrate | Not a firmware problem - bitrate, transceiver, termination, wiring |
 
 **Stage A must be run before any firmware change.** It is free and it decides which probe is
 needed.
@@ -481,7 +482,8 @@ A new parameter, off by default, honoured in INIT only.
    not measured:** a continuous probe into an empty bus reaches error-passive and then bus-off
    within about a second, where today's six-frame burst stops well short. Required mitigations:
    stop the probe after a bounded number of consecutive `send_frame()` failures, and read
-   `tx_abort` and `num_busoff_err` from `@SYS/can0_stats.txt` after every probe run.
+   `tx_timedout`, `tx_abort` and `num_busoff_err` from `@SYS/can0_stats.txt` after every probe
+   run.
 3. **The probe left enabled in flight.** Mitigated by the disarmed condition and by INIT-only
    scope, and `@RebootRequired` is deliberately **not** set so the operator can turn it off
    without a reboot.
@@ -512,6 +514,221 @@ measured from a raw trace.
 - Whether the drive's reported position is absolute or power-on relative, which decides whether
   a `0.0f` first target is near or far from the shaft's actual position.
 - The continuous torque the drive will apply while holding a Pos-Vel target - `GIMBAL-006`.
+
+### Stage B implemented, 2026-12-07 - delayed INIT and a repeated-ENABLE probe
+
+**IMPLEMENTED AND SITL-VERIFIED. NOT BENCH-VERIFIED.** Both features are **off by default**
+and a firmware with both at their defaults behaves exactly as `94ab75f3d0` did.
+
+#### The bench reading this answers
+
+A GL60 II run on 2026-12-07 recorded, from `@SYS/can0_stats.txt`:
+
+```text
+bitrate=1000000  tx_requests=9  tx_success=0  tx_timedout=9
+tx_abort=0       rx_received=0  num_busoff_err=0
+```
+
+**Nine frames is exactly what the source predicts** for a boot that reaches FAULT: three
+`CLEAR`, three `ENABLE`, and the three `DISABLE` that `set_state(FAULT)` queues. **Not one was
+acknowledged.** That reading is consistent with *both* of the following, and nothing in it
+separates them:
+
+| Hypothesis | What would follow |
+|---|---|
+| The drive had not finished booting 20 ms after the FC did | A later first contact would succeed |
+| Nothing is on the bus at this bitrate - wiring, termination, transceiver, drive bitrate | A later first contact changes nothing |
+
+#### Correction - `tx_timedout`, not `tx_abort`, is the no-peer signature
+
+The `@SYS` table earlier in this issue said `tx_abort` non-zero with `tx_success == 0` was the
+signature of an unacknowledged frame. **That was wrong, and the bench reading is the proof:
+`tx_abort = 0` while `tx_timedout = 9`.** The reason is an ordering in the HAL.
+
+`AP_PNU_CAN::send_frame()` hands the interface a **2000 us** deadline
+(`AP_PNU_CAN_SEND_TIMEOUT_US`, `AP_PNU_CAN.h:60`). `AP_PNU_CAN::rx_spin()` calls
+`CANIface::select()` once per 10 ms tick, and `select()` runs
+`discardTimedOutTxMailboxes()` (`CANFDIface.cpp:950`) **before** `pollErrorFlags()` (`:951`).
+By the time the error poll could abort a stuck frame, the timeout has already discarded it and
+set `pending_tx_[i].aborted`, which `pollErrorFlagsFromISR()` then skips at `:833`.
+`pollErrorFlagsFromISR()` is also called from the CAN ISR (`:158`), but a frame that is never
+acknowledged produces no transmit-complete and no receive interrupt, so that path does not run
+either.
+
+**`AbortOnError` is therefore close to dead code on this driver**, and `tx_abort` is not a
+useful diagnostic. Read `tx_timedout`. The probe's stop condition counts both.
+
+#### What was added
+
+| | |
+|---|---|
+| `CAN_Dn_PNU_GDLY` | index **32**, `AP_Int32`, default **0**, ms, range 0-60000, `@RebootRequired`. Clamped again in `init()` against `AP_PNUGIMBAL_MAX_STARTUP_DELAY_MS` |
+| `CAN_Dn_PNU_GPRB` | index **33**, `AP_Int8`, default **0**, `0:Disabled, 1:Repeat ENABLE`, `@RebootRequired` |
+| `State::STANDBY` | **appended as 6**, not inserted. `GIMB`'s `St` column logs the raw value, so 0-5 are fixed by every log already recorded. Read `St == 6` as *before* INIT |
+| `AP_PNUGIMBAL_PROBE_PERIOD_MS` | 100. A constant, not a parameter |
+| `AP_PNUGIMBAL_PROBE_MAX_TX_FAILS` | 30, about one second of probing |
+
+**No parameter index was renumbered and no existing default changed.**
+
+#### How the delay works - and what it deliberately is not
+
+`init()` reads `GDLY`, and when it is non-zero sets `_state = State::STANDBY` and **returns
+without calling `enter_init()`**. That is the entire mechanism.
+
+- **Nothing sleeps.** The CAN thread's 100 Hz loop, `rx_spin()`, `tx_spin()`, the PMU backend
+  and the SAR backend are untouched. `run_state_machine()` is still called every tick; it
+  simply has a state to be in that transmits nothing.
+- **Nothing is queued**, because `enter_init()` is what queues `CLEAR` and `ENABLE`.
+  `allow_transmit()` additionally returns **false** in STANDBY, so "no universal and no motion
+  command during the delay" is a property of the state machine rather than of what happens to
+  be pending.
+- **The 5000 ms INIT timeout is unchanged and starts at real INIT entry.** `set_state()` stamps
+  `_state_entered_ms`, and the timeout has always been measured from it.
+- **Feedback arriving during STANDBY is still decoded, counted and reported.** A drive that
+  transmits autonomously announces itself there, which is a result worth having. SITL confirms
+  it (see `C_per` below).
+- **MAINTENANCE still wins.** `run_state_machine()` checks `_maintenance_latched` first.
+
+#### How the probe works
+
+While in INIT, and only there, `run_probe()` re-queues the universal `ENABLE` every 100 ms by
+calling the same `queue_enable(true)` that `enter_init()` calls. **The frame on the wire is
+byte-identical to the one the driver already sent**: `FF FF FF FF FF FF FF FC`, DLC 8, on
+`(mode << 8) | motor_id`. Section 3 gives it no motion semantics and it is idempotent on a
+drive that is already enabled.
+
+It stops, latched, on any of:
+
+| Condition | Mechanism |
+|---|---|
+| All axes enabled | INIT ends; the probe runs only in INIT |
+| INIT timeout at 5000 ms | INIT ends in FAULT |
+| FAULT or MAINTENANCE from any cause | same |
+| **Armed** | `hal.util->get_soft_armed()`, checked every probe tick. INIT is reachable in flight after an operator clears a fault, and a bench instrument has no business adding bus load there |
+| **Bus off** | `CANIface::is_busoff()`, or a change in `num_busoff_err` - the former is cleared by the interface on its next `select()`, so both are read |
+| **No successful transmission at all**, with `AP_PNUGIMBAL_PROBE_MAX_TX_FAILS` failures | `tx_timedout + tx_abort` from the interface, plus `AP_PNU_CAN::send_frame()` refusals |
+
+The last condition exists because the un-probed driver puts six frames on the bus and stops,
+so a dead bus costs it six unacknowledged transmissions. **A repeating command has no such
+natural end, and that is the one way this feature could make things worse than it found them.**
+Both kinds of failure are counted because they are different events: a refusal is the interface
+declining the frame, while `tx_timedout` is the interface accepting it into a mailbox and
+nothing on the wire ever answering. **Only the second is produced by an empty bus, and
+`send_frame()` cannot see it** - it returned true.
+
+Entering INIT resets the probe's counters and its CAN baseline, so clearing a fault on a bench
+gives a fresh attempt rather than an exhausted budget.
+
+#### What stage B does NOT change
+
+- `all_axes_enabled()` still requires **all three** axes. **A single motor still cannot reach
+  RUN.** The probe makes INIT an instrumented, bounded, motion-free window; it does not make a
+  one-motor rig flyable.
+- No change to fault handling and **no debounce**. `GIMBAL-009` is untouched.
+- No change to feedback validation, the 500 ms feedback timeout, origin validity or the arming
+  interlock. `healthy()` is false in STANDBY exactly as it is in INIT.
+- **No Pos-Vel command with position 0 and speed limit 0 was introduced.** Stage C remains a
+  proposal.
+- Stage 5 homing is not started; `GIMBAL-006` is unchanged.
+
+#### SITL results, 2026-12-07
+
+Gimbal only (`CAN_D1_PNU_OPTS = 2`), Pos-Vel (`CAN_D1_PNU_MODE = 1`), `PNU_HOME = 0`,
+`MNT1_TYPE = 15`, firmware-default `PMAX`/`VMAX`/`TMAX` so the fake's defaults match. SocketCAN
+on `vcan0` inside a private user namespace (`unshare -rn`), which is `run_all3.sh --no-root`'s
+mechanism and needs no root.
+
+| Run | `GDLY` | `GPRB` | fake `--fb-mode` | Result |
+|---|---|---|---|---|
+| `A_percmd` | 0 | 0 | per-command | **The documented GIMBAL-001 symptom, reproduced.** RUN at 0.030 s, `feedback lost after 2 frames` at 0.553 s, `RUN -> FAULT`. The baseline is unchanged by this work |
+| `B_percmd` | 10000 | 0 | per-command | `STANDBY -> INIT` at **10.003 s**, `delayed INIT at t=10019 ms (GDLY=10000, probe off)`, enabled at 10.023 s, RUN at 10.023 s, **no fault in 25 s** |
+| `C_percmd` | 10000 | 1 | per-command | as `B_percmd`; RUN at 10.028 s. **The probe fired at most once** - INIT lasted 12 ms, which is correct |
+| `B_silent` | 10000 | 0 | off | INIT at 10.007 s, FAULT at **15.011 s**. Fake received **3 clear, 3 enable, 3 disable = 9** - the hardware's `tx_requests` exactly |
+| `C_silent` | 10000 | 1 | off | INIT at 10.001 s, FAULT at **15.012 s**. Fake received **3 clear, 141 enable, 3 disable**. 141/3 = 47 rounds over 5.0 s, one per 106 ms |
+| `A_per` | 0 | 0 | periodic 50 Hz | RUN, held |
+| `B_per` | 10000 | 0 | periodic 50 Hz | STANDBY, INIT at 10.008 s, RUN at 10.027 s, held |
+| `C_per` | 10000 | 1 | periodic 50 Hz | **`roll/pitch/yaw enabled (0x1)` at 0.019 s, during STANDBY** - autonomous feedback is received and reported while the FC is silent. RUN at 10.028 s, held |
+| `N_noPeer` | 10000 | 1 | *no fake at all* | **Negative test.** INIT at 10.008 s, probe ran, FAULT at **15.013 s**. SITL ran to the end; the interface was not disturbed |
+
+**`B_silent` against `C_silent` is the measurement that matters:** 9 frames against 147, same
+window, same 5.011 s INIT, same FAULT.
+
+**Two secondary findings.**
+
+1. **`PNU_CAN: CAN_D1 Gimbal ready` now arrives BEFORE the gimbal starts talking** - 0.23 s
+   against an INIT at 10.0 s. With `GDLY = 0` every diagnostic message fires in the first
+   550 ms and a USB ground station is usually still enumerating. **A ten second delay makes the
+   whole conversation observable from the GCS**, which is worth as much as the delay itself.
+2. **`B_percmd` did not fault where `A_percmd` did**, and the reason is not the delay. In
+   `A_percmd` the mount reaches RUN at 30 ms, before `AP_Mount_PNUGimbal` has sent a target, so
+   `commanded_valid()` is false, no motion command goes out and per-command feedback stops. By
+   10 s the mount layer is live. **The probe fixes INIT, not RUN** - it is INIT-scoped by
+   design, and a per-command drive still has no keep-alive in RUN. That gap is the rest of
+   `GIMBAL-001` and stage B does not close it.
+
+#### Unit tests
+
+`tests/test_pnugimbal_backend` is now **21 tests, all passing** - 14 existing plus 7 for stage
+B. The stop policy is a pure static (`probe_stop_reason()`) for the same reason
+`mid_offset_acceptable()` is: `GCS_SEND_TEXT` dereferences a null `GCS::_singleton` in a test
+binary. Covered: a healthy bus keeps probing; armed stops it whatever the bus is doing; bus-off
+stops it; the threshold boundary; failures *alongside* successes are congestion and are not the
+probe's business; the period is inside the feedback timeout and the INIT window fits at least
+ten probes; and `STANDBY == 6` with the other five values unmoved.
+
+`tests/test_pnugimbal_cubemars` 10/10 and `tests/test_pnusar_nav` 10/10 still pass, as do the
+139 Python tests in `Tools/pnu/sitl_can/`.
+
+#### Limitations of this validation
+
+- **SITL cannot produce the no-acknowledgement signature, so the `no CAN TX` stop was never
+  exercised in simulation.** `AP_HAL_SITL` counts `tx_success` whenever `transport->send()`
+  returns true (`CANSocketIface.cpp:145`), and a write to `vcan0` with nothing reading it
+  succeeds. There is no acknowledgement concept in the SITL transport at all. The negative run
+  therefore proves the probe is **bounded by the INIT timeout** and leaves the interface
+  healthy; it does not prove the TX-health stop. **That stop is proved by gtest `P4` against
+  injected counters, and must be confirmed on the bench.**
+- **No CubeMars motor has turned.** Nothing here says how a GL60 II responds to a repeated
+  `ENABLE`, or whether a universal command elicits a feedback frame at all. The fake answers
+  one because `--fb-mode per-command` tells it to, which is an assumption the fake states
+  loudly in its own banner.
+- **100 ms is not a feedback rate.** If the drive answers one frame per command then the probe
+  period *is* the feedback rate during INIT, and 10 Hz is far below anything stabilisation or
+  the SAR's attitude-freshness budget would need. Choosing that number is the rest of
+  `GIMBAL-001`.
+- The runs used firmware-default `PMAX`/`VMAX`/`TMAX`, not the bench values
+  (`PMAX = 1.2 rad`, `VMAX = 3 rad/s`). Stage B is a timing change and touches no encoding, but
+  the scaling path is therefore unexercised by these runs.
+
+#### Bench sequence for stage B
+
+Mechanical precautions from the commissioning checklist above apply unchanged: motor on a
+fixture, no payload, shaft free through its full travel, supply current limit low, hand on the
+supply switch. **Universal `ENABLE` remains unverified hardware behaviour and the absence of a
+motion command is not proof that the shaft cannot move.**
+
+| Step | Action | Pass |
+|---|---|---|
+| 1 | Set `CAN_D1_PNU_GDLY = 0`, `CAN_D1_PNU_GPRB = 0`. Reboot. Read `@SYS/can0_stats.txt` | The baseline reproduces: `tx_requests = 9`, `tx_success = 0`, `tx_timedout = 9`, `rx_received = 0`. If `tx_success > 0` here, something changed on the bus and the rest of this is void |
+| 2 | `CAN_D1_PNU_GDLY = 10000`, `GPRB = 0`. Reboot. Connect the GCS during the delay. Read `@SYS` after the FAULT | `PNUGimbal: delayed INIT at t=~10000 ms (GDLY=10000, probe off)` is **seen on the GCS**. `tx_requests` is 9 again. **`tx_success > 0` or `rx_received > 0` here proves the drive needed the time** and closes the timing hypothesis |
+| 3 | `GDLY = 10000`, `GPRB = 1`. Reboot. Read `@SYS` after the FAULT | `tx_requests` is roughly **150**, not 9. `rx_received > 0` proves the drive answers a repeated `ENABLE`. `PNUGimbal: ENABLE probe stopped, no CAN TX` within about a second proves the stop condition on real hardware - which is the one thing SITL could not show |
+| 4 | Whatever the outcome, record `tx_requests`, `tx_success`, `tx_timedout`, `tx_abort`, `rx_received`, `num_busoff_err` and the `bitrate` line for all three | - |
+
+**If step 2 and step 3 both show `tx_success = 0`, the drive is not on the bus at that bitrate
+and no firmware change can help.** That is a wiring, termination, transceiver or drive-bitrate
+problem, and it is the most likely reading given that `tx_success` was zero for all nine frames
+including the ones sent 5 s apart.
+
+#### Remaining GIMBAL-001 blockers after stage B
+
+- The feedback **trigger** is still unmeasured. Stage B makes the measurement possible; it does
+  not make it.
+- The feedback **rate**, and therefore `PNU_HTMS`, step 3f's 40 ms `ATT_FRESH` budget and
+  `AP_PNU_CAN_LOOP_HZ`, are still unchosen.
+- **A per-command drive still has no keep-alive in RUN.** See secondary finding 2 above.
+- A single motor still cannot reach RUN.
+- Stage C - a Pos-Vel frame with a zero speed limit - remains proposed and unimplemented, and
+  the zero-speed-limit semantics remain unverified.
 
 ## GIMBAL-002 - homing must be redesigned for Pos-Vel, and its values are unmeasured
 

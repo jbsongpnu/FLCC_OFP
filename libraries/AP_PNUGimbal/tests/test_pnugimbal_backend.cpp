@@ -95,6 +95,16 @@ public:
         return mid_offset_acceptable(state, fb_valid, enabled, radians(offset_deg),
                                      radians(mech_deg), p_max_rad, reason);
     }
+
+    // GIMBAL-001 stage B.  The probe's stop policy is pure for exactly this reason: the
+    // condition it guards against - an interface transmitting into a bus with nothing on
+    // it - cannot be produced in SITL, where a multicast datagram that nobody reads still
+    // counts as a successful transmission.  So the policy is proved here and the SITL runs
+    // prove the rest.
+    static const char *probe_stop(bool armed, bool busoff, uint32_t ok, uint32_t failed)
+    {
+        return probe_stop_reason(armed, busoff, ok, failed);
+    }
 };
 
 static TestBackend &gimbal(void)
@@ -251,7 +261,8 @@ TEST(PNUGimbalBackend, M9_LatchOnlyInHoming)
                                         true, true, 12.0f, 30.0f, 12.5f, why));
     for (auto st : {AP_PNUGimbal_Backend::State::INIT, AP_PNUGimbal_Backend::State::ALIGN,
                     AP_PNUGimbal_Backend::State::RUN, AP_PNUGimbal_Backend::State::FAULT,
-                    AP_PNUGimbal_Backend::State::MAINTENANCE}) {
+                    AP_PNUGimbal_Backend::State::MAINTENANCE,
+                    AP_PNUGimbal_Backend::State::STANDBY}) {
         why = nullptr;
         EXPECT_FALSE(TestBackend::acceptable(st, true, true, 12.0f, 30.0f, 12.5f, why));
         EXPECT_STREQ(why, "not homing");
@@ -333,5 +344,75 @@ TEST(PNUGimbalBackend, M10_InvalidateOriginClearsEveryAxis)
 }
 
 AP_GTEST_MAIN()
+
+// ---------------------------------------------------------------------------
+// GIMBAL-001 stage B : when the repeated-ENABLE probe must give up.
+//
+// The numbers below are deltas measured from the probe's own baseline, not absolute
+// interface counters - run_probe() samples that baseline on its first tick so the six
+// frames enter_init() already queued are never charged to the probe.
+// ---------------------------------------------------------------------------
+
+TEST(PNUGimbalProbe, P1_AHealthyBusKeepsProbing)
+{
+    // frames are going out and being acknowledged: carry on, however long INIT lasts
+    EXPECT_EQ(TestBackend::probe_stop(false, false, 30, 0), nullptr);
+}
+
+TEST(PNUGimbalProbe, P2_ArmedStopsItWhateverTheBusIsDoing)
+{
+    EXPECT_STREQ(TestBackend::probe_stop(true, false, 30, 0), "armed");
+    EXPECT_STREQ(TestBackend::probe_stop(true, true, 0, 1000), "armed");
+}
+
+TEST(PNUGimbalProbe, P3_BusOffStopsIt)
+{
+    EXPECT_STREQ(TestBackend::probe_stop(false, true, 30, 0), "bus off");
+}
+
+TEST(PNUGimbalProbe, P4_NoAcknowledgementAtAllStopsIt)
+{
+    // THE BENCH CASE.  tx_success never moves, tx_timedout climbs with every frame.
+    EXPECT_EQ(TestBackend::probe_stop(false, false, 0,
+                                      AP_PNUGIMBAL_PROBE_MAX_TX_FAILS - 1), nullptr);
+    EXPECT_STREQ(TestBackend::probe_stop(false, false, 0,
+                                         AP_PNUGIMBAL_PROBE_MAX_TX_FAILS), "no CAN TX");
+    EXPECT_STREQ(TestBackend::probe_stop(false, false, 0, 10000), "no CAN TX");
+}
+
+TEST(PNUGimbalProbe, P5_FailuresAlongsideSuccessesAreNotThisProbesBusiness)
+{
+    // a shared bus losing arbitration, or a momentarily full mailbox, is congestion.  One
+    // acknowledged frame is proof that there is something out there to talk to, which is
+    // the only thing this rule is asking.
+    EXPECT_EQ(TestBackend::probe_stop(false, false, 1, 10000), nullptr);
+}
+
+TEST(PNUGimbalProbe, P6_TheBoundIsBelowOneSecondOfProbing)
+{
+    // three axes, one universal per axis per tick, re-queued every PROBE_PERIOD_MS.  The
+    // budget must be small enough that a dead bus is abandoned quickly and large enough
+    // that a slow drive is not abandoned before it can answer.
+    EXPECT_LE(AP_PNUGIMBAL_PROBE_MAX_TX_FAILS, 90U);
+    EXPECT_GE(AP_PNUGIMBAL_PROBE_MAX_TX_FAILS, 3U);
+    // and the probe must be able to hold an axis valid on its own
+    EXPECT_LT(AP_PNUGIMBAL_PROBE_PERIOD_MS, AP_PNUGIMBAL_FB_TIMEOUT_MS);
+    // a whole INIT window must fit several probes, or the instrument proves nothing
+    EXPECT_GE(AP_PNUGIMBAL_INIT_TIMEOUT_MS / AP_PNUGIMBAL_PROBE_PERIOD_MS, 10U);
+}
+
+TEST(PNUGimbalProbe, P7_StandbyIsAppendedNotInserted)
+{
+    // GIMB's St column logs the raw value; 0..5 are fixed by every log already recorded
+    EXPECT_EQ((uint8_t)AP_PNUGimbal_Backend::State::INIT, 0);
+    EXPECT_EQ((uint8_t)AP_PNUGimbal_Backend::State::HOMING, 1);
+    EXPECT_EQ((uint8_t)AP_PNUGimbal_Backend::State::ALIGN, 2);
+    EXPECT_EQ((uint8_t)AP_PNUGimbal_Backend::State::RUN, 3);
+    EXPECT_EQ((uint8_t)AP_PNUGimbal_Backend::State::MAINTENANCE, 4);
+    EXPECT_EQ((uint8_t)AP_PNUGimbal_Backend::State::FAULT, 5);
+    EXPECT_EQ((uint8_t)AP_PNUGimbal_Backend::State::STANDBY, 6);
+    EXPECT_STREQ(AP_PNUGimbal_Backend::state_str(AP_PNUGimbal_Backend::State::STANDBY),
+                 "STANDBY");
+}
 
 #endif  // AP_PNUGIMBAL_ENABLED

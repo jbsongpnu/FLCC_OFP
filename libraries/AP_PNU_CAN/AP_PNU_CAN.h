@@ -168,6 +168,37 @@ public:
     float    get_t_max(void) const      { return _t_max.get(); }
     uint8_t  get_sar_start_checks(void) const { return uint8_t(_sar_start_checks.get()); }
 
+    // GIMBAL-001 stage B commissioning aids.  Both default to the production behaviour
+    // and neither is read anywhere but AP_PNUGimbal_Backend::init().
+    uint32_t get_gimbal_startup_delay_ms(void) const {
+        const int32_t v = _gimbal_startup_delay_ms.get();
+        return (v > 0) ? uint32_t(v) : 0U;
+    }
+    uint8_t  get_gimbal_probe(void) const { return uint8_t(_gimbal_probe.get()); }
+
+    // ---- CAN interface health, for backends that must stop when the bus is not working -
+    // How many times send_frame() has been refused by the interface, bus-wide.  Pairs with
+    // get_last_tx_error(): that says WHY the most recent one failed, this says how many.
+    uint32_t get_tx_error_count(void) const { return _tx_err_cnt; }
+
+    // The interface's own counters, or nullptr when the HAL does not keep any.
+    //
+    // THESE ARE DEFERRED RESULTS AND send_frame() CANNOT SEE THEM.  send_frame() returns
+    // true once the interface has ACCEPTED a frame into a TX mailbox; whether that frame
+    // was ever acknowledged on the wire is settled milliseconds later and shows up only
+    // here, as tx_success or tx_timedout.  A backend that needs to know whether it is
+    // talking to anything at all has to read these - see the probe in AP_PNUGimbal_Backend.
+    const AP_HAL::CANIface::bus_stats_t *get_can_statistics(void) const {
+        return (_can_iface != nullptr) ? _can_iface->get_statistics() : nullptr;
+    }
+
+    // True while the interface is in bus-off and has not yet been recovered.  Momentary:
+    // CANIface::clearErrors() clears it on the next select(), and the CUMULATIVE count is
+    // bus_stats_t::num_busoff_err.  Read both.
+    bool can_is_busoff(void) const {
+        return (_can_iface != nullptr) && _can_iface->is_busoff();
+    }
+
 private:
 
     void loop(void);                // thread entry
@@ -253,6 +284,8 @@ private:
     AP_Float _operating_margin_degs;
     AP_Int8  _axis_reversed[AP_PNUGIMBAL_NUM_AXES];
     AP_Int8  _sar_start_checks;
+    AP_Int32 _gimbal_startup_delay_ms;
+    AP_Int8  _gimbal_probe;
 };
 
 namespace AP {

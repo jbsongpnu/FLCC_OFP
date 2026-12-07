@@ -33,7 +33,43 @@
 #define AP_PNUGIMBAL_FB_TIMEOUT_MS   (500U)
 
 // How long INIT waits for every axis to come up enabled before giving up.
+//
+// IT IS MEASURED FROM ENTERING INIT, not from boot - _state_entered_ms, which set_state()
+// stamps.  That matters once CAN_Dn_PNU_GDLY can hold the backend in STANDBY first: the
+// drive still gets the full five seconds to come up after it has been spoken to.
 #define AP_PNUGIMBAL_INIT_TIMEOUT_MS (5000U)
+
+// GIMBAL-001 STAGE B - COMMISSIONING INSTRUMENTATION.  Everything in this block is off
+// unless CAN_Dn_PNU_GDLY or CAN_Dn_PNU_GPRB is set, and both default to 0.
+//
+// The question it exists to answer: a GL60 II bench run on 2026-12-07 recorded
+// tx_requests=9, tx_success=0, tx_timedout=9, rx_received=0 - nine frames, the exact
+// count of three CLEAR, three ENABLE and the three DISABLE that FAULT queues, and not one
+// of them acknowledged by anything.  That is consistent BOTH with a drive that had not
+// finished booting 20 ms after the FC did, AND with a drive that is not on the bus at all.
+// The delay separates them; nothing else here changes.
+
+// Upper bound on CAN_Dn_PNU_GDLY, clamped in init() as well as declared in the parameter
+// metadata, because a parameter range is documentation and not an enforcement.
+#define AP_PNUGIMBAL_MAX_STARTUP_DELAY_MS (60000U)
+
+// How often the repeated-ENABLE probe re-queues the universal ENABLE while in INIT.
+//
+// 100 ms IS A DELIBERATELY SLOW GUESS AND IS NOT A FEEDBACK RATE.  If the drive answers
+// one frame per command then this sets the feedback rate too, and 10 Hz is far below what
+// stabilisation or the SAR's attitude freshness budget would need - choosing that number
+// is GIMBAL-001's actual job and it needs a measurement first.  What 100 ms buys here is
+// that it is comfortably inside AP_PNUGIMBAL_FB_TIMEOUT_MS, so one answered probe keeps
+// an axis valid, while putting only 30 frames a second on the bus.
+#define AP_PNUGIMBAL_PROBE_PERIOD_MS (100U)
+
+// How many CAN transmissions may fail, with NO successful transmission at all, before the
+// probe stops.  30 is about one second of probing at the period above.
+//
+// This bound is the whole reason the probe is safe to leave enabled: without it, a repeated
+// command into a bus with no acknowledging peer would transmit for the full INIT window
+// where the un-probed driver sends six frames and stops.
+#define AP_PNUGIMBAL_PROBE_MAX_TX_FAILS (30U)
 
 // SLEW LIMITER TIMING.  advance_commanded() measures the interval between its own calls
 // rather than assuming AP_PNU_CAN_LOOP_HZ, so that CAN_Dn_PNU_SLEW means degrees per
@@ -107,6 +143,9 @@ public:
 
     CLASS_NO_COPY(AP_PNUGimbal_Backend);
 
+    // THE NUMBERING IS LOAD-BEARING.  GIMB's St column logs the raw value, so 0 to 5 are
+    // fixed by every log already recorded and STANDBY is appended rather than inserted in
+    // the position it occupies in time.  Read St == 6 as "before INIT", not "after FAULT".
     enum class State : uint8_t {
         INIT        = 0,    // clearing faults, enabling, waiting for all axes
         HOMING      = 1,    // the Appendix 1 endpoint search - step 1d, CAN_Dn_PNU_HOME
@@ -114,6 +153,7 @@ public:
         RUN         = 3,    // normal operation; mount targets accepted
         MAINTENANCE = 4,    // FC off the bus so a PC can configure a motor over UART
         FAULT       = 5,    // motors disabled; operator must clear
+        STANDBY     = 6,    // CAN_Dn_PNU_GDLY: nothing queued, nothing transmitted
     };
 
     // AP_PNU_CAN_Backend.  update() and healthy() are final: the lifecycle is this
@@ -189,6 +229,22 @@ protected:
     static float mount_to_motor(float mount_rad, float dir, float offset_rad,
                                 float mech_rad);
     static float motor_to_mount(float motor_rad, float dir, float offset_rad);
+
+    // Why the repeated-ENABLE probe must stop, or nullptr while it may carry on.
+    //
+    // Pure for the same reason mid_offset_acceptable() is: GCS::_singleton is nullptr in a
+    // test binary, so a policy that announced itself could not be exercised off-vehicle.
+    // The caller does the announcing.
+    //
+    // @tx_failed_delta counts BOTH kinds of failure, and they are genuinely different
+    // things.  An immediate one is AP_PNU_CAN::send_frame() returning false - the
+    // interface would not take the frame.  A deferred one is tx_timedout or tx_abort: the
+    // interface took the frame, put it in a mailbox, and no node on the wire ever
+    // acknowledged it.  Only the second kind is produced by a bus with nobody on it, which
+    // is exactly the case this bound exists for, and it is invisible to send_frame().
+    static const char *probe_stop_reason(bool armed, bool busoff,
+                                         uint32_t tx_success_delta,
+                                         uint32_t tx_failed_delta);
 
     // Whether a proposed midpoint may be accepted.  Pure, and it reports through @reason
     // rather than a statustext so that every refusal is testable off-vehicle.
@@ -352,6 +408,12 @@ private:
     void set_state(State state, const char *reason);
     void enter_init(void);              // INIT entry actions, shared with init()
 
+    // GIMBAL-001 stage B.  Called once per tick from INIT only.
+    void run_probe(uint32_t now_ms);
+    uint32_t probe_tx_success_delta(void) const;
+    uint32_t probe_tx_failed_delta(void) const;
+    bool probe_busoff(void) const;
+
     // AP_PNUGimbal_Homing.cpp
     void start_homing(void);
     void run_homing(void);
@@ -377,6 +439,22 @@ private:
     State _state = State::INIT;
     uint32_t _state_entered_ms = 0;
     bool _maintenance_latched = false;   // entered once, held until reboot
+
+    // GIMBAL-001 stage B.  Read once in init(); 0 and false are the production behaviour.
+    uint32_t _startup_delay_ms = 0;      // CAN_Dn_PNU_GDLY, clamped
+    bool _probe_enabled = false;         // CAN_Dn_PNU_GPRB
+
+    // Probe run state.  Reset by enter_init(), so a fault that is cleared gets a fresh
+    // attempt rather than inheriting the previous one's exhausted budget.
+    uint32_t _probe_last_ms = 0;
+    uint32_t _probe_cnt = 0;             // ENABLE repeats queued this INIT
+    bool _probe_stopped = false;
+    bool _probe_base_valid = false;      // the CAN counters below have been sampled
+    uint32_t _probe_base_tx_success = 0;
+    uint32_t _probe_base_tx_timedout = 0;   // deferred: queued, never acknowledged
+    uint32_t _probe_base_tx_abort = 0;      // deferred: aborted on a bus error
+    uint32_t _probe_base_tx_err = 0;        // immediate: send_frame() refusals
+    uint32_t _probe_base_busoff = 0;
 
     // HOMING.  All angles are in the pre-zero encoder frame, which is relative to wherever
     // the mount powered up - that is the whole reason this sequence exists.

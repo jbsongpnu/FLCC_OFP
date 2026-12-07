@@ -30,6 +30,7 @@ const char *AP_PNUGimbal_Backend::state_str(State state)
     case State::RUN:         return "RUN";
     case State::MAINTENANCE: return "MAINTENANCE";
     case State::FAULT:       return "FAULT";
+    case State::STANDBY:     return "STANDBY";
     }
     return "?";
 }
@@ -133,7 +134,35 @@ bool AP_PNUGimbal_Backend::init(void)
         _maintenance_latched = true;
     }
 
+    // GIMBAL-001 stage B.  Both read once, here, and both default to the behaviour the
+    // driver already had.  Reading them once rather than every tick is deliberate: a
+    // commissioning run has to be the same run from start to finish, and a parameter that
+    // changed under a half-finished INIT would make the CAN statistics unattributable.
+    _startup_delay_ms = _frontend.get_gimbal_startup_delay_ms();
+    if (_startup_delay_ms > AP_PNUGIMBAL_MAX_STARTUP_DELAY_MS) {
+        _startup_delay_ms = AP_PNUGIMBAL_MAX_STARTUP_DELAY_MS;
+    }
+    _probe_enabled = (_frontend.get_gimbal_probe() != 0);
+
     _state_entered_ms = AP_HAL::millis();
+
+    if (_startup_delay_ms > 0) {
+        // STANDBY instead of INIT.  Nothing is queued, so there is nothing for transmit()
+        // to send even if it ran, and allow_transmit() returns false so it does not.
+        //
+        // The delay is measured from HERE, which is backend construction inside
+        // AP_PNU_CAN::init() - a few milliseconds into boot, and therefore within a few
+        // milliseconds of when the motors were powered if they share the FC's supply.
+        // The statustext emitted when it expires carries the actual millis() so the
+        // reference point never has to be assumed.
+        //
+        // RETURNING WITHOUT enter_init() IS THE WHOLE MECHANISM.  No sleep, no thread is
+        // blocked, no other backend is affected, and run_state_machine() keeps being
+        // called on every tick exactly as before - it simply has a state to be in that
+        // transmits nothing.
+        _state = State::STANDBY;
+        return true;
+    }
 
     // THE STATE MACHINE IS ALREADY IN INIT - that is the member's initial value - so
     // set_state(State::INIT) early-returns and INIT's entry actions would never run at
@@ -159,6 +188,15 @@ void AP_PNUGimbal_Backend::enter_init(void)
         _axis[axis].target_valid = false;
     }
     queue_enable(true);
+
+    // GIMBAL-001 stage B.  A FRESH INIT IS A FRESH ATTEMPT.  Clearing a fault returns the
+    // mount to INIT, and that is an operator action on a bench, so the probe gets its
+    // budget back rather than inheriting an exhausted one.  Nothing here starts the probe;
+    // run_probe() does, and only if CAN_Dn_PNU_GPRB is set.
+    _probe_cnt = 0;
+    _probe_last_ms = 0;
+    _probe_stopped = false;
+    _probe_base_valid = false;
 }
 
 // ---------------------------------------------------------------------------
@@ -240,6 +278,12 @@ void AP_PNUGimbal_Backend::set_state(State state, const char *reason)
         }
         break;
 
+    case State::STANDBY:
+        // Unreachable through set_state(): init() assigns _state directly, because there
+        // is no GCS listening that early and the transition has no entry actions.  Named
+        // so the switch stays exhaustive and a future entry action has an obvious home.
+        break;
+
     case State::RUN:
         // The slew limiter measures the interval between its own calls and only runs in
         // RUN, so on entry there is no previous call to measure from.  Saying so here
@@ -264,6 +308,32 @@ void AP_PNUGimbal_Backend::run_state_machine(void)
     const uint32_t now_ms = AP_HAL::millis();
 
     switch (_state) {
+
+    case State::STANDBY:
+        // GIMBAL-001 stage B.  The ONLY thing this state does is wait, and the only thing
+        // it changes is WHEN the first CLEAR and ENABLE go out.  Feedback that arrives
+        // anyway is still decoded and still counted by handle_frame() - a drive that
+        // transmits autonomously would therefore announce itself here, which is a result
+        // worth having and not an error.
+        if ((now_ms - _state_entered_ms) < _startup_delay_ms) {
+            return;
+        }
+        set_state(State::INIT, "startup delay elapsed");
+
+        // The one line this feature exists to produce.  It is emitted at ACTUAL INIT
+        // ENTRY, carries the boot time of that moment, and names the configuration - so a
+        // @SYS/can0_stats.txt reading taken afterwards can be attributed to this attempt
+        // rather than to the FC's own startup, and the three test configurations are
+        // distinguishable from the GCS log alone.
+        //
+        // Unlike the boot-time messages this one stands a chance of being SEEN: a USB GCS
+        // that takes several seconds to enumerate is usually listening by the time a ten
+        // second delay expires, which the 20 ms original never allowed for.
+        GCS_SEND_TEXT(MAV_SEVERITY_INFO,
+                      "PNUGimbal: delayed INIT at t=%u ms (GDLY=%u, probe %s)",
+                      (unsigned)now_ms, (unsigned)_startup_delay_ms,
+                      _probe_enabled ? "on" : "off");
+        return;
 
     case State::INIT:
         // any axis reporting a fault during startup aborts, per Appendix 1 item 6 -
@@ -314,6 +384,11 @@ void AP_PNUGimbal_Backend::run_state_machine(void)
             }
             return;
         }
+        // GIMBAL-001 stage B.  AFTER the all_axes_enabled() return above, so an axis set
+        // that has already come up is never probed, and BEFORE the timeout below, which
+        // ends the probe by ending INIT.
+        run_probe(now_ms);
+
         if ((now_ms - _state_entered_ms) > AP_PNUGIMBAL_INIT_TIMEOUT_MS) {
             set_state(State::FAULT, "init timeout, no feedback");
         }
@@ -371,6 +446,13 @@ bool AP_PNUGimbal_Backend::allow_transmit(void) const
     case State::MAINTENANCE:
     case State::FAULT:
         return any_pending();
+    case State::STANDBY:
+        // GIMBAL-001 stage B.  THE DELAY IS ONLY MEANINGFUL IF THE BUS IS SILENT, so this
+        // is the guarantee rather than an optimisation.  enter_init() has not run, so
+        // nothing is pending either - but a false here is what makes "no universal and no
+        // motion command during the delay" a property of the state machine instead of a
+        // property of what happens to be queued.
+        return false;
     }
     return false;
 }
@@ -386,6 +468,142 @@ bool AP_PNUGimbal_Backend::all_axes_enabled(void) const
         }
     }
     return true;
+}
+
+// ---------------------------------------------------------------------------
+// GIMBAL-001 stage B : the repeated-ENABLE probe.
+//
+// WHAT IT IS.  While INIT is waiting, re-queue the universal ENABLE every
+// AP_PNUGIMBAL_PROBE_PERIOD_MS instead of sending it once.  Nothing else changes: it is
+// the same frame on the same id with the same payload that enter_init() already sends,
+// FF FF FF FF FF FF FF FC, and the GLII manual's section 3 gives it no motion semantics
+// of any kind.  It is idempotent on a drive that is already enabled.
+//
+// WHY IT MIGHT MATTER.  If the drive answers only the frames it receives - which is what
+// the bench suggests and what nothing in the manual contradicts - then a driver that
+// speaks once and falls silent can observe at most one feedback frame per boot, before
+// any ground station is listening, and the axis then times out at 520 ms.  Repeating the
+// command makes INIT an observation window instead of a single shot.
+//
+// WHAT IT IS NOT.  It is not a keep-alive for RUN, it is not a feedback-rate decision,
+// and it does not make a single-motor rig reach RUN - all_axes_enabled() is untouched and
+// still wants three axes.  It is a bench instrument with a five second ceiling.
+//
+// WHY IT HAS TO BE ABLE TO GIVE UP.  The un-probed driver puts six frames on the bus and
+// stops, so a bus with nothing on it costs six unacknowledged transmissions.  A repeating
+// command does not have that natural end, and an interface transmitting into a bus with no
+// acknowledging peer is the one way this feature could make things worse than it found
+// them.  So the probe watches the interface's own counters and stops.
+// ---------------------------------------------------------------------------
+
+const char *AP_PNUGimbal_Backend::probe_stop_reason(bool armed, bool busoff,
+                                                    uint32_t tx_success_delta,
+                                                    uint32_t tx_failed_delta)
+{
+    // ARMED FIRST.  INIT is reachable in flight - a fault cleared by an operator returns
+    // the mount here with the aircraft airborne - and a bench instrument has no business
+    // adding bus load in that situation whatever else is true.
+    if (armed) {
+        return "armed";
+    }
+    if (busoff) {
+        return "bus off";
+    }
+    // NOT ONE FRAME HAS BEEN ACKNOWLEDGED and this many have failed.  Both halves are
+    // needed: failures alongside successes are ordinary congestion on a shared bus and
+    // are not this probe's business, while failures with no success at all means there is
+    // nothing out there to talk to and repeating the question cannot change that.
+    if ((tx_success_delta == 0) && (tx_failed_delta >= AP_PNUGIMBAL_PROBE_MAX_TX_FAILS)) {
+        return "no CAN TX";
+    }
+    return nullptr;
+}
+
+uint32_t AP_PNUGimbal_Backend::probe_tx_success_delta(void) const
+{
+    const AP_HAL::CANIface::bus_stats_t *stats = _frontend.get_can_statistics();
+    if (stats == nullptr) {
+        // No counters from this HAL.  Report a success so the "no CAN TX" rule can never
+        // fire on missing information - the armed and bus-off rules still apply, and INIT
+        // still ends the probe after five seconds.
+        return 1;
+    }
+    return stats->tx_success - _probe_base_tx_success;
+}
+
+uint32_t AP_PNUGimbal_Backend::probe_tx_failed_delta(void) const
+{
+    // The deferred half, and the only half a bus with no peer produces.  send_frame()
+    // succeeds for such a frame - the interface accepts it into a mailbox quite happily -
+    // and it is counted here milliseconds later when the deadline passes with no
+    // acknowledgement.
+    uint32_t failed = _frontend.get_tx_error_count() - _probe_base_tx_err;
+
+    const AP_HAL::CANIface::bus_stats_t *stats = _frontend.get_can_statistics();
+    if (stats != nullptr) {
+        failed += (stats->tx_timedout - _probe_base_tx_timedout) +
+                  (stats->tx_abort - _probe_base_tx_abort);
+    }
+    return failed;
+}
+
+bool AP_PNUGimbal_Backend::probe_busoff(void) const
+{
+    if (_frontend.can_is_busoff()) {
+        return true;
+    }
+    const AP_HAL::CANIface::bus_stats_t *stats = _frontend.get_can_statistics();
+    // is_busoff() is cleared by the interface on its next select(), so a recovery that
+    // happened between two of this driver's ticks is only visible as a change in the
+    // cumulative count.
+    return (stats != nullptr) && (stats->num_busoff_err != _probe_base_busoff);
+}
+
+void AP_PNUGimbal_Backend::run_probe(uint32_t now_ms)
+{
+    if (!_probe_enabled || _probe_stopped) {
+        return;
+    }
+
+    if (!_probe_base_valid) {
+        // Sampled on the first probe tick of this INIT rather than at enter_init(), so the
+        // six frames enter_init() itself queued are NOT charged to the probe.  Whether
+        // those six were acknowledged is a separate question and the operator reads it
+        // from the absolute counters.
+        _probe_base_valid = true;
+        _probe_base_tx_err = _frontend.get_tx_error_count();
+        const AP_HAL::CANIface::bus_stats_t *stats = _frontend.get_can_statistics();
+        if (stats != nullptr) {
+            _probe_base_tx_success = stats->tx_success;
+            _probe_base_tx_timedout = stats->tx_timedout;
+            _probe_base_tx_abort = stats->tx_abort;
+            _probe_base_busoff = stats->num_busoff_err;
+        }
+    }
+
+    const char *stop = probe_stop_reason(hal.util->get_soft_armed(), probe_busoff(),
+                                         probe_tx_success_delta(), probe_tx_failed_delta());
+    if (stop != nullptr) {
+        _probe_stopped = true;
+        // WARNING, and edge triggered: the probe stopping is the answer to the question
+        // the probe was asked, not a nuisance.
+        GCS_SEND_TEXT(MAV_SEVERITY_WARNING,
+                      "PNUGimbal: ENABLE probe stopped, %s (%u sent)",
+                      stop, (unsigned)_probe_cnt);
+        return;
+    }
+
+    if ((_probe_cnt != 0) &&
+        ((now_ms - _probe_last_ms) < AP_PNUGIMBAL_PROBE_PERIOD_MS)) {
+        return;
+    }
+    _probe_last_ms = now_ms;
+    _probe_cnt++;
+
+    // The same call enter_init() makes.  It sets PENDING_ENABLE on every axis and clears
+    // PENDING_DISABLE; transmit() then sends one universal per axis per tick and clears
+    // each bit only on a successful send.  Nothing new reaches the bus.
+    queue_enable(true);
 }
 
 void AP_PNUGimbal_Backend::report_axis_fault(uint8_t axis, const char *reason)

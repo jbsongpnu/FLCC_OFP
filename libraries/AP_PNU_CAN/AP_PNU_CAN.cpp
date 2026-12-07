@@ -291,6 +291,29 @@ const AP_Param::GroupInfo AP_PNU_CAN::var_info[] = {
     // @RebootRequired: True
     AP_GROUPINFO("PVEL", 31, AP_PNU_CAN, _posvel_speed_degs, 60.0f),
 
+    // GIMBAL-001 stage B.  THE NEXT TWO ARE COMMISSIONING AIDS AND BOTH DEFAULT TO THE
+    // BEHAVIOUR THE DRIVER ALREADY HAD.  They exist to separate two causes that look
+    // identical from the ground station - a motor that is still booting when the FC first
+    // speaks to it, and a motor that never answers at all - without changing anything
+    // about fault handling, feedback validation or the arming interlock.
+
+    // @Param: GDLY
+    // @DisplayName: PNU gimbal startup delay
+    // @Description: How long the gimbal backend waits, after the CAN driver has started it, before it transmits its first CLEAR and ENABLE. 0 is the normal behaviour: the gimbal initialises immediately. A non-zero value holds the gimbal in STANDBY with nothing queued and nothing transmitted, which separates a drive that is still booting from one that never answers. The PMU and SAR backends, the CAN thread and the rest of the FC are unaffected, and the 5 s gimbal INIT timeout starts when this delay ends, not at boot.
+    // @Units: ms
+    // @Range: 0 60000
+    // @User: Advanced
+    // @RebootRequired: True
+    AP_GROUPINFO("GDLY", 32, AP_PNU_CAN, _gimbal_startup_delay_ms, 0),
+
+    // @Param: GPRB
+    // @DisplayName: PNU gimbal INIT enable probe
+    // @Description: Repeat the universal ENABLE command every 100 ms while the gimbal is in INIT, instead of sending it once. A commissioning aid for a drive that answers only the frames it receives. The repeated command carries no motion and no position. It runs only in INIT and only while disarmed, and it stops on a fault, on the INIT timeout, on arming, on bus-off and when the CAN interface reports failed transmissions with no successes.
+    // @Values: 0:Disabled,1:Repeat ENABLE
+    // @User: Advanced
+    // @RebootRequired: True
+    AP_GROUPINFO("GPRB", 33, AP_PNU_CAN, _gimbal_probe, 0),
+
     AP_GROUPEND
 };
 

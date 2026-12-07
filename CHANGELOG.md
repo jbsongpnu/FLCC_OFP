@@ -21,6 +21,112 @@ A feature exercised only in SITL is **not** hardware-verified. Entries say so ex
 
 ---
 
+## Firmware, 2026-12-07 - a delayed gimbal INIT and a repeated-ENABLE probe (no version bump)
+
+**`GIMBAL-001` stage B: commissioning instrumentation. Both features are OFF by default and a
+firmware at its defaults behaves exactly as `94ab75f3d0` did.**
+
+**The reading this answers.** A GL60 II bench boot on 2026-12-07 gave
+`tx_requests=9, tx_success=0, tx_timedout=9, tx_abort=0, rx_received=0`. Nine frames is exactly
+what the source predicts for a boot that reaches FAULT - three `CLEAR`, three `ENABLE`, three
+`DISABLE` - and **not one was acknowledged**. That is equally consistent with a drive still
+booting 20 ms after the FC and with a drive that is not on the bus at all. Nothing in the
+firmware could separate them.
+
+**What was added**
+
+| | |
+|---|---|
+| `CAN_Dn_PNU_GDLY` | index 32, `AP_Int32`, default **0**, ms, 0-60000, `@RebootRequired`, clamped again in `init()` |
+| `CAN_Dn_PNU_GPRB` | index 33, `AP_Int8`, default **0**, `0:Disabled, 1:Repeat ENABLE`, `@RebootRequired` |
+| `State::STANDBY` | **appended as 6**, not inserted - `GIMB`'s `St` logs the raw value and 0-5 are fixed by every log already recorded |
+
+No parameter index was renumbered and no existing default changed.
+
+**The delay is a state, not a sleep.** `init()` sets `_state = STANDBY` and returns **without
+calling `enter_init()`**; that is the whole mechanism. The CAN thread, `rx_spin()`, `tx_spin()`,
+the PMU backend and the SAR backend are untouched and `run_state_machine()` still runs every
+tick. Nothing is queued, and `allow_transmit()` returns false in STANDBY as well, so bus
+silence during the delay is a property of the state machine rather than of what happens to be
+pending. **The 5000 ms INIT timeout is unchanged and has always been measured from
+`_state_entered_ms`**, which `set_state()` stamps at real INIT entry. Feedback arriving during
+STANDBY is still decoded, counted and reported - a drive that transmits autonomously announces
+itself there.
+
+**The probe sends nothing new.** `run_probe()` re-queues the same `queue_enable(true)` that
+`enter_init()` calls, every 100 ms, in INIT only. The frame is byte-identical:
+`FF FF FF FF FF FF FF FC`, DLC 8, on `(mode << 8) | motor_id`.
+
+**It can give up, and that is the point.** The un-probed driver puts six frames on the bus and
+stops, so a dead bus costs it six unacknowledged transmissions; a repeating command has no such
+natural end. The probe stops, latched, on all axes enabled, the INIT timeout, FAULT or
+MAINTENANCE, **arming** (`get_soft_armed()`, because INIT is reachable in flight after a
+cleared fault), **bus-off** (`is_busoff()` or a change in `num_busoff_err`), and **30
+transmission failures with no success at all**.
+
+**A HAL ordering found while writing that last condition, which corrects `ISSUES.md`.**
+`tx_abort` is **not** the signature of an unacknowledged frame - `tx_timedout` is, and the
+bench reading proves it. `send_frame()` hands the interface a 2000 us deadline, `rx_spin()`
+calls `select()` once per 10 ms tick, and `select()` runs `discardTimedOutTxMailboxes()`
+(`CANFDIface.cpp:950`) **before** `pollErrorFlags()` (`:951`). The timeout discards the frame
+and sets `aborted`, which the error poll then skips at `:833`; the ISR path (`:158`) does not
+run either, because an unacknowledged frame produces no transmit-complete and no receive
+interrupt. **`AbortOnError` is close to dead code on this driver.** The probe counts both
+`tx_timedout` and `tx_abort`, plus `send_frame()` refusals - the two kinds are different
+events, and **only the deferred kind is produced by an empty bus, where `send_frame()` returned
+true**.
+
+**Nothing was weakened.** `all_axes_enabled()` still requires three axes and a single motor
+still cannot reach RUN. No change to fault handling, no debounce, `GIMBAL-009` untouched. No
+change to feedback validation, the 500 ms feedback timeout, origin validity or the arming
+interlock - `healthy()` is false in STANDBY exactly as in INIT. **No Pos-Vel command with a
+zero speed limit was introduced**; that remains `GIMBAL-001` stage C, proposed only. Stage 5
+homing and `GIMBAL-006` are unchanged.
+
+**Verification**
+
+- **Unit test.** `tests/test_pnugimbal_backend` is now **21 tests, all passing** - 14 existing
+  plus 7 for stage B. The stop policy is a pure static for the same reason
+  `mid_offset_acceptable()` is. `tests/test_pnugimbal_cubemars` 10/10 and
+  `tests/test_pnusar_nav` 10/10 still pass, as do the **139** Python tests in
+  `Tools/pnu/sitl_can/`.
+- **SITL, nine runs**, gimbal only on `vcan0` in a private user namespace, Pos-Vel,
+  `MNT1_TYPE = 15`. `A_percmd` (`GDLY=0, GPRB=0`) reproduces the documented GIMBAL-001
+  symptom unchanged: RUN at 0.030 s, `feedback lost after 2 frames` at 0.553 s, FAULT.
+  `B_silent` and `C_silent` are the measurement: identical 10.0 s STANDBY, identical **5.011 s**
+  INIT, identical FAULT - and the fake received **9 universals** against **147**
+  (3 clear, 141 enable, 3 disable; 47 rounds over 5.0 s, one per 106 ms). `C_per` shows
+  `roll/pitch/yaw enabled (0x1)` at **0.019 s, during STANDBY**: autonomous feedback is
+  received and reported while the FC is silent. `N_noPeer`, with no fake at all, ran the probe
+  into an empty bus and was bounded by the INIT timeout at 15.013 s with the interface
+  undisturbed.
+- **Builds.** CubeOrangePlus **1,745,552 B**, 220,520 free - **760 B** more than the stage 4
+  entry. SITL copter clean, no new warnings.
+
+**Known Limitations**
+
+- **SITL cannot produce the no-acknowledgement signature, so the `no CAN TX` stop was never
+  exercised in simulation.** `AP_HAL_SITL` counts `tx_success` whenever `transport->send()`
+  returns true (`CANSocketIface.cpp:145`), and a write to `vcan0` with nothing reading it
+  succeeds; the SITL transport has no acknowledgement concept. That stop is proved by gtest
+  `P4` against injected counters and **must be confirmed on the bench**.
+- **No CubeMars motor has turned.** Nothing here says how a GL60 II responds to a repeated
+  `ENABLE`, or whether a universal command elicits a feedback frame at all. The fake answers
+  one because `--fb-mode per-command` tells it to.
+- **100 ms is not a feedback rate.** If the drive answers one frame per command it is the
+  feedback rate during INIT, and 10 Hz is far below what stabilisation or the SAR's
+  attitude-freshness budget needs. Choosing that number is the rest of `GIMBAL-001`.
+- **The probe fixes INIT, not RUN.** `B_percmd` did not fault where `A_percmd` did, and the
+  reason is not the delay: at 30 ms the mount layer has not sent a target, so
+  `commanded_valid()` is false and no motion command keeps a per-command drive talking; by
+  10 s it has. A per-command drive still has no keep-alive in RUN.
+- The SITL runs used firmware-default `PMAX`/`VMAX`/`TMAX`, not the bench values, so the
+  scaling path is unexercised by them. Stage B touches no encoding.
+- `GIMBAL-001`, `GIMBAL-006`, `GIMBAL-007`'s in-flight payload-holding decision, `GIMBAL-008`
+  and `GIMBAL-009` all remain OPEN.
+
+---
+
 ## Firmware, 2026-12-06 - the mechanical clamp follows the midpoint (no version bump)
 
 **`GIMBAL-005a` stage 4: host-side midpoint offset and mechanical-clamp relocation.**
