@@ -21,6 +21,113 @@ A feature exercised only in SITL is **not** hardware-verified. Entries say so ex
 
 ---
 
+## Bench, 2026-12-14 - C2-A fails on hardware: the motors move, and the cause is the drive's position reference
+
+`PNU_OFP V5.1.31` unchanged. **Documentation only** - no source, parameter, CAN protocol, SAR ICD or
+control behaviour was touched. The *evidence* recorded here is **Bench**: C2-A was run on three real
+CubeMars GL60 II drives for the first time, and it failed.
+
+**What happened.** At `GRUN = 1`, `PVEL = 5`, with `CAN_D1_PNU_MODE = 1`, the driver seeded its hold
+target from a fresh measurement on each axis - `GIMB.Cmd - GIMB.Pos` was **+0.000000**, bit-identical,
+on all three - and held that target constant for the whole test. **Roll and Pitch began moving 60 ms
+later and travelled +33.60 and +30.17 deg at 99.2 % and 95.2 % of `PVEL`** (R2 = 0.9998) until they
+reached what appear to be mechanical limits. Yaw did not move. The operator disconnected motor power.
+A second attempt the same day, after the drive-side `SpeedLimit` values were equalised, reproduced it.
+
+**The cause, as far as evidence takes it.** Three drives, read on the CubeMars PC utility V1.6.8.5,
+are **identical apart from the CAN id**, all in `ControlMode = 2:Pos`. They received *byte-identical*
+`D4..D7`. The decisive measurement is **Yaw's torque: no trend at all across 8.74 s**, R2 = 0.038,
+while Roll and Pitch wound up at +0.183 N.m/s once blocked. A signed-velocity reading of the second
+float cannot produce that split on identical drives - Yaw would have had to either rotate or wind up
+torque the same way. **Something per-axis is in the control path, and the only thing that differs is
+`p_des`.** The surviving hypothesis is that the drive's position-command reference differs from its
+feedback reference. **The mechanism is unidentified**, and the FC cannot see it: it observes the
+drive's reported position and never its internal target.
+
+**Eliminated, each by measurement rather than assertion:** a signed-velocity second float (above, and
+the vendor's own command vectors pair a **-3 rad** target with a **+1.0** second float); a velocity
+feedforward (`Position KP = 53.6` caps that at **0.0933 deg**; Roll travelled **360x** that); different
+control modes between drives; and the `SpeedLimit` spread, which was never the active limit by a factor
+of **613**. A `PMAX` mismatch - the A8.2 hazard - is also **not** what happened: `PMAX = 1.2` on all
+three.
+
+**Measured, and new:**
+
+| | |
+|---|---|
+| **`PMAX`, `VMAX`, `TMAX` are feedback encoding ranges** | Confirmed from the log's own quantisation steps against the sec 7 decode, on all three drives, to four significant figures. The FC decode is correct. So `VMAX = 3.0 rad/s` is **not** a speed limit - the drive's limiter is `SpeedLimit = 53.47`, 17.8x larger - and the FC is blind to motion above **172 deg/s** |
+| **No torque limiter was seen to engage** | Peak 0.486 N.m, **4.9 %** of `TMAX`, ramp still perfectly linear at power-off. `GIMBAL-006` is unchanged |
+| **The position reporting ceiling nearly bit** | `PMAX` caps `GIMB.Pos` at **+/-68.75 deg**. Pitch reached **+62.07 deg - 90.3 % of full scale, 6.68 deg of headroom.** Any movement protection built on `GIMB.Pos` must treat approach to +/-`PMAX` as a fault in its own right |
+| **The gains are not SI quantities** | The blocked axes imply **2.09 N.m per (rad/s) per second** against `Speed KI = 0.004` - a factor of 524 absorbing loop rate, internal velocity unit and torque scale. No individual gain may be used to tune anything |
+| **Stopping transmission is not an abort** | A Pos-Vel frame is a latched setpoint. With `CAN Timeout = 0` and no documented watchdog behaviour, an axis mid-travel may keep travelling after the FC falls silent |
+
+**The protection that does not exist.** `HOLD` completion at `AP_PNUGimbal_Backend.cpp:1518-1551`
+checks `fb.valid` and `status_is_enabled()` and then enters RUN **unconditionally**.
+`_rate_max_dev_rad[axis]` is computed, logged as `GHLD.MxD`, printed to the GCS - and discarded. The
+firmware announced **+4.146 and +4.486 deg of excursion and entered RUN anyway**; the axes then
+travelled about 29 deg each. **A displacement gate on HOLD -> RUN is the highest-value change this
+incident identifies. It is not implemented here, and no threshold is proposed.**
+
+**A numbering trap, recorded because it is an easy and dangerous "fix".** The utility calls the mode
+`2:Pos`; the CAN arbitration id uses **mode = 1** for that frame and mode = 2 for the velocity-only
+frame. **`CAN_D1_PNU_MODE = 1` is correct and must not be changed to 2** - that would emit `0x201`
+with an 8-byte payload.
+
+**What the run did establish**, recorded separately so the failure is not read as a communication
+failure: three-axis detection and verification in 618 ms; `Stat = 0x1` throughout, including while
+stalled; 100 Hz transmission with `GHLD.TxF = 0` on every row; 99.6 / 98.4 / 88.4 Hz feedback;
+`GHLD.MxD` correct on hardware; and FAULT at exactly `FB_TIMEOUT_MS` after feedback loss. **None of
+this is a pass.** The rate figures were measured on a gimbal that was stalled or travelling.
+
+| | |
+|---|---|
+| **Verification** | **Bench** for the recorded evidence - three GL60 II drives, `2026-12-14 14-29-05.bin`, plus the utility screens. **None** for the documentation change itself; no code was run and no test was executed |
+| **Not verified** | **C2-A remains FAILED on hardware.** No `ATT_FRESH` claim is made or implied. The H2 mechanism, the magnitude of the reference discrepancy, the per-drive firmware revision, the effect of `UNIVERSAL_ZERO`, whether a zero speed limit aborts, and behaviour above +/-`PMAX` are all open - `ISSUES.md` A14 N1-N6 |
+| **Files** | `ISSUES.md` (new A11-A14; `GIMBAL-001` status and versions rows; pointers added under A8.1 and A9), `CHANGELOG.md` |
+
+## Docs, 2026-12-14 - A8 becomes self-contained, and `PMAX` becomes a pre-energisation gate
+
+`PNU_OFP V5.1.31` unchanged. **Documentation only** - no source, parameter, CAN protocol, SAR ICD or
+control behaviour was touched, and no existing safety precaution, abort condition, mechanical support
+requirement or emergency-disconnect requirement was changed or removed.
+
+**The finding.** A read-only review of the Pos-Vel paths found that the two directions are asymmetric:
+position **feedback** is decoded through `CAN_Dn_PNU_PMAX` in every mode
+(`AP_PNUGimbal_CubeMars.cpp:106`, and the comment at `:186-188` says so), while the Pos-Vel position
+**command** is transmitted as a raw IEEE-754 float32, unscaled and unclamped (`:79-84`, sent at `:413`).
+C2-A joins the two ends - `hold_seed_targets()` takes the decoded feedback as the hold target
+(`AP_PNUGimbal_Backend.cpp:1344-1360`) and deliberately bypasses `set_target()`, where the only position
+clamp lives (`:1835`, `:1869`).
+
+**So a `PMAX` mismatch is a motion hazard on this stage, not a scaling error.** If the FC and the drive
+differ by a factor k, the FC reads k x the true angle and commands the drive there - rate-limited by
+`PNU_PVEL`, bounded in magnitude by nothing on this path. **In MIT the same mismatch cancels exactly**,
+which is why no earlier stage could have exposed it. The only thing that fires is the out-of-clamp
+warning, which is the same line A8 already tells the operator to expect and not to tidy away.
+
+**What changed in `ISSUES.md` A8.** Five new blocks and two new steps, all additive:
+
+| | |
+|---|---|
+| **A8.1** | Per-drive configuration table for **all three** drives, with the FC defaults, the single-motor C1 ids and the single-motor C1 scaling each marked explicitly as **not evidence**. Five unresolved items U1-U5 that block step 4 |
+| **A8.2** | The `PMAX` hazard, with the encode/decode asymmetry, every bypassed clamp, and the 12.5-against-1.2 figure kept as an **illustration** rather than a description of the installed hardware |
+| **A8.3** | The hand-rotation check promoted from a post-hoc invalidation note to a **mandatory pre-RUN gate**, extended to three axes, with the offset-versus-scale distinction and the direction check. **No acceptance tolerance is invented** - it is recorded as requiring an explicit engineering decision |
+| **A8.4** | Pos-Vel units **resolved for position** (`rad`, specified, `gl-ii-gimbal-motor-drive-user-manual.pdf` V1.0.0 2024-07-18 pp.44-45) and **provisional for the speed limit** (`rad/s`, against the manual-wide velocity-unit conflict that document records). States that an analyser trace cannot resolve it - a trace shows what was transmitted, not how the drive reads it |
+| **A8.5** | The consolidated parameter set, every value classified FIXED / VERIFY / PRESERVE / UNRESOLVED, with reboot conditions - including that `CAN_P1_BITRATE` needs a reboot and **is not marked `@RebootRequired`** |
+| **A8.6** | What a passing session closes and what it does not, as a list: `A9` #7 only. `ATT_FRESH`, `GIMBAL-006`, `GIMBAL-007`, `C2-E` and `C2-B` readiness all stay OPEN. The prohibition on automatic zero setting is restated unchanged |
+| **steps 0b, 1b** | A8.1/A8.5 before energising; the A8.3 gate after C1 completes and before `GRUN` |
+
+**One contradiction recorded rather than resolved.** The project record says earlier GL60 II bench
+configurations used 500 kbps; the vendor reading in `PNUGimbal_CAN_Protocol_Type_CubeMars.md` sec 1 says
+the bus bitrate is **fixed at 1 000 000 bit/s** and documents no way to change it. These disagree, and
+neither document settles it - the utility screens do. Logged as A8.1 U3.
+
+| | |
+|---|---|
+| **Verification** | **None, and none is claimed.** Documentation change. The source statements it rests on were read at `d8330dd70b`; no test was run and no hardware was energised |
+| **Not verified** | Hardware. C2-A remains software-verified and hardware-unverified, and A8.6 now says so explicitly |
+| **Files** | `ISSUES.md` (A8 only - A8.1 to A8.6 and two step rows) |
+
 ## Firmware, 2026-12-14 - the hold summary says both numbers, and the matrix is re-run (no version bump)
 
 `PNU_OFP V5.1.31` unchanged. Follow-on to the `MxD` entry below.
