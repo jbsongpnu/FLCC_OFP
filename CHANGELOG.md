@@ -21,6 +21,70 @@ A feature exercised only in SITL is **not** hardware-verified. Entries say so ex
 
 ---
 
+## Docs, 2026-12-14 - the 2026-12-07 bench evidence reassessed, and a zero-setting diagnostic proposed
+
+`PNU_OFP V5.1.31` unchanged. **Documentation only** - no source, parameter, CAN protocol, SAR ICD or
+control behaviour was touched, the zero-setting lockout was not removed, and nothing was implemented.
+Follow-on to the bench entry below.
+
+**A correction of record.** The GL60 II used for the 2026-12-07 single-motor work is a **fourth,
+separate motor that is not in the gimbal**. It carries CAN id `0x01`, which is also Yaw's id - a
+coincidence of addressing, not an identity. An earlier reading of this evidence proposed that Yaw was
+that same drive, zeroed in December and still consistent because of it, which would have explained why
+Yaw alone did not move. **That hypothesis is withdrawn and Yaw's near-null error is unexplained
+again.** The correction is recorded at the bench table itself and at A15.4 rather than deleted, so it
+is not reconstructed later.
+
+**V5 is the observation that settles the speed-limit field.** The operator's account of the successful
+bench sequence matches V2 followed by V6; the record also carries **V5**, which the account omits:
+*"Raising only the speed limit above zero, same 0 rad target, moves the motor to 0 rad."* With the
+shaft at a non-zero angle and the target at 0, raising the limit made the motor **travel to 0 and stop
+there**. A signed velocity command does not stop at a position. **H1 is refuted by experiment rather
+than by inference**, and the speed-limit reading now rests on four independent lines: V5, V6, the
+vendor command vectors and Yaw's zero torque.
+
+**V6 does not establish that zero-setting cures anything.** Writing the discrepancy as `b`, V5 settles
+at `reported = -b`; the record says it reached 0 rad, so `b` was already near zero on that unit
+*before* zeroing, and V6 then follows by construction. **V6 shows a drive holding at its own target,
+not a drive being repaired.** Whether "moves the motor to 0 rad" means the reported feedback read 0, or
+only that the shaft rotated and stopped, is unrecorded - V5's "does not establish" column is the one
+row in that table left blank.
+
+**C-1 is partly falsified.** The 2026-12-07 design review concluded Zero Setting *"is not needed"*
+because the firmware seeds from feedback rather than sending a hard-coded 0.0, so the sequence
+*"can never present the drive with old target, new speed limit"*. That reasoning assumed echoing the
+measured angle back is equivalent to commanding zero error - the assumption H2 denies - and the
+hardware run disproved it. **The necessity conclusion is withdrawn. The prohibition on automatic
+zeroing in the same section is unaffected and stands**, and is reinforced by this result.
+
+**The sequence comparison, which narrows the question.** `send_probe()` calls
+`encode_pos_vel(0.0f, 0.0f, data)` - both literals - so **INIT/ALIGN already reproduces V2 byte for
+byte**, and the 2026-12-14 run confirmed it on three installed drives for about 640 ms. What differs is
+the next step: **C2-A changes two variables in the same frame**, `p_des` from `0.0` to the measured
+angle and `v` from `0.0` to `PVEL`, where the bench changed one and held the other constant.
+**No test has ever isolated which of the two produced the motion.**
+
+**What was added to `ISSUES.md`:**
+
+| | |
+|---|---|
+| **A15** | The bench evidence reassessed - V5's significance, why V6 proves less than it appears, the undocumented side effects of `0xFE`, the withdrawn correlation, how far V1-V6 transfer, the sequence comparison, and C-1's falsified half |
+| **A16** | A zero-setting diagnostic, **proposed and not implemented**: preconditions P1-P8, a nine-step sequence whose steps 4 and 7 carry the result, criteria separating a real hold from a stalled motor, and what a success would and would not justify |
+| **in place** | The bench table now names its test article as the fourth motor; C-1 carries a falsification note; the C1 parameter table marks `ROLID = 1` as the spare; the `GIMBAL-001` status row records H1 refuted; A14 N4 points at the diagnostic |
+
+**Two design points worth carrying forward.** The zero would be issued **from the vendor utility, not
+the FC**, which keeps `_zero_locked_by_commission` intact with no code change and resolves V6's own
+recorded ambiguity about how the zero was sent. And the **spare motor is the right article to rehearse
+on** - its origin carries no gimbal calibration, so overwriting it costs nothing - **but not to
+reproduce the fault on**, since V5 suggests it does not have it. The decisive run has to be on Roll or
+Pitch.
+
+| | |
+|---|---|
+| **Verification** | **None, and none is claimed.** Documentation change. It re-reads bench observations recorded on 2026-12-07 and measurements from `2026-12-14 14-29-05.bin`; no test was run and no hardware was energised |
+| **Not verified** | **C2-A remains FAILED on hardware.** `b` has been measured on no drive. Zero-setting has never been tested against the fault, its persistence is unknown, and holding at a **non-zero** angle after zeroing has never been demonstrated on any unit. No `ATT_FRESH` claim is made or implied |
+| **Files** | `ISSUES.md` (new A15-A16; corrections at the bench table, C-1, the C1 parameter table, the `GIMBAL-001` status row and A14), `CHANGELOG.md` |
+
 ## Bench, 2026-12-14 - C2-A fails on hardware: the motors move, and the cause is the drive's position reference
 
 `PNU_OFP V5.1.31` unchanged. **Documentation only** - no source, parameter, CAN protocol, SAR ICD or

@@ -30,7 +30,7 @@ Current status and plan are in `README.md`; the version-by-version record is in 
 
 | | |
 |---|---|
-| **Status** | OPEN. **Blocks step 3f**, and therefore 3g. Status by part: C1 initial communication detection **HARDWARE VERIFIED**; cold-start reproducibility **HARDWARE VERIFIED**; C1 sustained communication verification **HARDWARE VERIFIED** - three axes, 6/6 answered probes, worst gap 93-102 ms; stage C2-A, the INIT probe and the initial current-position hold, **RUN ON HARDWARE 2026-12-14 AND FAILED** (A11-A14) - the FC commanded no movement and `GIMB.Cmd` never changed, but two of three axes travelled about 30 deg each to their mechanical stops at the configured `PNU_PVEL`. Cause narrowed to the drive's position-command reference (H2); mechanism unidentified. **Do not repeat C2-A energised.** A displacement gate on HOLD -> RUN does not exist and is the highest-value change identified; normal RUN communication at the control rate **NOT VERIFIED**; SAR ICD 14.7 40 ms `ATT_FRESH` **NOT VERIFIED**; stage C2-B controlled movement **NOT IMPLEMENTED**; stage 5 Pos-Vel homing **NOT IMPLEMENTED**. The RUN feedback rate is what still blocks 3f. Automatic Zero Setting remains prohibited |
+| **Status** | OPEN. **Blocks step 3f**, and therefore 3g. Status by part: C1 initial communication detection **HARDWARE VERIFIED**; cold-start reproducibility **HARDWARE VERIFIED**; C1 sustained communication verification **HARDWARE VERIFIED** - three axes, 6/6 answered probes, worst gap 93-102 ms; stage C2-A, the INIT probe and the initial current-position hold, **RUN ON HARDWARE 2026-12-14 AND FAILED** (A11-A14) - the FC commanded no movement and `GIMB.Cmd` never changed, but two of three axes travelled about 30 deg each to their mechanical stops at the configured `PNU_PVEL`. Cause narrowed to the drive's position-command reference (H2); mechanism unidentified. The signed-velocity reading H1 is **REFUTED** by the V5 bench observation (A15.1). A zero-setting diagnostic is **PROPOSED, NOT RUN** (A16). **Do not repeat C2-A energised.** A displacement gate on HOLD -> RUN does not exist and is the highest-value change identified; normal RUN communication at the control rate **NOT VERIFIED**; SAR ICD 14.7 40 ms `ATT_FRESH` **NOT VERIFIED**; stage C2-B controlled movement **NOT IMPLEMENTED**; stage 5 Pos-Vel homing **NOT IMPLEMENTED**. The RUN feedback rate is what still blocks 3f. Automatic Zero Setting remains prohibited |
 | **Component** | `libraries/AP_PNUGimbal/AP_PNUGimbal_Backend.cpp`, `AP_PNUGimbal_CubeMars.{h,cpp}` |
 | **Versions** | present since 5.1.13; exposed by the fake gimbal 2026-10-30; stage B instrumentation, stage C1 commissioning, the C1 hardening (D1-D3) and stage C2-A all added 2026-12-07 within V5.1.31; first hardware run of C2-A 2026-12-14, FAILED |
 | **Related** | `SAR-001`, `GIMBAL-004`, `GIMBAL-006` (bench evidence capture), `GIMBAL-009` (log coverage), `CHANGELOG.md` V5.1.23 |
@@ -137,7 +137,7 @@ record of what the drive believes.
 | `CAN_D1_PNU_TYPE` | 1 | CubeMars |
 | `CAN_D1_PNU_MODE` | 1 | Pos-Vel |
 | `CAN_D1_PNU_MSTID` | **0** | matches the observed `0x00`; supported |
-| `CAN_D1_PNU_ROLID` | **1** | the fitted motor, observed `0x01` |
+| `CAN_D1_PNU_ROLID` | **1** | the fitted motor, observed `0x01`. **This is the fourth, spare motor, not an installed drive** - see A15 |
 | `CAN_D1_PNU_PITID` | 2 | unanswered, must be distinct |
 | `CAN_D1_PNU_YAWID` | 3 | unanswered, must be distinct |
 | `CAN_D1_PNU_PMAX` | 1.2 | must equal the utility value |
@@ -781,6 +781,13 @@ One GL60 II, Pos-Vel mode, **no external mechanical load**, manual repositioning
 torque. These are physical observations under the conditions tested. They are not proof of
 behaviour under fault, under load, across firmware versions, or across power cycles.
 
+**WHICH MOTOR, recorded 2026-12-14.** This was a **fourth, separate GL60 II that is not one of the
+three drives in the gimbal**. It carried CAN id `0x01`, which is also the id now configured for Yaw;
+**that is a coincidence of addressing and not an identity**, and A15.4 records a hypothesis that was
+built on confusing the two and has been withdrawn. The fourth motor's configuration, firmware revision
+and stored origin have never been compared against the installed three - A16.2. **These observations
+are evidence about the protocol, not about the state of any installed drive** - A15.5.
+
 | # | VERIFIED observation | What it does NOT establish |
 |---|---|---|
 | V1 | A drive that has received **no** `ENABLE` answers an ordinary Pos-Vel command with feedback | Nothing about the status nibble that feedback carried - **it was not recorded** |
@@ -805,6 +812,12 @@ event, not a neutral one.
 ### Stage C design review, 2026-12-07 - PROPOSED. Nothing below is implemented
 
 #### C-1. The headline finding: Zero Setting is not needed, and must not be automatic
+
+> **PARTLY FALSIFIED BY HARDWARE, 2026-12-14.** The *"not needed"* half rests on the argument below
+> that seeding the measured angle back as the command is equivalent to commanding zero error. The
+> first hardware run showed it is not: C2-A seeded from feedback on three drives and two of them ran
+> to their mechanical stops - A11. **The necessity conclusion is withdrawn; the prohibition on
+> automatic zeroing in the second half is unaffected and stands.** See A15.7.
 
 The bench procedure needed step 9's Zero Setting only because **the bench script sent a
 hard-coded 0.0 rad target**. The firmware does not. Three existing mechanisms already give the
@@ -3367,9 +3380,14 @@ is a comparison of *absolute* readings at one known pose - the utility's display
 | N1 | **The H2 mechanism is unidentified.** Candidates: feedback wrapped or saturated into +/-`PMAX` while the command reference is wider (the manual's own command range is +/-12.5 rad against a +/-1.2 rad feedback range, sec 5); a controller reference accumulated separately from the reported encoder angle; a stored zero applying to one reference and not the other; a latched setpoint `ENABLE` does not reset. **CLEAR and ENABLE were both sent 680 ms before HOLD and the discrepancy survived them** |
 | N2 | **The magnitude of the reference discrepancy is unknown.** Lower bounds only - at least 33.60 deg on Roll, at least 30.17 deg on Pitch, below 0.09 deg on Yaw. The mechanical stops destroyed the measurement |
 | N3 | **Firmware revision per drive is not recorded.** Identical parameter values do not imply identical firmware. A8.1 already has the row; it was left blank |
-| N4 | **Whether `UNIVERSAL_ZERO` would help or hurt is unknown.** If it resets one reference and not the other it makes the problem **worse**. The manual explicitly declines to specify zero persistence (sec 3, sec 9.7). **The existing zero-set lockout stays until this is answered** |
+| N4 | **Whether `UNIVERSAL_ZERO` would help or hurt is unknown.** If it resets one reference and not the other it makes the problem **worse**. The manual explicitly declines to specify zero persistence (sec 3, sec 9.7). **The existing zero-set lockout stays until this is answered.** A16 proposes the diagnostic that would answer it, on the spare motor first; A15.3 records that the command's other internal effects are undocumented and must not be assumed away |
 | N5 | **Whether the drive honours a zero speed limit as an abort** is strongly indicated but unconfirmed on these three units |
 | N6 | **What happens above +/-`PMAX`** - saturation, wrap, or something else. Pitch came within 6.68 deg of finding out |
+
+**A15 and A16 extend this block** with the 2026-12-07 bench evidence reassessed, the sequence
+comparison, and a zero-setting diagnostic. **A16.1 supersedes the test-article choice below**: a
+fourth, spare GL60 II exists and is the right unit to rehearse the procedure on, though not to
+reproduce the fault on.
 
 **The diagnostic that would settle it, DESCRIBED ONLY and not to be run on the assembled gimbal.** A
 single drive removed from the structure, on a **free shaft that can rotate without limit**, no payload,
@@ -3379,6 +3397,236 @@ analyser capturing both directions, and a written abort rule agreed before power
 confirmed outright with no stop involved, and where it settles is the offset** - the number nobody has,
 and the one the mechanical stops prevented this run from measuring. Repeat after a power cycle and after
 CLEAR + ENABLE to find what resets it, and on all three units. **No zero-setting command at any point.**
+
+#### A15. The single-motor bench evidence reassessed, 2026-12-14
+
+**The test article was a fourth motor.** The GL60 II used for the 2026-12-07 single-motor bench work
+is **not one of the three drives in the gimbal**. It is a separate unit that happened to carry CAN id
+`0x01`, which is also the id now configured for Yaw. **That is a coincidence of addressing, not an
+identity**, and an earlier draft of this analysis built a hypothesis on mistaking the two. The
+hypothesis is withdrawn; see A15.4.
+
+**Why this block exists.** The operator supplied a first-hand account of the bench sequence that
+worked. It matches V1-V6 above, and the comparison between that sequence and C2-A's is what this
+block records.
+
+**A15.1 V5 is the observation that settles the speed-limit field.**
+
+The account given was: `Pos-Vel(0, 0)` with the motor stationary at a non-zero angle; zero-setting;
+reported position becomes 0; keep the target at 0; raise the speed limit; **no movement**. That is V2
+followed by V6. The record also carries **V5**, which the account omits, and V5 is the informative one:
+
+| # | Recorded observation |
+|---|---|
+| V2 | `Pos-Vel(0.0 rad, 0.0 rad/s)` does **not** rotate the motor toward 0 rad |
+| V5 | **Raising only the speed limit above zero, same 0 rad target, moves the motor to 0 rad** |
+| V6 | Zero Setting at the current position, then raising the speed limit, leaves the motor **stationary** |
+
+**V5 refutes the signed-velocity reading by experiment rather than by inference.** With the shaft at a
+non-zero angle and the target at 0, raising the speed limit made the motor **travel to 0 and stop
+there**. A signed velocity command does not stop at a position; it keeps turning. V6 removes the
+remaining escape: with the error already zero, raising the limit produced nothing.
+
+So the speed-limit reading is now supported by **four independent lines** - V5 and V6 directly, the
+vendor's own command vectors (A13), and Yaw's zero torque (A13). **A12's and A13's conclusion stands
+and is strengthened.** It still does not separate "the limit bounds a reference ramp" from "the limit
+clamps a saturated position loop"; nothing observed yet distinguishes those.
+
+**A15.2 V6 does NOT establish that zero-setting cures the fault.**
+
+The natural reading of the operator's account is that zero-setting is the remedy. **The evidence does
+not support that, for a structural reason.**
+
+Write the discrepancy as `b`, where the drive compares `p_des` against `reported + b`. Under V5 the
+motor travels until `reported + b = 0`, so it settles at `reported = -b`. **The record says it reached
+0 rad.** If that means the reported feedback read 0 after settling, then `b` was already about zero on
+that unit **before** any zero-setting - and V6 follows trivially, because zeroing put the reported
+position at 0 while the target was already 0, making the error zero by construction.
+
+**V6 therefore shows a drive holding at its own target. It does not show a drive being repaired.**
+
+| What decides it | Status |
+|---|---|
+| Whether "moves the motor to 0 rad" means **the reported feedback read 0**, or only that the shaft visibly rotated and stopped | **UNRECORDED.** V5's "what it does not establish" column is the one row in that table left blank. If a bench log survives, the settled reported value answers this in one number |
+
+**A15.3 Zero-setting may do more than move the encoder origin.**
+
+`UNIVERSAL_ZERO` (`0xFE`) is documented only as "set current position to zero", and sec 3 and sec 9.7
+both record that its persistence and side effects are unspecified. It may also reset the internal
+position target, clear the position-loop integrator, reset a multi-turn accumulator, or re-latch a
+commutation reference. **Do not assume it touches only the encoder.**
+
+**The consequence is not academic.** If the curative effect is a *volatile internal reset* rather than
+a *persistent stored origin*, a procedure built on "zero once at commissioning" will appear to work,
+survive review, and then fail silently after the next power cycle. **Persistence has to be measured,
+and measured on a drive that actually exhibits the fault.**
+
+**A15.4 The withdrawn correlation, recorded so it is not reconstructed.**
+
+An earlier reading of this evidence noted that the bench unit was identified by reporting `0x01`
+(`ISSUES.md` sec `GIMBAL-001`, the C1 parameter table) and that `0x01` is now Yaw, and proposed that
+Yaw was the same physical drive - zeroed on 2026-12-07, the zero persisting, which would have explained
+why Yaw alone did not move. **The operator has confirmed the bench unit is a fourth, separate motor.
+The correlation is withdrawn.**
+
+**Yaw's near-null error is therefore unexplained again**, and A14 N-items are not reduced by this
+block. What remains measured is only that Yaw's error was below about 0.09 deg while Roll's and
+Pitch's exceeded 33.60 and 30.17 deg.
+
+**A15.5 How far V1-V6 transfer.**
+
+They were taken on a unit that is not in the gimbal, unloaded, on one firmware revision, on one day.
+A13 established that the three **installed** drives are identical to each other in user-accessible
+parameters; **the fourth motor was never compared against them**. Its configuration, its firmware
+revision and its stored origin are all unrecorded.
+
+| Transfers | Does not transfer |
+|---|---|
+| The **protocol semantics** - V2, V5 and V6 are statements about how a GL60 II in `2:Pos` interprets the two float fields, and the three installed drives behaved consistently with them | Anything about the **state** of the installed drives. `b` was measured on no drive at all, and the fourth motor appears to have had `b` near zero, which the installed Roll and Pitch demonstrably did not |
+
+**A15.6 Sequence comparison.**
+
+The current C2-A wire sequence, traced:
+
+| Stage | What goes on the wire | Source |
+|---|---|---|
+| STANDBY | nothing, for `GDLY` = 12 000 ms | `AP_PNUGimbal_Backend.cpp:590` |
+| INIT | per axis, roll then pitch then yaw: **CLEAR** (`FF..FB`), then **ENABLE** (`FF..FC`), then `Pos-Vel(0.0, 0.0)` probes at 100 ms | `enter_init()`; `AP_PNUGimbal_CubeMars.cpp:272-288` |
+| verification | the same probes until 5 answers inside 500 ms per axis, max age 250 ms | `COMM_MIN_ANSWERS`, `COMM_VERIFY_MS` |
+| ALIGN | `seed_commanded_from_feedback()` sets `commanded = feedback`, but **`target_valid` stays false**, so `transmit()` still sends only probes | `AP_PNUGimbal_Backend.cpp:344`; gate at `AP_PNUGimbal_CubeMars.cpp:294` |
+| **HOLD** | `hold_seed_targets()`: `p_des = measured`, `target_valid = true`. The next frame carries **`p_des = measured` AND `v = PVEL`** | `AP_PNUGimbal_Backend.cpp:1341-1361` |
+| RUN | after 1000 ms, unconditionally | `AP_PNUGimbal_Backend.cpp:1540-1551` |
+
+**The INIT/ALIGN probe already reproduces V2, byte for byte.** `send_probe()` calls
+`encode_pos_vel(0.0f, 0.0f, data)` (`AP_PNUGimbal_CubeMars.cpp:470`) - both literals, both constant.
+The 2026-12-14 run confirmed it on **three** drives for about 640 ms: the positions detected at 12.449,
+12.489 and 12.529 s equal the HOLD-entry positions. **V2 is now three-axis hardware-verified, on the
+installed drives, and that part of the successful sequence is already in the firmware.**
+
+Where the two diverge:
+
+| Element | Bench sequence | Current C2-A | |
+|---|---|---|---|
+| CLEAR / ENABLE | **not recorded** | both, per axis, before probes | gap in the record |
+| Initial probe | `Pos-Vel(0, 0)` | `Pos-Vel(0, 0)` | **identical** |
+| Feedback acquisition | manual observation | 5 answers / 500 ms / age <= 250 ms, seed age <= 20 ms | stricter, not different in kind |
+| **Zero-setting** | **performed** | **never** - `_zero_locked_by_commission` is set at `AP_PNUGimbal_Backend.cpp:199` | **difference** |
+| **Target when the limit opens** | **stays 0.0, unchanged** | **changes 0.0 -> measured angle** | **difference** |
+| Speed limit | 0 -> positive | 0 -> `PVEL` | same change |
+| Transition to RUN | n/a | unconditional after 1000 ms | no bench analogue |
+
+**The structural difference is that C2-A changes two things in the same frame.** At HOLD entry `p_des`
+goes from `0.0` to the measured angle **and** `v` goes from `0.0` to `PVEL`. The bench changed **one**
+variable and held the other constant. **No test has ever isolated which of the two produced the
+motion.**
+
+**A15.7 C-1's necessity conclusion is falsified by the hardware.**
+
+`GIMBAL-001` section **C-1**, 2026-12-07, concluded that Zero Setting *"is not needed"* because the
+bench script sent a hard-coded 0.0 rad target while the firmware seeds from feedback, so *"the sequence
+INIT -> ALIGN -> RUN can never present the drive with old target, new speed limit"*.
+
+**That reasoning assumed echoing the measured position back as a command is equivalent to commanding
+zero error.** It is exactly the assumption H2 denies, and the 2026-12-14 run disproved the conclusion:
+seeding from feedback is what failed.
+
+**C-1's other half is unaffected and still stands.** Sec 3 - *"Zero-setting must be an explicit action,
+not an automatic startup step"* - is untouched, and the warning that a startup zero at an arbitrary
+power-up position would overwrite a calibrated origin on every boot is reinforced rather than weakened.
+**The necessity conclusion is withdrawn; the prohibition on automatic zeroing is not.**
+
+#### A16. The zero-setting diagnostic, PROPOSED - nothing implemented, 2026-12-14
+
+**Purpose: determine whether zero-setting restores command/feedback reference consistency on a drive
+that actually exhibits the fault.** Not homing, not mechanical centring, not commissioning. **The
+normal C2-A path is unchanged by this proposal.**
+
+**A16.1 The fourth motor changes the risk calculus, usefully.**
+
+A spare GL60 II that is **not in the gimbal** is the right article to develop this on:
+
+| | |
+|---|---|
+| **Use it for** | Rehearsing the procedure; establishing *how* zero-setting is issued and what it does; measuring persistence across a power cycle; recording the side effects of A15.3. **Its origin carries no gimbal calibration, so overwriting it costs nothing** - which removes the irreversibility concern that applies to every installed drive |
+| **Do NOT use it for** | The fault itself. V5 suggests `b` was already near zero on this unit, so the C2-A pattern would very likely pass on it and prove nothing. **The fault lives on Roll or Pitch, and the decisive run has to be there** |
+
+**A16.2 A zero-energy step that should come first.** The fourth motor's utility screens have never been
+compared against the three installed drives (A13). Reading them costs nothing and could show what a
+*healthy* stored origin looks like beside two that are not. **Record, do not write.**
+
+**A16.3 Preconditions, all of them, before any power.**
+
+| # | Precondition |
+|---|---|
+| P1 | **Record every utility screen on all four motors, including any stored zero or offset field, numerically.** Photograph each. **Establish first whether the utility exposes the stored origin as a number** - if it does not, zero-setting an installed drive is irreversible, and that fact alone decides whether to proceed on anything but the spare |
+| P2 | **Issue the zero from the vendor PC utility, not from the FC.** This keeps `_zero_locked_by_commission` intact with no code change and no lockout removal, and it resolves V6's own recorded ambiguity - *"How Zero Setting was issued is not recorded - vendor utility over UART, or a `0xFE` CAN frame? The two prove completely different things"* - by construction |
+| P3 | Treat persistence across a power cycle as **unknown and to be measured**, per sec 9.7 |
+| P4 | **One motor, out of the structure, free shaft, at least two full turns of clearance both ways**, no payload. Two turns because the wrap candidate of A14 N1 predicts 137.51 deg of travel |
+| P5 | **Hardware kill switch in the motor supply, in the operator's hand, independent of CAN and of the FC.** Current-limited supply, limit recorded. **The existing power-disconnect and mechanical-support policy is retained unchanged and remains the primary abort** |
+| P6 | **No reliance on firmware displacement protection - it does not exist.** This is why the test must not run on the assembled gimbal. On a free shaft the operator and the kill switch are the protection |
+| P7 | **A zero speed limit is not an emergency stop and is not used as one.** A13 records why: it freezes the velocity-loop integrator rather than unwinding it, and its behaviour on a *moving* axis has never been observed |
+| P8 | CAN analyser capturing both directions; FC DataFlash running; a written abort rule agreed before power-on, including who calls it. **V5's missing endpoint number is the reason this diagnostic is necessary - do not repeat that** |
+
+**A16.4 Sequence. Steps 4 and 7 carry the result.**
+
+| # | Step | What it establishes |
+|---|---|---|
+| 1 | Power on. Send **nothing**. Observe for a defined interval | Whether "enabled at power-up" (sec 1) means the drive acts on a stored target unprompted. **If the shaft moves, stop** |
+| 2 | Record reported position. Hand-rotate to a marked non-zero angle. Record again | Baseline, and that feedback tracks the shaft |
+| 3 | `Pos-Vel(0.0, 0.0)` | Reproduces V2 on this unit |
+| 4 | **Reproduce V5 with instrumentation.** Keep `p_des = 0.0`; raise `v` to the smallest usable value. **Record where it settles, in reported units, and the final torque** | **Measures `b` directly.** Settling at reported 0 means the references agree on this unit; settling elsewhere means the offset is that value. This is the number V5 failed to record |
+| 5 | Hand-rotate to a different non-zero angle. Command `Pos-Vel(reported_position, v)` - **C2-A's exact pattern** | **Whether this unit exhibits the fault at all.** If it holds, this unit is healthy and the diagnostic must move to Roll or Pitch |
+| 6 | Zero-set via the utility (P2). Verify reported -> 0 | The operation under test |
+| 7 | **Repeat step 5 after zeroing, at a non-zero angle** | **The decisive test.** Holding at 0 after zeroing is trivial - V6 already shows that. C2-A needs holding at **arbitrary** angles, which no test has ever demonstrated |
+| 8 | Power-cycle. Repeat step 7 without re-zeroing | Persistence, and whether the cure was a stored origin or a volatile reset (A15.3) |
+| 9 | Repeat the whole sequence on **Roll and Pitch** | Those are the drives that failed. A result from a healthy unit does not transfer |
+
+**A16.5 Distinguishing a real hold from a motor that merely did not move.**
+
+The 2026-12-14 log supplies the criteria, because it shows exactly what a stalled axis looks like:
+
+| Criterion | Real hold | Blocked or inert |
+|---|---|---|
+| **Free shaft** | the primary control - a free shaft cannot be blocked, which is why P4 is not negotiable | |
+| **Torque trend** | near zero and **flat** - Yaw held at -0.0464..+0.0171 N.m, slope -0.0012 N.m/s, R2 = 0.038 | **linear ramp** - Roll and Pitch at +0.18276 and +0.18170 N.m/s, R2 = 0.9997, unsaturated for 1.7 s |
+| **Response to manual torque** | resists and holds - V3 | no resistance, or resistance in one direction only |
+| **More than one angle** | holds at two or three marked angles | **holding only at 0 proves nothing general** |
+| **Position noise** | comparable to the ALIGN-phase quiet - Roll 7.91 mdeg, Pitch 0.00 mdeg | Yaw's 165.51 mdeg shows an axis can be stationary and still unquiet |
+
+**Record `GIMB` for the whole session.** The torque-slope criterion above exists only because the
+2026-12-14 log was kept.
+
+**A16.6 If it succeeds.**
+
+"Succeeds" means **step 7 holds at non-zero angles on a drive that failed step 5, and step 8 shows it
+survives a power cycle.** Anything less is not a result.
+
+| Question | Answer |
+|---|---|
+| A different C2-A initialisation procedure? | **Not directly.** It would mean C2-A *as specified* - hold the measured angle from an uncalibrated origin - was never a valid test, because the drive requires an established origin before a position command means anything. That is a change to the **stage definition**, not a tweak to the code |
+| An explicit manual initialisation step before RUN? | **Yes - this is the right shape.** An operator action, performed once, recorded, with the FC refusing to proceed until an origin is declared valid. **Never an automatic startup step** - sec 3 forbids it and C-1's automation half still stands |
+| A revised origin-validation requirement? | **Yes, and this is the substantive change.** Today the firmware prints `position UNCALIBRATED, stops not protected` and **proceeds anyway**. If holding depends on a valid origin, that warning has to become a refusal. `GIMBAL-007` owns it, and this would promote it from a C2-B prerequisite to a **C2-A** one |
+| Further investigation before changing production? | **Yes.** Persistence; all three installed drives; non-zero angles; the undocumented side effects of A15.3; and manufacturer confirmation of the zero command's effect on each reference |
+
+**A16.7 Diagnostic zeroing is not commissioning zeroing, and conflating them is permanent.**
+
+| | Diagnostic zero (A16) | Commissioning zero (Appendix 1 item 5) |
+|---|---|---|
+| Where | wherever the shaft happens to be | at the measured mechanical midpoint, `Theta_mid = (Theta_CW + Theta_CCW) / 2` |
+| Question answered | do the two references agree? | where is the gimbal's neutral? |
+| On a motor out of the structure | yes, required | impossible - it needs the assembled travel limits |
+
+**Running the diagnostic commissions nothing and must not be recorded as if it had.** The existing
+warning in this issue already states the consequence: a zero set at an arbitrary position destroys a
+calibrated origin, and stage 4's `_mid_offset_rad` is a host-side quantity measured against the drive's
+origin, so moving that origin invalidates every latched midpoint with nothing in the FC able to detect
+it. Any origin this diagnostic establishes on a drive that later returns to the gimbal is **meaningless
+for the assembled machine** and must be replaced by the Appendix 1 procedure before C2-B.
+
+**A16.8 Out of scope and staying there.** `CAN_Dn_PNU_HOME` remains 0, `GIMBAL-002` is unchanged, and
+nothing here proposes implementing automatic Pos-Vel homing. The diagnostic uses a **manual** zero
+through the vendor utility specifically so that no zeroing or homing capability is added to the
+firmware at all, and **the zero-setting lockout is not removed**.
 
 ## GIMBAL-002 - homing must be redesigned for Pos-Vel, and its values are unmeasured
 
