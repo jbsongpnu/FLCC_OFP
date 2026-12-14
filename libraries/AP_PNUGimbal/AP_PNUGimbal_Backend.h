@@ -602,7 +602,27 @@ protected:
     uint32_t rate_max_age_ms(uint8_t axis) const {
         return (axis < AP_PNUGIMBAL_NUM_AXES) ? _rate_max_age_ms[axis] : 0;
     }
+    // Signed, in RADIANS, as stored.  GHLD logs it in degrees.
+    float rate_max_dev_rad(uint8_t axis) const {
+        return (axis < AP_PNUGIMBAL_NUM_AXES) ? _rate_max_dev_rad[axis] : 0.0f;
+    }
+
+    // GHLD's record shape, named rather than written inline at the Write() call.  A
+    // dataflash record whose four descriptor strings disagree does not fail to build and
+    // does not fail to log - it writes a MALFORMED record - so the one thing worth
+    // testing about it is that the four stay the same length as each other and as the
+    // argument list.  Naming them is what lets the test check the strings the logger
+    // actually uses instead of a copy that can drift from them.
+    static constexpr const char *GHLD_LABELS =
+        "TimeUS,I,Ph,TX,RX,El,Gap,Age,Late,Uns,Mov,MxD,TxF";
+    static constexpr const char *GHLD_UNITS = "s#---sss--dd-";
+    static constexpr const char *GHLD_MULTS = "F----CFC--00-";
+    static constexpr const char *GHLD_FMT   = "QBBIIIIHIIffI";
     bool rate_is_active(void) const { return _rate_active; }
+    // The hold-entry reference MxD and Mov are both measured from.
+    float hold_rad(uint8_t axis) const {
+        return (axis < AP_PNUGIMBAL_NUM_AXES) ? _hold_rad[axis] : 0.0f;
+    }
 
     // Protected for the same fixture: it opens a measurement window without any of the
     // state machine around it, which is what lets a test feed arrivals by hand.  The
@@ -834,6 +854,13 @@ private:
     //                   response that was merely one tick late counts here.  The losses
     //                   are TX - RX at the window's close, logged separately as Uns
     //   _rate_prev_rx_us  arrival time of the previous accepted frame, per axis
+    //   _rate_max_dev_rad THE LARGEST EXCURSION FROM THE HOLD ANGLE SEEN IN THIS WINDOW,
+    //                   SIGNED, sampled at every accepted frame.  GHLD's Mov is the
+    //                   displacement AT THE INSTANT THE WINDOW CLOSES, so an excursion
+    //                   that returns is invisible to it; this is the one that is not.
+    //                   Signed rather than absolute because the direction of a drift is
+    //                   what says whether gravity or the command is behind it - take
+    //                   fabsf() for the magnitude
     bool _rate_active = false;
     uint8_t _rate_phase = 0;             // 0 = the initial hold window, 1 = RUN
     uint32_t _rate_started_ms = 0;
@@ -846,6 +873,7 @@ private:
     uint32_t _rate_last_fc[AP_PNUGIMBAL_NUM_AXES] = {};
     uint32_t _rate_prev_rx_us[AP_PNUGIMBAL_NUM_AXES] = {};
     bool _rate_prev_rx_valid[AP_PNUGIMBAL_NUM_AXES] = {};
+    float _rate_max_dev_rad[AP_PNUGIMBAL_NUM_AXES] = {};
 
     // HOMING.  All angles are in the pre-zero encoder frame, which is relative to wherever
     // the mount powered up - that is the whole reason this sequence exists.

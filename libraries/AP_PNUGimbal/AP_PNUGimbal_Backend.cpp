@@ -1413,8 +1413,14 @@ void AP_PNUGimbal_Backend::rate_open(uint32_t now_ms, uint8_t phase)
         _rate_last_fc[axis] = fc;
         _rate_prev_rx_valid[axis] = false;
         _rate_prev_rx_us[axis] = 0;
+        _rate_max_dev_rad[axis] = 0.0f;
     }
 
+    // _hold_rad IS DELIBERATELY NOT TOUCHED.  It is the angle measured when the hold was
+    // entered, and every window - the initial hold and every RUN window after it - is
+    // measured against that same reference.  Re-basing it here would make each RUN window
+    // report drift from the start of that window rather than from the hold, which is the
+    // question nobody is asking.
     snapshot_can_base();
 }
 
@@ -1455,6 +1461,25 @@ void AP_PNUGimbal_Backend::note_feedback_received(uint8_t axis)
     }
     _rate_prev_rx_us[axis] = now_us;
     _rate_prev_rx_valid[axis] = true;
+
+    // THE LARGEST EXCURSION, and the reason this is here rather than in log_rate(): GHLD's
+    // Mov is read once, when the window closes, so an axis that moved and came back reads
+    // as 0.00 deg.  This is sampled at every accepted frame instead - the same 50 Hz series
+    // GIMB carries - so a transient that returns is still in the record.
+    //
+    // The caller has already stored this frame (state.feedback = feedback), so the sample
+    // is the one that just arrived.  @valid is checked anyway: nothing may enter the
+    // maximum from a feedback slot that has never been filled.
+    const AP_PNUGimbal_Feedback &fb = _axis[axis].feedback;
+    if (fb.valid) {
+        const float dev_rad = fb.position_rad - _hold_rad[axis];
+        // fabsf on both sides, so a NEGATIVE excursion larger than any positive one wins
+        // and keeps its sign.  The stored value is signed; the magnitude is the caller's
+        // fabsf().
+        if (fabsf(dev_rad) > fabsf(_rate_max_dev_rad[axis])) {
+            _rate_max_dev_rad[axis] = dev_rad;
+        }
+    }
 }
 
 // The worst feedback AGE seen since the window opened, per axis, sampled once per driver
@@ -1624,6 +1649,12 @@ void AP_PNUGimbal_Backend::rate_report(uint32_t now_ms, bool verbose)
 // Gap IS IN MICROSECONDS and Age IS IN MILLISECONDS, and they are different quantities.
 // Gap is measured between arrivals; Age is sampled once per tick and reads near zero on a
 // healthy stream by construction.  See note_feedback_received().
+//
+// Mov AND MxD ARE ALSO DIFFERENT QUANTITIES, and the pair is deliberate.  Mov is the
+// displacement from the hold angle AT THE INSTANT THIS ROW IS WRITTEN; MxD is the largest
+// one seen anywhere in the window, sampled at every accepted frame.  An axis that drifted
+// out and came back reads Mov 0.00 and MxD whatever it reached, which is the case Mov
+// alone could not show.  Both are signed and both are in degrees.
 void AP_PNUGimbal_Backend::log_rate(uint32_t now_ms)
 {
     const uint32_t elapsed_ms = now_ms - _rate_started_ms;
@@ -1635,10 +1666,10 @@ void AP_PNUGimbal_Backend::log_rate(uint32_t now_ms)
         const uint32_t unanswered = (_rate_tx[axis] > rx) ? (_rate_tx[axis] - rx) : 0;
 
         AP::logger().Write("GHLD",
-                           "TimeUS,I,Ph,TX,RX,El,Gap,Age,Late,Uns,Mov,TxF",
-                           "s#---sss--d-",
-                           "F----CFC--0-",
-                           "QBBIIIIHIIfI",
+                           GHLD_LABELS,
+                           GHLD_UNITS,
+                           GHLD_MULTS,
+                           GHLD_FMT,
                            AP_HAL::micros64(),
                            axis,
                            _rate_phase,
@@ -1650,6 +1681,7 @@ void AP_PNUGimbal_Backend::log_rate(uint32_t now_ms)
                            _rate_miss[axis],
                            unanswered,
                            degrees(fb.position_rad - _hold_rad[axis]),
+                           degrees(_rate_max_dev_rad[axis]),
                            tx_fail);
     }
 }

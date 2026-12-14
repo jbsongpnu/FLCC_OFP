@@ -32,6 +32,13 @@ class TestBackend : public AP_PNUGimbal_Backend {
 public:
     using AP_PNUGimbal_Backend::AP_PNUGimbal_Backend;
 
+    // GHLD's own descriptor strings, republished so the record-shape test checks the
+    // strings the logger passes rather than a copy of them.
+    using AP_PNUGimbal_Backend::GHLD_LABELS;
+    using AP_PNUGimbal_Backend::GHLD_UNITS;
+    using AP_PNUGimbal_Backend::GHLD_MULTS;
+    using AP_PNUGimbal_Backend::GHLD_FMT;
+
     bool protocol_init(void) override { return true; }
     void queue_enable(bool) override {}
     void queue_zero(uint8_t) override {}
@@ -164,6 +171,18 @@ public:
     void note_rx(uint8_t axis) { note_feedback_received(axis); }
     uint32_t gap_us(uint8_t axis) const { return rate_max_gap_us(axis); }
     bool window_open(void) const { return rate_is_active(); }
+
+    // GHLD's MxD, and the hold angle it is measured from.  THE HOLD ANGLE IS SET THE WAY
+    // PRODUCTION SETS IT - set the feedback, then seed_hold() - so these tests cannot
+    // agree with a seeding bug by writing _hold_rad behind its back.
+    float max_dev_deg(uint8_t axis) const { return degrees(rate_max_dev_rad(axis)); }
+    float hold_deg(uint8_t axis) const { return degrees(hold_rad(axis)); }
+    // What GHLD's Mov column would carry right now - the displacement AT THIS INSTANT,
+    // which is the quantity MxD exists beside rather than replaces.
+    float mov_deg(uint8_t axis) const
+    {
+        return degrees(_axis[axis].feedback.position_rad - hold_rad(axis));
+    }
 
     // ONE AP_PNU_CAN EXISTS IN THIS BINARY and therefore one backend, so a test that
     // leaves state behind changes what the next one sees.  Everything the C2-A tests
@@ -976,6 +995,217 @@ TEST(PNUGimbalC2A, AWindowBoundaryCannotManufactureAGap)
     backend.note_rx(1);
     EXPECT_GE(backend.gap_us(1), 500U);
     EXPECT_LT(backend.gap_us(1), 2500U);
+}
+
+
+// ---------------------------------------------------------------------------
+// GHLD MxD - the largest excursion in a window, not the last one
+// ---------------------------------------------------------------------------
+// THE DEFECT THIS PINS.  Mov is read once, when the window closes, so an axis that drifts
+// out under gravity and is pulled back by the hold reads 0.00 deg - the excursion is
+// invisible in the one row the operator looks at.  A8's movement criterion had to be met
+// by exporting GIMB at 50 Hz and computing the maximum by hand afterwards.  MxD is that
+// maximum, computed where the frames land.
+//
+// A note on the fixture: note_rx() is note_feedback_received(), which reads the feedback
+// the caller has ALREADY stored, so these tests set the position first and then announce
+// the arrival - the same order AP_PNUGimbal_CubeMars::handle_frame() uses.
+
+TEST(PNUGimbalC2A, MaxDeviationTakesThePositivePeak)
+{
+    TestBackend &backend = gimbal();
+    backend.reset_c2();
+    backend.set_feedback(0, 10.0f);
+    backend.seed_hold();                     // _hold_rad = the measured angle, as production does
+    backend.open_window(AP_PNUGIMBAL_RATE_PHASE_HOLD);
+    EXPECT_FLOAT_EQ(0.0f, backend.max_dev_deg(0));
+
+    backend.set_feedback(0, 10.5f);
+    backend.note_rx(0);
+    EXPECT_NEAR(0.5f, backend.max_dev_deg(0), 1e-3f);
+
+    backend.set_feedback(0, 12.0f);
+    backend.note_rx(0);
+    EXPECT_NEAR(2.0f, backend.max_dev_deg(0), 1e-3f);
+
+    // THE WORST, NOT THE LAST.  Coming back must not lower it.
+    backend.set_feedback(0, 10.1f);
+    backend.note_rx(0);
+    EXPECT_NEAR(2.0f, backend.max_dev_deg(0), 1e-3f);
+}
+
+TEST(PNUGimbalC2A, MaxDeviationTakesTheNegativePeakAndKeepsItsSign)
+{
+    TestBackend &backend = gimbal();
+    backend.reset_c2();
+    backend.set_feedback(1, -5.0f);
+    backend.seed_hold();
+    backend.open_window(AP_PNUGIMBAL_RATE_PHASE_HOLD);
+
+    backend.set_feedback(1, -8.0f);
+    backend.note_rx(1);
+    // SIGNED.  An axis sagging under gravity and one driven the other way are different
+    // events, and a magnitude alone cannot tell them apart.
+    EXPECT_NEAR(-3.0f, backend.max_dev_deg(1), 1e-3f);
+}
+
+// The case a magnitude-blind implementation gets wrong: the largest EXCURSION is negative
+// while a positive one came first and is smaller.
+TEST(PNUGimbalC2A, TheLargestAbsoluteDeviationWinsEvenWhenNegative)
+{
+    TestBackend &backend = gimbal();
+    backend.reset_c2();
+    backend.set_feedback(0, 0.0f);
+    backend.set_feedback(1, 0.0f);
+    backend.set_feedback(2, 0.0f);
+    backend.seed_hold();                     // every hold reference is now 0
+    backend.open_window(AP_PNUGIMBAL_RATE_PHASE_HOLD);
+
+    backend.set_feedback(2, 1.5f);
+    backend.note_rx(2);
+    EXPECT_NEAR(1.5f, backend.max_dev_deg(2), 1e-3f);
+
+    backend.set_feedback(2, -4.0f);          // bigger in magnitude, other direction
+    backend.note_rx(2);
+    EXPECT_NEAR(-4.0f, backend.max_dev_deg(2), 1e-3f);
+
+    backend.set_feedback(2, 2.5f);           // positive again, but smaller than 4
+    backend.note_rx(2);
+    EXPECT_NEAR(-4.0f, backend.max_dev_deg(2), 1e-3f);
+}
+
+// THE WHOLE POINT, stated as the comparison: an excursion that returns before the window
+// closes is 0.00 in Mov and present in MxD.
+TEST(PNUGimbalC2A, AnExcursionThatReturnsIsInvisibleToMovAndNotToMxD)
+{
+    TestBackend &backend = gimbal();
+    backend.reset_c2();
+    backend.set_feedback(0, 20.0f);
+    backend.seed_hold();
+    backend.open_window(AP_PNUGIMBAL_RATE_PHASE_HOLD);
+
+    backend.set_feedback(0, 20.0f);
+    backend.note_rx(0);
+    backend.set_feedback(0, 23.75f);         // out
+    backend.note_rx(0);
+    backend.set_feedback(0, 20.0f);          // and back, exactly
+    backend.note_rx(0);
+
+    EXPECT_NEAR(0.0f, backend.mov_deg(0), 1e-3f);        // what GHLD.Mov would carry
+    EXPECT_NEAR(3.75f, backend.max_dev_deg(0), 1e-3f);   // what GHLD.MxD carries
+}
+
+TEST(PNUGimbalC2A, EachWindowGetsItsOwnMaximum)
+{
+    TestBackend &backend = gimbal();
+    backend.reset_c2();
+    backend.set_feedback(0, 0.0f);
+    backend.set_feedback(1, 0.0f);
+    backend.set_feedback(2, 0.0f);
+    backend.seed_hold();                     // every hold reference is now 0
+    backend.open_window(AP_PNUGIMBAL_RATE_PHASE_HOLD);
+
+    backend.set_feedback(0, 6.0f);
+    backend.note_rx(0);
+    EXPECT_NEAR(6.0f, backend.max_dev_deg(0), 1e-3f);
+
+    // A new window must not inherit the old window's peak, exactly as it does not inherit
+    // its gap - otherwise the first RUN report would restate the hold's worst excursion
+    // for ever.
+    backend.open_window(AP_PNUGIMBAL_RATE_PHASE_RUN);
+    EXPECT_FLOAT_EQ(0.0f, backend.max_dev_deg(0));
+
+    backend.set_feedback(0, 1.0f);
+    backend.note_rx(0);
+    EXPECT_NEAR(1.0f, backend.max_dev_deg(0), 1e-3f);
+}
+
+// The reference is the HOLD-entry angle and it survives every window boundary.  If
+// rate_open() re-based it, each RUN window would report drift from the start of that
+// window and a slow walk away from the hold would never show up at all.
+TEST(PNUGimbalC2A, TheHoldReferenceSurvivesRunWindows)
+{
+    TestBackend &backend = gimbal();
+    backend.reset_c2();
+    backend.set_feedback(1, 30.0f);
+    backend.seed_hold();
+    backend.open_window(AP_PNUGIMBAL_RATE_PHASE_HOLD);
+    EXPECT_NEAR(30.0f, backend.hold_deg(1), 1e-3f);
+
+    backend.open_window(AP_PNUGIMBAL_RATE_PHASE_RUN);
+    EXPECT_NEAR(30.0f, backend.hold_deg(1), 1e-3f);
+    backend.open_window(AP_PNUGIMBAL_RATE_PHASE_RUN);
+    EXPECT_NEAR(30.0f, backend.hold_deg(1), 1e-3f);
+
+    // and the deviation is still measured from 30, not from wherever RUN began
+    backend.set_feedback(1, 32.0f);
+    backend.note_rx(1);
+    EXPECT_NEAR(2.0f, backend.max_dev_deg(1), 1e-3f);
+}
+
+TEST(PNUGimbalC2A, InvalidFeedbackCannotEnterTheMaximum)
+{
+    TestBackend &backend = gimbal();
+    backend.reset_c2();
+    backend.set_feedback(0, 0.0f);
+    backend.set_feedback(1, 0.0f);
+    backend.set_feedback(2, 0.0f);
+    backend.seed_hold();                     // every hold reference is now 0
+    backend.open_window(AP_PNUGIMBAL_RATE_PHASE_HOLD);
+
+    // A slot that has never been filled holds position 0 and valid == false.  Announcing
+    // an arrival against it must contribute nothing - the reading is not a measurement.
+    backend.clear_feedback(2);
+    backend.note_rx(2);
+    EXPECT_FLOAT_EQ(0.0f, backend.max_dev_deg(2));
+
+    backend.set_feedback(2, 9.0f);
+    backend.note_rx(2);
+    EXPECT_NEAR(9.0f, backend.max_dev_deg(2), 1e-3f);
+}
+
+// NOT TESTED HERE, DELIBERATELY: that nothing accumulates before the first window opens.
+// The guard is real - note_feedback_received() returns on !_rate_active, which is what
+// keeps INIT and ALIGN out of a figure describing the hold - but _rate_active is NEVER
+// CLEARED in production.  enter_hold() opens the window and RUN only re-baselines it, so
+// "no window" is reachable only before the first hold, and these tests share one backend
+// for the whole binary.  Pinning it would mean adding a rate_close() that production
+// never calls, which is a worse trade than leaving it to the gap path that shares it.
+
+// GHLD's four descriptor strings against each other and against the argument list.  A
+// record whose format string is one character short of its labels still builds and still
+// logs; it just writes garbage, and it is read months later.  These are the strings the
+// logger itself uses, not a copy of them.
+TEST(PNUGimbalC2A, TheGhldRecordDescribesItselfConsistently)
+{
+    const size_t fields = 13;            // TimeUS + 12, and the Write() call passes 13
+
+    EXPECT_EQ(fields, strlen(TestBackend::GHLD_UNITS));
+    EXPECT_EQ(fields, strlen(TestBackend::GHLD_MULTS));
+    EXPECT_EQ(fields, strlen(TestBackend::GHLD_FMT));
+
+    size_t labels = 1;
+    for (const char *p = TestBackend::GHLD_LABELS; *p != '\0'; p++) {
+        if (*p == ',') {
+            labels++;
+        }
+    }
+    EXPECT_EQ(fields, labels);
+
+    // Mov and MxD are the same quantity measured two ways, so they must be the same TYPE,
+    // the same UNIT and the same MULTIPLIER - and they are adjacent, Mov then MxD.
+    EXPECT_EQ('f', TestBackend::GHLD_FMT[10]);
+    EXPECT_EQ('f', TestBackend::GHLD_FMT[11]);
+    EXPECT_EQ('d', TestBackend::GHLD_UNITS[10]);     // degrees
+    EXPECT_EQ('d', TestBackend::GHLD_UNITS[11]);
+    EXPECT_EQ('0', TestBackend::GHLD_MULTS[10]);     // x1
+    EXPECT_EQ('0', TestBackend::GHLD_MULTS[11]);
+    EXPECT_NE(nullptr, strstr(TestBackend::GHLD_LABELS, "Mov,MxD,TxF"));
+
+    // The row has to fit a dataflash message: 3 bytes of header plus the payload.
+    const size_t payload = 8 + 1 + 1 + 4 + 4 + 4 + 4 + 2 + 4 + 4 + 4 + 4 + 4;
+    EXPECT_EQ(size_t(51), payload + 3);
+    EXPECT_LT(payload + 3, size_t(256));
 }
 
 #endif  // AP_PNUGIMBAL_ENABLED
