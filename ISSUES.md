@@ -2499,16 +2499,20 @@ C2-A SITL run was not a lucky bus - it was the metric reading its own sampling i
 
 Reported as three statustexts per axis plus a summary when the hold window closes, one compact
 line per RUN window, and one **`GHLD`** row per axis per window:
-`TimeUS,I,Ph,TX,RX,El,Gap,Age,Late,Uns,Mov,TxF`.
+`TimeUS,I,Ph,TX,RX,El,Gap,Age,Late,Uns,Mov,MxD,TxF`.
 
 **`Mov` IS SAMPLED ONCE, AT THE INSTANT THE WINDOW CLOSES** - `degrees(fb.position_rad -
 _hold_rad[axis])`, signed. It is a **net displacement from the seed**, not a maximum over the
-window, so **an excursion that returns before the window closes does not appear in it**. That
-is a real limit on `GHLD` as a movement record and it is deliberate: the transient evidence
-already exists, per axis, in `GIMB.Pos` at **50 Hz** (measured 48.4 Hz over the 35 s run, 1225
-samples per axis after HOLD entry). The movement test is
-`max |GIMB.Pos - GIMB.Pos at HOLD entry|` over that series; `Mov` is the summary beside it, not
-a substitute for it.
+window, so **an excursion that returns before the window closes does not appear in it**.
+
+**`MxD` is that maximum**, added 2026-12-14 - `A10` has the detail. Same reference, same sign
+convention, same units, but accumulated in `note_feedback_received()` at every accepted feedback
+frame instead of read once at the end, and reset with each window. **`MxD` is the movement
+result**; `Mov` stays beside it, and a row where the two disagree is a transient.
+
+The 50 Hz series in `GIMB.Pos` remains the independent check (measured 48.4 Hz over the 35 s run,
+1225 samples per axis after HOLD entry): `max |GIMB.Pos - GIMB.Pos at HOLD entry|` is what `MxD`
+should equal, and A8 step 9b confirms it that way on the first hardware session.
 
 **None of this is an `ATT_FRESH` result, and none of it is a wire measurement. The firmware
 says so on the GCS:** `C2 rates are FC-side, not wire or ATT_FRESH`. ICD 14.7's 40 ms budget is
@@ -2651,6 +2655,7 @@ run does not close any of it.
 
 | Step | What |
 |---|---|
+| 0 | **`CAN_D1_PNU_OPTS = 2`** and **`CAN_D1_PNU_HOME = 0`**, with `PNU_TYPE = 1` and `PNU_MSTID` as C1 left them. Both were implied by "C1 passing in the same session" and are now stated: without bit 1 of `OPTS` the gimbal backend is never constructed at all, and `HOME = 1` under `PNU_MODE = 1` makes `init()` fail with `homing needs MIT mode (PNU_MODE=0), reboot` - Pos-Vel homing is `GIMBAL-005a` stage 5 and is not written |
 | 1 | Boot with `GCMI = 1`, `GRUN = 0`, `GDLY = 12000`. Confirm all three axes VERIFIED, and **record the three reported angles** |
 | 2 | **Leave `MRLL`/`MPIT`/`MYAW` alone.** They are not a precondition for C2-A and widening them to swallow the measured angles would be worse than the warning: the encoder zero is **not** calibrated against the mechanical centre, so a clamp widened to fit an uncalibrated reading is a looser limit around an unknown origin. C2-A holds an out-of-clamp seed by design - see A4 - and the warning in step 5 is the correct outcome, not a configuration error to tidy away. `GIMBAL-007` closes this, not this test |
 | 3 | `PVEL = 5 deg/s`, `SLEW = 5 deg/s`. See the note below on what each one does here |
@@ -2659,7 +2664,8 @@ run does not close any of it.
 | 6 | **Watch the shaft through the whole hold window.** Any visible motion is an abort |
 | 7 | Let RUN continue **at least 30 s** so four or five RUN windows are recorded, then power down from a deliberate disconnect rather than a fault |
 | 8 | Record `@SYS/can0_stats.txt`, the `GHLD` rows and the `GIMB` records |
-| 9 | **The movement result is `max abs(GIMB.Pos - GIMB.Pos at HOLD entry)` per axis**, not `GHLD.Mov`. `Mov` is sampled once when the window closes and an excursion that returns is invisible to it; `GIMB.Pos` is per axis at 50 Hz and carries the transients. A5 has the detail |
+| 9 | **The movement result is `GHLD.MxD`** - the largest excursion from the hold angle seen anywhere in the window, signed, in degrees, sampled at every accepted feedback frame. **`GHLD.Mov` is NOT the movement result**: it is read once when the window closes, so an axis that drifted out and came back reads 0.00. Both are logged, side by side, and a row where they disagree is a transient |
+| 9b | **Independently confirm `MxD` from `GIMB` on this first run**, exactly as before: `max abs(GIMB.Pos - GIMB.Pos at HOLD entry)` per axis, at 50 Hz. `MxD` has never run on hardware either, so the first session checks the new column against the series it was derived from rather than trusting it. The two must agree to within one feedback sample. A5 has the detail |
 | 10 | **`GRUN` must not be left set.** A C2-A session cannot fly: the mount reports unhealthy and arming faults it |
 
 **What `PVEL` and `SLEW` actually do on this path.**
@@ -2696,6 +2702,71 @@ on the bus. What still aborts on the spot is movement, a bad status, or a TX fai
 | 5 | **The speed-limit ramp is unwritten.** C2-A's hold frame carries the full `PNU_PVEL` from its first frame, which is safe only because its target is the angle already measured. The first frame that carries a **different** target is C2-B's, and that one needs the ramp | **DEFERRED to C2-B** |
 | 6 | **A second entry to RUN re-stamps nothing.** `advance_commanded()` would use the 50 ms clamp, a 2.25 deg first step at 45 deg/s. Not reachable today - `request_clear_errors()` has no caller - and C2-B must not make it reachable without re-stamping the slew clock | **OPEN** - `GIMBAL-008` |
 | 7 | **Nothing here has run on a motor.** Every figure above is SITL against a fake that answers one frame per command by construction | **OPEN** - A8 is the procedure that closes it |
+
+#### A10. `GHLD.MxD` - the largest excursion, not the last one, 2026-12-14
+
+**The defect.** `Mov` is read once, in `log_rate()`, when the measurement window closes. An axis
+that sagged 3 deg under gravity in the middle of the window and was pulled back by the hold reads
+`Mov = 0.00`. A8 worked around it by exporting `GIMB.Pos` at 50 Hz and computing the maximum by
+hand. That workaround is correct but it is post-processing, and the operator watching the bench
+sees only the statustext and the `GHLD` row.
+
+**The change.** One `float` per axis, `_rate_max_dev_rad[]`, updated in `note_feedback_received()`
+at every accepted feedback frame, reset in `rate_open()` with every window. Signed, so a sag and a
+push are told apart; `fabsf()` on **both sides** of the comparison, so the largest excursion wins
+whichever way it points. The reference is the HOLD-entry angle `_hold_rad[axis]`, which
+`rate_open()` deliberately does **not** re-base - otherwise each RUN window would report drift from
+its own start and a slow walk away from the hold would never appear at all.
+
+**Nothing else moved.** No motor command, no state transition, no CAN frame, no parameter.
+`note_feedback_received()` gained a read of state it already held.
+
+| | Before | After |
+|---|---|---|
+| `GHLD` fields | 12 | **13** - `MxD` inserted between `Mov` and `TxF` |
+| `GHLD` format | `QBBIIIIHIIfI` | `QBBIIIIHIIffI` |
+| Row length | 47 B | **51 B** (limit 256) |
+| Backend unit tests | 47 | **55** |
+| CubeOrangePlus flash | 1 752 816 | **1 752 916** (+100 B), 213 160 free |
+
+The four descriptor strings are now named constants on the backend (`GHLD_LABELS`, `GHLD_UNITS`,
+`GHLD_MULTS`, `GHLD_FMT`) so the test checks the strings the logger actually passes rather than a
+copy of them. **Old logs still parse**: every `.BIN` carries its own `FMT` record -
+`FMT {Type: 245, Length: 51, Name: GHLD, Format: QBBIIIIHIIffI, Columns: TimeUS,I,...,Mov,MxD,TxF}` -
+so a pre-change log is read with its own 12-field definition by the same tool, unchanged.
+
+**SITL, the case that only SITL can produce.** `run_all3.sh --gimbal-mode posvel --fb-mode
+posvel-only` with a scenario that freezes the roll axis inside a RUN window, teleports it to
++3.0 deg, holds it there 0.8 s, and returns it **exactly** to 0.0 before the window closes:
+
+| Window | `Ph` | `Mov` | `MxD` |
+|---|---|---|---|
+| hold | 0 | 0.00 | 0.00 |
+| RUN 1, with the excursion | 1 | **0.00** | **+2.99** |
+
+That row is the whole argument for the field: the same event, invisible in one column and 3 deg in
+the one beside it.
+
+**Negative controls**, each reverted immediately. Dropping `fabsf()` for a naive signed maximum
+failed the two sign tests; removing the reset in `rate_open()` failed three window tests; sampling
+the last value instead of the maximum failed three excursion tests. Every control failed a
+different, sensible set, so the tests bite.
+
+**Not tested, deliberately**: that nothing accumulates before the first window opens. The guard is
+real - `note_feedback_received()` returns on `!_rate_active` - but `_rate_active` is **never
+cleared** in production: `enter_hold()` opens the window and RUN only re-baselines it. "No window"
+is reachable only before the first hold, and the tests share one backend for the binary. Pinning it
+would mean adding a `rate_close()` that production never calls.
+
+**Timing against the 2026-12-07 baseline** - same machine, same load class, three axes identical:
+
+| | Baseline hold `Gap` | Now | Baseline RUN `Gap` | Now |
+|---|---|---|---|---|
+| | 24.2 ms | 21.6 ms | 38-88 ms | 23-64 ms |
+
+TX 100 / RX 100 in a 1010 ms hold against 99/99 in 1001 ms; `Uns = 0`, `Late` 1-9 against 2-13.
+Within the spread A7 already attributes to the FC's driver thread on a loaded development machine.
+**No regression.**
 
 ## GIMBAL-002 - homing must be redesigned for Pos-Vel, and its values are unmeasured
 

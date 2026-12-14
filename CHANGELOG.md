@@ -21,6 +21,34 @@ A feature exercised only in SITL is **not** hardware-verified. Entries say so ex
 
 ---
 
+## Firmware, 2026-12-14 - GHLD records the largest excursion, not the last one (no version bump)
+
+`PNU_OFP V5.1.31` unchanged. `GIMBAL-001` stage C2-A, before the first hardware session.
+
+**The problem.** `GHLD.Mov` is read once, when the measurement window closes. An axis that sagged
+under gravity mid-window and was pulled back by the hold reports `Mov = 0.00` - the one number the
+bench operator reads says nothing moved. A8 worked around it by exporting `GIMB.Pos` at 50 Hz and
+taking the maximum by hand afterwards.
+
+**The change.** `GHLD` gains a 13th field, `MxD`: the signed displacement with the largest absolute
+value seen anywhere in the window, in degrees, accumulated in `note_feedback_received()` at every
+accepted feedback frame and reset in `rate_open()` with each window. The reference stays the
+HOLD-entry angle `_hold_rad[axis]`, which `rate_open()` deliberately does not re-base, so a slow
+walk away from the hold is not hidden by a window boundary. Invalid feedback cannot enter it.
+
+**Nothing else changed.** No motor command, no state transition, no CAN frame, no parameter, no
+control timing. The record grew from 12 fields to 13 and from 47 to 51 bytes; every `.BIN` carries
+its own `FMT`, so pre-change logs still parse with their own 12-field definition.
+
+| | |
+|---|---|
+| **Verification** | **SITL** - a scripted +3.0 deg excursion returned exactly to 0.0 inside one RUN window logs `Mov 0.00, MxD +2.99`. 93 unit tests pass (55 PNUGimbal backend, +8 new; 10 CubeMars; 12 SAR nav; 14 SAR TX; 2 SAR bench). Three negative controls each failed a different, correct set of tests |
+| **Not verified** | Hardware. No motor has held a position under gravity with this build |
+| **Flash** | CubeOrangePlus 1 752 916 used (+100 B), 213 160 free |
+| **Files** | `AP_PNUGimbal_Backend.h/.cpp`, `tests/test_pnugimbal_backend.cpp`, `ISSUES.md` (A5, A8, new A10), `CHANGELOG.md` |
+
+`ISSUES.md` A10 has the detail, including the one case deliberately left untested and why.
+
 ## Firmware, 2026-12-09 - the SAR bundle is longer than the hardware TX queue (no version bump)
 
 **SAR-003.** The first CubeOrangePlus-to-SAR bench test transmitted no complete
