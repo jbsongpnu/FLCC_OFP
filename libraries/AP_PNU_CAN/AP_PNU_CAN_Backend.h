@@ -67,6 +67,12 @@ protected:
     // counted and reported by the driver, so a backend only decides whether to retry.
     bool send_frame(uint32_t can_id, const uint8_t *data, uint8_t dlc);
 
+    // As send_frame(), but it waits for TX space and retries the same frame until
+    // @deadline_us, an absolute AP_HAL::micros64() value.  For a backend whose message
+    // is longer than the hardware TX queue; see AP_PNU_CAN::send_frame_wait().
+    bool send_frame_wait(uint32_t can_id, const uint8_t *data, uint8_t dlc,
+                         uint64_t deadline_us);
+
     // Report a frame rejected for a short DLC, rate limited in the driver.
     void report_short_frame(uint32_t frame_id, uint8_t dlc);
 

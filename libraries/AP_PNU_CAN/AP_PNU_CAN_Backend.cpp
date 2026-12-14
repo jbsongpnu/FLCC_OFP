@@ -13,6 +13,12 @@ bool AP_PNU_CAN_Backend::send_frame(uint32_t can_id, const uint8_t *data, uint8_
     return _frontend.send_frame(can_id, data, dlc);
 }
 
+bool AP_PNU_CAN_Backend::send_frame_wait(uint32_t can_id, const uint8_t *data,
+                                         uint8_t dlc, uint64_t deadline_us)
+{
+    return _frontend.send_frame_wait(can_id, data, dlc, deadline_us);
+}
+
 void AP_PNU_CAN_Backend::report_short_frame(uint32_t frame_id, uint8_t dlc)
 {
     _frontend.report_short_frame(frame_id, dlc);

@@ -58,6 +58,7 @@ class AP_PNUSAR;
 
 #define AP_PNU_CAN_SELECT_TIMEOUT_US   (2000U)    // RX select(), well inside one tick
 #define AP_PNU_CAN_SEND_TIMEOUT_US     (2000U)    // TX deadline handed to the interface
+#define AP_PNU_CAN_SEND_MAX_ATTEMPTS   (16U)      // hard cap on send retries, per frame
 #define AP_PNU_CAN_RX_MAX_FRAMES       (24U)      // drain budget, frames per tick
 #define AP_PNU_CAN_RX_MAX_TIME_US      (1500U)    // drain budget, microseconds per tick
 #define AP_PNU_CAN_SHORT_FRAME_WARN_MS (10000U)   // rate limit, short-frame warning
@@ -115,6 +116,30 @@ public:
     // the protocol needs them.  True if the interface accepted it; a false return is
     // already counted and reported here, so a backend only decides whether to retry.
     bool send_frame(uint32_t can_id, const uint8_t *data, uint8_t dlc);
+
+    // As send_frame(), but when the interface is momentarily FULL it waits for space and
+    // retries the same frame until @deadline_us, an absolute AP_HAL::micros64() value.
+    //
+    // THE HARDWARE TX QUEUE CAN BE SMALLER THAN A MESSAGE.  On STM32H7 the FDCAN Tx
+    // FIFO holds seven elements (AP_HAL_ChibiOS/CANFDIface.cpp: FDCAN_TX_FIFO_BUFFER_SIZE
+    // is 126 words, FDCAN_FRAME_BUFFER_SIZE 18), so a backend with more than seven frames
+    // to submit back to back cannot do it in one pass however healthy the bus is - the
+    // submissions are microseconds apart and a frame takes about 111 us to clear at
+    // 1 Mbit/s.  This is for those backends.  Everything else should keep using
+    // send_frame(), which is this with a zero budget.
+    //
+    // A false return is counted and reported exactly as send_frame()'s is: once, for the
+    // frame that finally could not go, not once per retry.
+    bool send_frame_wait(uint32_t can_id, const uint8_t *data, uint8_t dlc,
+                         uint64_t deadline_us);
+
+    // The transport underneath send_frame_wait(), with no counting and no reporting, so
+    // that it can be driven from a test binary that has no GCS singleton to send to.
+    //   1 : the interface accepted the frame
+    //   0 : no TX space became available before @deadline_us
+    //  -1 : interface error, or arguments this driver will not send
+    int16_t send_frame_until(uint32_t can_id, const uint8_t *data, uint8_t dlc,
+                             uint64_t deadline_us);
 
     // The result of the most recent FAILED send, as CANIface::send() reported it:
     // 0 is a full TX queue and negative is an interface error, and the difference

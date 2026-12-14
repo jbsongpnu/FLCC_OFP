@@ -661,25 +661,88 @@ void AP_PNU_CAN::tx_spin(void)
 
 bool AP_PNU_CAN::send_frame(uint32_t can_id, const uint8_t *data, uint8_t dlc)
 {
+    // A zero budget is the behaviour this call has always had: one attempt, and a full
+    // TX queue is a failure rather than something to wait out.
+    return send_frame_wait(can_id, data, dlc, 0);
+}
+
+bool AP_PNU_CAN::send_frame_wait(uint32_t can_id, const uint8_t *data, uint8_t dlc,
+                                 uint64_t deadline_us)
+{
     if ((_can_iface == nullptr) || (data == nullptr) ||
         (dlc > AP_HAL::CANFrame::NonFDCANMaxDataLen)) {
+        // Not counted and not reported, as before: this is a caller bug, not a bus event.
         return false;
+    }
+
+    const int16_t res = send_frame_until(can_id, data, dlc, deadline_us);
+    if (res != 1) {
+        // 0 is a full TX buffer and negative is an interface error; both mean the frame
+        // did not go, which is all a backend needs to know.  ONE report for the frame,
+        // not one per retry, so _tx_err_cnt keeps meaning "frames that did not go".
+        report_tx_error(can_id, res);
+        return false;
+    }
+    return true;
+}
+
+// The transport, kept free of counting and reporting so the tests can drive it.
+int16_t AP_PNU_CAN::send_frame_until(uint32_t can_id, const uint8_t *data, uint8_t dlc,
+                                     uint64_t deadline_us)
+{
+    if ((_can_iface == nullptr) || (data == nullptr) ||
+        (dlc > AP_HAL::CANFrame::NonFDCANMaxDataLen)) {
+        return -1;
     }
 
     // @can_id carries its own flags: the PMU polls with extended RTR frames, the gimbal
     // sends standard data frames.  The shape of a frame is the backend's business, so
     // nothing is masked or added here beyond what CANFrame itself needs.
     const AP_HAL::CANFrame out_frame { can_id, data, dlc };
-    const uint64_t deadline = AP_HAL::micros64() + AP_PNU_CAN_SEND_TIMEOUT_US;
 
-    const int16_t res = _can_iface->send(out_frame, deadline, AP_HAL::CANIface::AbortOnError);
-    if (res != 1) {
-        // 0 is a full TX buffer and negative is an interface error; both mean the frame
-        // did not go, which is all a backend needs to know
-        report_tx_error(can_id, res);
-        return false;
+    for (uint8_t attempt = 0; attempt < AP_PNU_CAN_SEND_MAX_ATTEMPTS; attempt++) {
+        const uint64_t now_us = AP_HAL::micros64();
+
+        // AP_PNU_CAN_SEND_TIMEOUT_US is NOT the wait budget.  It travels with the frame
+        // and limits how long the interface may keep trying AFTER it is queued; the
+        // budget limits how long WE wait for it to be queued at all.  Keeping the budget
+        // below the deadline is what stops CANIface::select(), which discards expired
+        // mailboxes on entry, from cancelling frames this same message already queued.
+        const int16_t res = _can_iface->send(out_frame,
+                                             now_us + AP_PNU_CAN_SEND_TIMEOUT_US,
+                                             AP_HAL::CANIface::AbortOnError);
+        if (res == 1) {
+            return 1;
+        }
+        if (res < 0) {
+            // An interface error is not congestion, so waiting cannot clear it.
+            return res;
+        }
+
+        // res == 0: the TX queue is full.  NOTHING WAS QUEUED - CANFDIface::send()
+        // returns at its TFQF test before it writes a byte of message RAM - so retrying
+        // this same frame cannot put a duplicate on the bus.
+        if (now_us >= deadline_us) {
+            return 0;
+        }
+
+        // Wait for the interface to report space.  select() blocks on the event handle
+        // AP_PNU_CAN::add_interface() already registered, which the TX-complete ISR
+        // signals, so this returns as soon as a mailbox frees rather than on a poll
+        // boundary - and returns false at @deadline_us.  AP_HAL::CANIface's own default
+        // returns false without blocking, so an interface that does not implement it
+        // simply behaves as this call did before the budget existed.
+        bool read_sel = false;
+        bool write_sel = true;
+        if (!_can_iface->select(read_sel, write_sel, &out_frame, deadline_us)) {
+            return 0;
+        }
     }
-    return true;
+
+    // The attempt cap, which only a select() that reports space it does not have can
+    // reach.  It is here so that "bounded" is a property of the loop and not of the
+    // timing of something else.
+    return 0;
 }
 
 // Report a frame rejected for a short DLC, rate limited, with the first always reported.
