@@ -21,6 +21,43 @@ A feature exercised only in SITL is **not** hardware-verified. Entries say so ex
 
 ---
 
+## Firmware, 2026-12-09 - the SAR bundle is longer than the hardware TX queue (no version bump)
+
+**SAR-003.** The first CubeOrangePlus-to-SAR bench test transmitted no complete
+navigation bundle at all: 402 dropped out of 402 attempted, every one failing at 0x407.
+
+The cause is arithmetic, not timing. `AP_HAL_ChibiOS/CANFDIface.cpp` sizes the STM32H7
+FDCAN Tx FIFO at `FDCAN_TX_FIFO_BUFFER_SIZE` 126 words over `FDCAN_FRAME_BUFFER_SIZE`
+18, which is **seven elements**. ICD 7.3's bundle is **nine frames**, and
+`AP_PNUSAR::send_bundle()` submitted them in one uninterrupted loop. Submitting a frame
+costs a few microseconds; clearing one off a 1 Mbit/s bus costs about 111. The eighth
+submission - 0x407 - is therefore refused on a perfectly healthy bus, always, and the
+existing `res != 1` path abandoned the bundle there.
+
+`CANIface::send()` returning 0 is "Tx FIFO full" (`CANFDIface.cpp`, the `TXFQS_TFQF`
+branch), which is what `failed 0` in the bench log meant.
+
+Fixed by `AP_PNU_CAN::send_frame_wait()`, which waits for TX space through
+`CANIface::select()` and retries the same frame, under one budget for the whole bundle
+(`AP_PNUSAR_TX_WAIT_BUDGET_US`, 1500 us). Frame order, the 10 Hz rate, the
+abandon-on-failure rule and the drop accounting are unchanged. `send_frame()` is now
+`send_frame_wait()` with a zero budget, so PMU and PNUGimbal behave exactly as before.
+
+**Not a fix for the missing 0x406.** The receiver saw 0x400 through 0x405 only, while
+this analysis says seven frames reached the FIFO. Acceptance into the FIFO is not
+transmission, and the gap is not yet explained - see ISSUES.md SAR-003. The decisive
+measurement is `tx_success` against `tx_abort` in `@SYS/can0_stats.txt`.
+
+| Evidence | Result |
+|---|---|
+| **Unit test** | 14 new tests in `libraries/AP_PNUSAR/tests/test_pnusar_tx.cpp`, against a fake interface with a settable TX capacity. 8 of them fail against the pre-fix behaviour |
+| **Unit test** | 83 PNU tests pass in total; the 47 gimbal tests are unchanged |
+| **SITL** | nominal SAR run, 139 complete bundles, 0 discarded, all nine ids. Proves no regression, NOT the fix - SITL's CAN queue is 100 deep and reports write space unconditionally |
+| **Build** | CubeOrangePlus 1,752,816 B production and 1,753,128 B bench, +188 B each |
+| **Bench** | **NOT PERFORMED.** No hardware has run this change |
+
+---
+
 ## Firmware, 2026-12-07 - C2-A's worst gap was not a gap; corrected before the hardware test (no version bump)
 
 **`GIMBAL-001` stage C2-A, measurement correction.** `PNU_OFP V5.1.31` is unchanged and no

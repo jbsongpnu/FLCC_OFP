@@ -4331,6 +4331,100 @@ question cannot be settled here either - it needs the same bench session as `PMU
 item 1. Measured at 100 ms after the fix: **100 bundles, 0 drops** over a 10 s observation,
 against 99 bundles and 0 drops on V5.1.25.
 
+## SAR-003 - the navigation bundle is longer than the hardware TX queue
+
+| | |
+|---|---|
+| **Status** | Cause found and corrected in source. **The missing `0x406` is NOT explained** |
+| **Found** | 2026-12-09, first CubeOrangePlus to real SAR bench test |
+| **Evidence** | 402 bundles dropped out of 402 attempted, every one at `0x407` |
+
+### What the bench saw
+
+```text
+11:28:28 SAR: bundle TX, 402 of 402
+11:28:28 PNU_CAN: send 0x407 failed 0 (402 dropped)
+```
+
+`SAR: bundle %s, %lu of %lu` prints `_bundle_drop_cnt` of `(_bundle_tx_cnt +
+_bundle_drop_cnt)`, so "402 of 402" means `_bundle_tx_cnt` was **zero**: not one
+complete bundle had ever been transmitted. The 10 s spacing is the rate limiter
+(`AP_PNU_CAN_TX_ERR_WARN_MS`), not the failure rate - the counter rose by exactly 100
+per 10 s, which is one failed frame per bundle at 10 Hz.
+
+### Cause, which is arithmetic
+
+`AP_HAL_ChibiOS/CANFDIface.cpp` sizes the STM32H7 FDCAN Tx FIFO at
+`FDCAN_TX_FIFO_BUFFER_SIZE` 126 words divided by `FDCAN_FRAME_BUFFER_SIZE` 18 = **seven
+elements**, written to `TXBC` in `setupMessageRam()`. ICD 7.3's bundle is **nine**
+frames and `send_bundle()` submitted them back to back. Submission costs a few
+microseconds per frame; a standard 8-byte frame occupies a 1 Mbit/s bus for about 111 us,
+up to 138 with stuffing. The eighth submission is refused before any slot can free -
+deterministically, on a perfectly healthy bus, forever. `0x400 + 7` is `0x407`.
+
+`send()` returning 0 is the `TXFQS_TFQF` branch: Tx FIFO full, nothing queued.
+
+Registration order is PMU, gimbal, then SAR (`AP_PNU_CAN.cpp`), all in one `tx_spin()`.
+With `CAN_D1_PNU_OPTS = 7` the PMU's RTR poll and the gimbal's three axis frames take
+slots first, so the same defect would have failed at **`0x403`** in production. The
+bench saw `0x407` because `OPTS = 4` left the queue empty - which is also independent
+confirmation that the parameter was set correctly.
+
+### Why no test caught it
+
+Neither available test layer can model a seven-element hardware FIFO:
+
+- **SITL** - `AP_HAL_SITL/CANSocketIface.h` has `ObjectArray<CanTxItem> _tx_queue{100}`,
+  and its `select()` sets `write_select = true` unconditionally, commented "Write queue
+  is infinite". Nine frames fit trivially; a SITL run passes either way.
+- **gtest** - the existing SAR tests never construct a `CANIface`, and `_can_iface` is
+  nullptr in a test binary, so the transmit path was not exercised at all.
+
+`libraries/AP_PNUSAR/tests/test_pnusar_tx.cpp` now supplies a fake interface with a
+settable capacity. This is the gap the fix had to close before the fix itself mattered.
+
+### The correction
+
+`AP_PNU_CAN::send_frame_wait()` waits for TX space through `CANIface::select()` and
+retries the same frame, under **one budget for the whole bundle**
+(`AP_PNUSAR_TX_WAIT_BUDGET_US`, 1500 us). The budget is deliberately below
+`AP_PNU_CAN_SEND_TIMEOUT_US` (2000 us): `select()` discards expired TX mailboxes when it
+is entered, so a longer budget would let the wait cancel frames the same bundle had
+already queued. `send_frame()` is now `send_frame_wait()` with a zero budget, so PMU and
+PNUGimbal are unchanged by construction.
+
+A refused frame is never queued - `CANFDIface::send()` returns at its `TFQF` test before
+writing message RAM - so a retry cannot duplicate it on the bus.
+
+### STILL OPEN: the receiver saw only `0x400` through `0x405`
+
+The SAR reports receiving `0x400`-`0x405`, `0x501` and `0x502`, and **not** `0x406`.
+The analysis above says seven frames reached the FIFO, which includes `0x406`.
+Acceptance into the FIFO is not transmission, and these four events are distinct:
+
+1. accepted into the hardware TX FIFO (`send()` returned 1),
+2. physically transmitted and acknowledged (`TXBTO` set, `tx_success` incremented),
+3. observed by the SAR's CAN controller,
+4. delivered through the SAR's filtering and application layers.
+
+The FC log proves only (1). Candidate causes, with what each would look like:
+
+| Candidate | Source | Signature |
+|---|---|---|
+| Abort-on-error cancelled it | `pollErrorFlagsFromISR()` runs at the end of **every** FDCAN interrupt and cancels **all** pending `abort_on_error` frames when `ECR.CEL` is non-zero. `AP_PNU_CAN::send_frame()` passes `AbortOnError` on every frame | `tx_abort` climbing, `tx_success` about 6x bundles rather than 7x |
+| Deadline expiry | **RULED OUT.** `discardTimedOutTxMailboxes()` is called only from `select()`, which nothing called before this change, so `tx_timedout` was structurally unreachable. The 2000 us deadline was inert | `tx_timedout` was necessarily 0 |
+| Receiver RX overflow | Seven frames arrive back to back in about 0.8 ms. A shallow RX FIFO or slow service at the far end would lose the tail of the burst first | Lumir-side counters; nothing visible on the FC |
+| Receiver acceptance filter | A filter configured for `0x400`-`0x405` | Lumir-side configuration |
+| Bus error or missing ACK | **RULED OUT for the bus as a whole.** `0x501` was transmitted and answered with `0x521` | `num_busoff_err` and `ECR` would be non-zero |
+
+`tx_success` is incremented from `TXBTO` in `handleTxCompleteInterrupt()`, and automatic
+retransmission is left enabled (`CCCR.DAR` is never set), so `tx_success` counts frames
+that were transmitted **and acknowledged**. `tx_requests` against `tx_success` therefore
+does separate (1) from (2) - but only in aggregate, never per id. **Proving `0x406`
+specifically requires a CAN analyser on the bus.**
+
+This item stays open until all nine ids are observed on the wire.
+
 ## GCS-002 - KGCS must send TC50 from a permitted system id
 
 | | |
