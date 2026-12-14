@@ -145,6 +145,29 @@ void PNU_SAR_nav_snapshot(bool nav_failsafe);
 // Rate limit for the bundle-drop report.  Shorter than AP_PNUSAR_WARN_INTERVAL_MS, which
 // covers events that should never happen at all; a drop is a timing symptom and is worth
 // hearing about while it is still happening.
+// How long send_bundle() may spend WAITING for TX space, for the whole nine-frame
+// bundle rather than per frame, so the bound does not multiply by the number of frames
+// that have to wait.
+//
+// WHY A WAIT IS NEEDED AT ALL: the STM32H7 FDCAN Tx FIFO holds seven elements
+// (AP_HAL_ChibiOS/CANFDIface.cpp, FDCAN_TX_FIFO_BUFFER_SIZE 126 words / 18 per element)
+// and ICD 7.3's bundle is nine frames, so the eighth submission is refused on a
+// perfectly healthy bus.  A standard 8-byte frame at 1 Mbit/s occupies the bus for
+// about 111 us, up to 138 us once bit stuffing is counted, and a slot frees as each one
+// finishes.  So the wait actually needed is:
+//
+//   CAN_Dn_PNU_OPTS = 4, SAR alone : 2 slots, about 222 to 276 us
+//   OPTS = 7, PMU and gimbal first : 6 slots, about 666 to 828 us
+//
+// 1500 us is 5.4x the first and 1.8x the second, and it is deliberately BELOW
+// AP_PNU_CAN_SEND_TIMEOUT_US (2000 us): CANIface::select() discards expired TX
+// mailboxes when it is entered, so a budget that outlived the per-frame deadline would
+// let this wait cancel the frames this same bundle had already queued.
+//
+// It is a ceiling, not a cost.  Reaching it means the bus is not draining, and the
+// bundle is then dropped exactly as it was before this budget existed.
+#define AP_PNUSAR_TX_WAIT_BUDGET_US (1500U)
+
 #define AP_PNUSAR_BUNDLE_WARN_MS    (10000U)
 
 // SARN's Reason column.  The cause of the MOST RECENT dropped bundle, which is not the
@@ -400,6 +423,18 @@ private:
     bool _bench_nav_prev = false;
     PNUSAR_Pending _bench_pending_prev = PNUSAR_Pending::NONE;
 #endif
+
+protected:
+    // TEST ONLY, and protected for the same reason the gimbal backend's accessors are:
+    // the nine-frame submission cannot be driven any other way.  SITL's CAN interface
+    // carries a 100-element software queue and reports write space unconditionally
+    // (AP_HAL_SITL/CANSocketIface.cpp), so nothing in SITL can reproduce a seven-element
+    // hardware TX FIFO.  A fake AP_HAL::CANIface and these five lines can.
+    void     test_arm_bundle(uint64_t now_us) { _bundle.time_us = now_us; _bundle.ready = true; }
+    void     test_send_bundle(void) { send_bundle(); }
+    uint32_t test_bundle_tx_cnt(void) const { return _bundle_tx_cnt; }
+    uint32_t test_bundle_drop_cnt(void) const { return _bundle_drop_cnt; }
+    uint8_t  test_last_drop_reason(void) const { return _last_drop_reason; }
 };
 
 #endif  // AP_PNUSAR_ENABLED

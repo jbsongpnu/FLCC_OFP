@@ -458,8 +458,22 @@ void AP_PNUSAR::send_bundle(void)
         return;
     }
 
+    // ONE budget for the whole bundle.  The hardware TX queue is smaller than the
+    // bundle - seven elements against nine frames on STM32H7 - so some of these frames
+    // can only be submitted after earlier ones have left the bus, and plain send_frame()
+    // reports the eighth as a failure on a bus that is working perfectly.  Waiting is
+    // bounded here rather than per frame so that the worst case is this constant and not
+    // nine times it; see AP_PNUSAR_TX_WAIT_BUDGET_US for where the number comes from.
+    //
+    // Order is untouched: still one sequential pass, 0x400 through 0x408, still abandoned
+    // at the first frame that will not go.  ICD 7.3's "do not overlap or interleave" holds
+    // because the bundle stays inside this one call, which runs on the CAN thread with the
+    // driver semaphore held - a command frame cannot land between two of these.
+    const uint64_t tx_deadline_us = AP_HAL::micros64() + AP_PNUSAR_TX_WAIT_BUDGET_US;
+
     for (uint8_t i = 0; i < AP_PNUSAR_NAV_FRAMES; i++) {
-        if (!send_frame(AP_PNUSAR_ID_NAV_FIRST + i, _bundle.data[i], AP_PNUSAR_NAV_DLC)) {
+        if (!send_frame_wait(AP_PNUSAR_ID_NAV_FIRST + i, _bundle.data[i],
+                             AP_PNUSAR_NAV_DLC, tx_deadline_us)) {
             // ICD 7.3 : the receiver discards a bundle with a missing id anyway, so the
             // remaining frames are abandoned rather than put on a congested bus to be
             // thrown away at the other end.  The driver has already counted and reported
