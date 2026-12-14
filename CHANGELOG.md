@@ -21,6 +21,30 @@ A feature exercised only in SITL is **not** hardware-verified. Entries say so ex
 
 ---
 
+## Firmware, 2026-12-14 - the hold summary says both numbers, and the matrix is re-run (no version bump)
+
+`PNU_OFP V5.1.31` unchanged. Follow-on to the `MxD` entry below.
+
+`MxD` fixed the log but not the line the bench operator hears, which still reported only the net
+displacement - `C2 roll moved 0.00 deg during the hold` for an axis that moved 3 degrees. The hold
+summary now carries both: `C2 roll final +0.00 deg, max +2.99 deg`, from the same two expressions
+`GHLD` writes, so the spoken line and the logged row cannot disagree. The format string is a named
+constant so its length is measured by a test: 49 characters typical, 52 worst case against a
+50-character chunk, which `GCS_Common.cpp` already splits and reassembles for the longer `C2 gap`
+line.
+
+Nothing else changed - no motor command, state transition, CAN frame, parameter or control path.
+
+| | |
+|---|---|
+| **Verification** | **SITL** - the full **18-case C2-A matrix re-run end to end: 18 PASS, 0 FAIL, 0 NOT RUN**, including `GIMB.Cmd` still bit-identical across `St 8 -> St 3` at the value A7 recorded. A scripted excursion inside the hold window logs `Mov 0.0, MxD 2.9944` and says `final +0.00 deg, max +2.99 deg`. 95 unit tests pass (57 PNUGimbal backend, +2 new; 10 CubeMars; 12 SAR nav; 14 SAR TX; 2 SAR bench) |
+| **Not verified** | Hardware. No motor has held a position under gravity with this build |
+| **Flash** | CubeOrangePlus 1 752 932 used (+16 B), 213 144 free |
+| **Files** | `AP_PNUGimbal_Backend.h/.cpp`, `tests/test_pnugimbal_backend.cpp`, `ISSUES.md` (A8, A10a, A10b), `CHANGELOG.md` |
+
+Timing is reported as a band, not a number: three runs of the identical binary span 35.8-55.0 ms on
+the hold `Gap`, so the metric cannot resolve a change of this size. `ISSUES.md` A10b has the detail.
+
 ## Firmware, 2026-12-14 - GHLD records the largest excursion, not the last one (no version bump)
 
 `PNU_OFP V5.1.31` unchanged. `GIMBAL-001` stage C2-A, before the first hardware session.

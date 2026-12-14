@@ -38,6 +38,7 @@ public:
     using AP_PNUGimbal_Backend::GHLD_UNITS;
     using AP_PNUGimbal_Backend::GHLD_MULTS;
     using AP_PNUGimbal_Backend::GHLD_FMT;
+    using AP_PNUGimbal_Backend::C2_MOVED_FMT;
 
     bool protocol_init(void) override { return true; }
     void queue_enable(bool) override {}
@@ -1206,6 +1207,69 @@ TEST(PNUGimbalC2A, TheGhldRecordDescribesItselfConsistently)
     const size_t payload = 8 + 1 + 1 + 4 + 4 + 4 + 4 + 2 + 4 + 4 + 4 + 4 + 4;
     EXPECT_EQ(size_t(51), payload + 3);
     EXPECT_LT(payload + 3, size_t(256));
+}
+
+
+// The hold summary line that carries both numbers.  It cannot be sent from a test binary -
+// GCS::_singleton is nullptr - so what is checked here is the format string itself: that it
+// takes the three arguments rate_report() passes, and how long the result gets.
+//
+// LENGTH MATTERS BUT IS NOT FATAL.  MAVLINK_MSG_STATUSTEXT_FIELD_TEXT_LEN is 50; over that
+// GCS_Common.cpp splits the text across chunks sharing one id, which a current GCS
+// reassembles.  The C2 gap line is already 53 characters and arrives whole.  This test
+// records the real figure rather than asserting a limit the codebase does not keep.
+TEST(PNUGimbalC2A, TheHoldSummaryLineCarriesBothNumbersAndIsMeasured)
+{
+    char buf[128];
+
+    // what the bench actually sees: an axis that held, and the case the line exists for -
+    // an axis that came back to its seed after a 3 degree excursion
+    const int held = snprintf(buf, sizeof(buf), TestBackend::C2_MOVED_FMT,
+                              "roll", 0.0, 0.0);
+    EXPECT_STREQ("PNUGimbal: C2 roll final +0.00 deg, max +0.00 deg", buf);
+    EXPECT_EQ(49, held);
+
+    const int sagged = snprintf(buf, sizeof(buf), TestBackend::C2_MOVED_FMT,
+                                "pitch", 0.0, -3.14);
+    EXPECT_STREQ("PNUGimbal: C2 pitch final +0.00 deg, max -3.14 deg", buf);
+    EXPECT_EQ(50, sagged);                 // exactly one chunk
+
+    // SIGNS ARE ALWAYS SHOWN, on both numbers, so a sag and a push are never confused
+    snprintf(buf, sizeof(buf), TestBackend::C2_MOVED_FMT, "yaw", 1.5, 2.25);
+    EXPECT_STREQ("PNUGimbal: C2 yaw final +1.50 deg, max +2.25 deg", buf);
+
+    // the worst case a mechanical limit allows, two characters past one chunk
+    const int wide = snprintf(buf, sizeof(buf), TestBackend::C2_MOVED_FMT,
+                              "pitch", -25.0, -25.0);
+    EXPECT_EQ(52, wide);
+    EXPECT_LT(wide, (int)sizeof(buf));
+}
+
+// The GCS line and the GHLD row describe the same window, so they must carry the same two
+// numbers.  Both are computed from fb.position_rad - _hold_rad[axis] and from
+// _rate_max_dev_rad[axis]; this pins the pair of values the fixture can see, which is what
+// rate_report() and log_rate() each read.
+TEST(PNUGimbalC2A, TheSummaryAndTheLogRowAgreeOnTheSameWindow)
+{
+    TestBackend &backend = gimbal();
+    backend.reset_c2();
+    backend.set_feedback(0, 12.0f);
+    backend.seed_hold();
+    backend.open_window(AP_PNUGIMBAL_RATE_PHASE_HOLD);
+
+    backend.set_feedback(0, 15.5f);        // out
+    backend.note_rx(0);
+    backend.set_feedback(0, 12.0f);        // and back to the seed
+    backend.note_rx(0);
+
+    // "final" and Mov are one expression; "max" and MxD are one member.
+    EXPECT_NEAR(0.0f, backend.mov_deg(0), 1e-3f);
+    EXPECT_NEAR(3.5f, backend.max_dev_deg(0), 1e-3f);
+
+    char buf[128];
+    snprintf(buf, sizeof(buf), TestBackend::C2_MOVED_FMT, "roll",
+             (double)backend.mov_deg(0), (double)backend.max_dev_deg(0));
+    EXPECT_STREQ("PNUGimbal: C2 roll final +0.00 deg, max +3.50 deg", buf);
 }
 
 #endif  // AP_PNUGIMBAL_ENABLED

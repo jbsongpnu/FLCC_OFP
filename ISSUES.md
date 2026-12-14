@@ -2664,7 +2664,7 @@ run does not close any of it.
 | 6 | **Watch the shaft through the whole hold window.** Any visible motion is an abort |
 | 7 | Let RUN continue **at least 30 s** so four or five RUN windows are recorded, then power down from a deliberate disconnect rather than a fault |
 | 8 | Record `@SYS/can0_stats.txt`, the `GHLD` rows and the `GIMB` records |
-| 9 | **The movement result is `GHLD.MxD`** - the largest excursion from the hold angle seen anywhere in the window, signed, in degrees, sampled at every accepted feedback frame. **`GHLD.Mov` is NOT the movement result**: it is read once when the window closes, so an axis that drifted out and came back reads 0.00. Both are logged, side by side, and a row where they disagree is a transient |
+| 9 | **The movement result is `GHLD.MxD`** - the largest excursion from the hold angle seen anywhere in the window, signed, in degrees, sampled at every accepted feedback frame. **`GHLD.Mov` is NOT the movement result**: it is read once when the window closes, so an axis that drifted out and came back reads 0.00. Both are logged, side by side, and a row where they disagree is a transient. The same pair is spoken on the GCS as the hold closes - `C2 roll final +0.00 deg, max +2.99 deg` - so the operator does not have to pull the log to see an excursion |
 | 9b | **Independently confirm `MxD` from `GIMB` on this first run**, exactly as before: `max abs(GIMB.Pos - GIMB.Pos at HOLD entry)` per axis, at 50 Hz. `MxD` has never run on hardware either, so the first session checks the new column against the series it was derived from rather than trusting it. The two must agree to within one feedback sample. A5 has the detail |
 | 10 | **`GRUN` must not be left set.** A C2-A session cannot fly: the mount reports unhealthy and arming faults it |
 
@@ -2758,15 +2758,94 @@ cleared** in production: `enter_hold()` opens the window and RUN only re-baselin
 is reachable only before the first hold, and the tests share one backend for the binary. Pinning it
 would mean adding a `rate_close()` that production never calls.
 
-**Timing against the 2026-12-07 baseline** - same machine, same load class, three axes identical:
+#### A10a. The hold summary says both numbers, 2026-12-14
 
-| | Baseline hold `Gap` | Now | Baseline RUN `Gap` | Now |
+`MxD` fixed the log. The line the operator actually hears at the bench still said only the net
+displacement:
+
+```
+PNUGimbal: C2 roll moved 0.00 deg during the hold          <- the axis moved 3 deg
+```
+
+It now says both, from the same two expressions `GHLD` uses, so the spoken line and the logged row
+cannot disagree:
+
+```
+PNUGimbal: C2 roll final +0.00 deg, max +2.99 deg
+```
+
+**Measured, not predicted** - a scripted +3.0 deg excursion returned exactly to its seed INSIDE the
+1000 ms hold window:
+
+| | roll | pitch | yaw |
+|---|---|---|---|
+| statustext | `final +0.00 deg, max +2.99 deg` | `final +0.00, max +0.00` | `final +0.00, max +0.00` |
+| `GHLD` row | `Mov 0.0, MxD 2.9944093` | `Mov 0.0, MxD 0.0` | `Mov 0.0, MxD 0.0` |
+
+The format string is a named constant, `C2_MOVED_FMT`, for the same reason the `GHLD` descriptors
+are: a test can then measure the string the firmware actually sends. **49 characters** for an axis
+that held, 50 for a one-digit excursion, **52** for the worst a mechanical limit allows
+(`pitch`, two values at -25.00). `MAVLINK_MSG_STATUSTEXT_FIELD_TEXT_LEN` is 50; past that
+`GCS_Common.cpp` splits the text across chunks sharing one id and a current GCS reassembles it -
+the existing `C2 ... gap ...` line is already 53 characters and arrives whole. Signs are always
+shown on both numbers, so a sag and a push are never confused.
+
+#### A10b. The 18-case matrix re-run end to end, 2026-12-14
+
+A7's matrix, every case, against the binary that carries `MxD` and the new summary line.
+`GDLY = 6000` throughout, purely to keep the wall clock down.
+
+| # | Case | Expected | Actual | |
 |---|---|---|---|---|
-| | 24.2 ms | 21.6 ms | 38-88 ms | 23-64 ms |
+| 1 | C1 isolated (`GCMI = 1`, `GRUN = 0`) | C1 VERIFIED, `C1 COMPLETE`, `COMMISSION -> FAULT`, no RUN | all three VERIFIED 501-508 ms; `C1 COMPLETE (all axes verified) - motors now disabled`; `COMMISSION -> FAULT (commissioning complete)`; **zero** `-> RUN`; three `feedback stopped ... expected` | **PASS** |
+| 2 | three-axis INIT verification | all three VERIFIED, 5 answers each | 506 / 509 / 506 ms, `all axes verified in 636 ms`, worst gaps 100 / 117 / 99 ms | **PASS** |
+| 2b | one motor (`--motor-ids 3,14,15`) | roll VERIFIED, pitch FAILED, `INIT -> FAULT`, never ALIGN | `C2 pitch FAILED - no feedback (st 0x0, 10 probes)`, `INIT -> FAULT (no feedback)` **1039 ms** after INIT, no ALIGN | **PASS** |
+| 3 | ALIGN with fresh feedback | `ALIGN -> HOLD` 15-35 ms after ALIGN | `INIT -> ALIGN` 6.660 s, `ALIGN -> HOLD (seeded from fresh measurement)` 6.690 s = **30 ms** | **PASS** |
+| 4 | RUN without a position step | `GIMB.Cmd` bit-identical across `St 8 -> St 3` | `-0.010928302071988583` on both sides of the boundary, byte-equal - **the same value A7 recorded** | **PASS** |
+| 5 | 1000 ms hold | `GHLD El` 1002-1066 ms | `El = 1002` | **PASS** |
+| 6 | mount targets during the hold | target refused, no movement | `C2 bench mode, roll target refused (1)`, `(1501)`, `(3001)`; `final +0.00 deg, max +0.00 deg` on all three axes | **PASS** |
+| 7 | `SLEW = 0` | refused, backend does not start | `PNU_GRUN needs PNU_SLEW > 0`, `CAN_D1 no backends (PNU_OPTS=2)` | **PASS** |
+| 8 | encoder outside the clamp | holds r25.0, warns, no movement | `C2 hold 1000 ms at r25.0 ...`, `C2 roll at 25.0 deg is outside its 20.0 deg limit`, `final +0.00 deg, max +0.00 deg` | **PASS** |
+| 9 | feedback lost during the hold | `HOLD -> FAULT`, no `GHLD` row, no RUN | `HOLD -> FAULT (feedback lost during hold)` at hold **+906 ms**; **0** `GHLD` rows in the whole log | **PASS** |
+| 10 | abnormal status during the hold | `roll overcurrent (0xA)`, `HOLD -> FAULT` | both, at hold **+368 ms** | **PASS** |
+| 11a | armed during the hold | `C2 is bench only - armed, aborting`, `HOLD -> FAULT` | both, at hold **+706 ms**, **11 ms** after the command left the scenario | **PASS** |
+| 11b | armed in RUN | `RUN -> FAULT (armed during C2 bench test)` | at 10.388 s, **6 ms** after the command | **PASS** |
+| 12 | no automatic Zero Setting | only `clear errors` and `enable`, two per axis | 3 `clear errors` + 3 `enable` in the nominal run; **zero** zero-set frames in **all 14** runs | **PASS** |
+| 13 | no accidental Stage 5 homing | `PNU_GRUN needs PNU_HOME = 0`, backend does not start | exactly that, plus `no backends (PNU_OPTS=2)` | **PASS** |
+| 14 | `GRUN = 1` with `GCMI = 1` | `exclusive`, backend does not start | `PNU_GRUN and PNU_GCMI are exclusive`, `no backends` | **PASS** |
+| 15 | regression, `GRUN = 0`, periodic feedback | `INIT -> ALIGN` then RUN immediately | `INIT -> ALIGN` **+5 ms** after INIT, `ALIGN -> RUN (command seeded from measured)` **+17 ms**; `GIMB.St` is 3 from 6.04 s to the end of the log | **PASS** |
+| 16 | regression, `GRUN = 0`, posvel-only | `INIT -> FAULT (init timeout, no feedback)` at 5.000 s | at INIT **+5.000 s** exactly | **PASS** |
 
-TX 100 / RX 100 in a 1010 ms hold against 99/99 in 1001 ms; `Uns = 0`, `Late` 1-9 against 2-13.
-Within the spread A7 already attributes to the FC's driver thread on a loaded development machine.
-**No regression.**
+**18 PASS, 0 FAIL, 0 NOT RUN.**
+
+One recorded difference, and it is the harness: A7's case 15 says "`GIMB.St` is 3 for the whole
+log", which was true because that run used `GDLY = 0`. With `GDLY = 6000` the log opens in STANDBY
+and passes through INIT before RUN, exactly as it should. The transitions and their timings match.
+
+**Timing.** The FC-side gap cannot resolve a change this small, and saying so is more useful than a
+number. Three runs of the **identical** binary, back to back on an idle host:
+
+| | hold `Gap` | RUN `Gap` |
+|---|---|---|
+| run 1 | 55.0 ms | 32-107 ms |
+| run 2 | 37.5 ms | 49-98 ms |
+| run 3 | 35.8 ms | 42-52 ms |
+| 2026-12-07 baseline | 24.2 ms | 38-88 ms |
+
+The same build spans **35.8-55.0 ms** on the hold window. The baseline sits below that band because
+the machine was quieter, not because the firmware was faster - A7 already attributes these figures
+to the FC's driver thread on a loaded development machine, and `PMU-004` is the precedent. The
+change adds about four float operations per accepted feedback frame, roughly 300 per second across
+three axes; there is no mechanism by which that moves a millisecond-scale gap, and the measurement
+could not show it if there were. `El` 1001-1007 ms, TX 97-98 in the hold, `Uns = 0` in every
+window. **No detectable regression, and no mechanism for one.**
+
+| | Flash used | Flash free |
+|---|---|---|
+| Before `MxD` | 1 752 816 | 213 256 |
+| `MxD` | 1 752 916 | 213 160 |
+| **+ the summary line** | **1 752 932** | **213 144** |
+| Delta | **+116** | -116 |
 
 ## GIMBAL-002 - homing must be redesigned for Pos-Vel, and its values are unmeasured
 

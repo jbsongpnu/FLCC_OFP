@@ -618,6 +618,13 @@ protected:
     static constexpr const char *GHLD_UNITS = "s#---sss--dd-";
     static constexpr const char *GHLD_MULTS = "F----CFC--00-";
     static constexpr const char *GHLD_FMT   = "QBBIIIIHIIffI";
+
+    // The hold summary's movement line, named for the same reason: a test can then check
+    // the length of the string the firmware actually sends.  It carries BOTH numbers,
+    // because either one alone misleads - see rate_report().
+    static constexpr const char *C2_MOVED_FMT =
+        "PNUGimbal: C2 %s final %+.2f deg, max %+.2f deg";
+
     bool rate_is_active(void) const { return _rate_active; }
     // The hold-entry reference MxD and Mov are both measured from.
     float hold_rad(uint8_t axis) const {

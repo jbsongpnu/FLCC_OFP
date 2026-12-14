@@ -1600,10 +1600,15 @@ void AP_PNUGimbal_Backend::rate_report(uint32_t now_ms, bool verbose)
                       (unsigned)((_rate_max_gap_us[axis] % 1000U) / 100U),
                       (unsigned)_rate_max_age_ms[axis], (unsigned)_rate_miss[axis],
                       (unsigned)unanswered);
-        GCS_SEND_TEXT(MAV_SEVERITY_INFO,
-                      "PNUGimbal: C2 %s moved %.2f deg during the hold",
+        // BOTH NUMBERS, because either one alone misleads.  "final" is the net
+        // displacement at this instant, which an axis that sagged and was pulled back
+        // reports as 0.00; "max" is the largest excursion seen anywhere in the window.
+        // These are GHLD's Mov and MxD, computed from the same expressions, so the line
+        // the operator hears and the row in the log cannot disagree.
+        GCS_SEND_TEXT(MAV_SEVERITY_INFO, C2_MOVED_FMT,
                       axis_name(axis),
-                      (double)degrees(fb.position_rad - _hold_rad[axis]));
+                      (double)degrees(fb.position_rad - _hold_rad[axis]),
+                      (double)degrees(_rate_max_dev_rad[axis]));
     }
 
     if (!verbose) {
