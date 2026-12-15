@@ -21,6 +21,43 @@ A feature exercised only in SITL is **not** hardware-verified. Entries say so ex
 
 ---
 
+## Docs, 2026-12-15 - a CubeMars inquiry, prepared and deliberately not sent
+
+`PNU_OFP V5.1.31` unchanged. **Documentation only.** Nothing has been sent to the vendor.
+
+`Tools/pnu/vendor_queries/cubemars_gl60ii_2026-12-15.md` asks the five things about the GL60 II that
+the manual does not answer and that bench testing cannot settle: whether the overcurrent code `0xA`
+is a protective trip or an active-limit annunciation; **what bounds output torque in position-velocity
+mode, and whether any stall-time or I2t protection exists**; whether the speed-limit field is a hard
+bound or a trajectory input; how velocity feedback is derived, filtered and updated; and an
+explanation for one specific observation.
+
+**The torque question is the one that gates powered movement.** `GIMBAL-006` is open precisely
+because `TMAX` is a feedback encoding range rather than a verified continuous limiter, and we are not
+willing to command movement on the assumption that a limiter exists. The document says so to the
+vendor in those terms, and the internal notes say that if only one question is answered, it should be
+this one.
+
+The specific observation is A20.6's: **a peak reported velocity of 11.879 deg/s on Roll against a
+commanded 5.0 deg/s speed limit, on a shaft whose measured position never left +/-0.066 deg over
+1812 s.** Sustained motion at that rate is excluded by the position record itself.
+
+> **The quantisation explanation is presented as a hypothesis and must stay one.** One position LSB
+> differentiated over roughly 0.18 ms yields about 11.9 deg/s, and all three axis peaks land on exact
+> half-integer multiples of the velocity LSB - **consistent with quantised values, but that does not
+> identify the mechanism.** The inquiry asks whether this is expected, whether the control loop acts
+> on the estimate, and if so what stops noise of that size injecting torque transients.
+
+No gain values, log files, airframe details, programme names or personal details are included, and an
+internal note says to keep it that way unless the operator decides otherwise.
+
+Files: `Tools/pnu/vendor_queries/cubemars_gl60ii_2026-12-15.md` (new), `CHANGELOG.md`.
+
+**Verification: None, and none applies.** A list of questions. **It has not been sent**, and no answer
+has been received or assumed.
+
+---
+
 ## Docs, 2026-12-15 - P4 hardware verification PASSED, seven runs, 2250 s of RUN
 
 `PNU_OFP V5.1.31` unchanged. **Documentation only.** No source, parameter, gain or version change.
