@@ -100,6 +100,67 @@ proposal has not been executed**, no reference has been established, and no hard
 
 ---
 
+## Docs, 2026-12-15 - the C2-B controlled-movement architecture proposed
+
+`PNU_OFP V5.1.31` unchanged. **Planning only. Nothing is implemented, no parameter is added, no
+source is changed.** C2-A remains the hardware-verified stationary baseline and is not modified; the
+P4 motor gains are unchanged.
+
+**A latent bug in the previous draft is fixed.** That draft said `C2B_READY` commands position 0.
+Consider READY at 0, a move to +5 deg, arrival, then READY again - **entering READY would command a
+move back to 0.** Entering a state must never itself cause motion.
+
+The fix is to stop treating "the reference" as one thing. **Five quantities, never collapsed:** the
+**immutable session-local zero**; the **approved stationary target**; the **trajectory command**; the
+**final requested target**; and the **measured feedback position**, which is compared against the
+others and **never assigned to any of them**.
+
+> **The stationary watchdog must never be silently rebased to the measured position.** Rebasing makes
+> the error zero by definition - a drifting axis would redefine "correct" every tick, and both
+> unintended movement and accumulated tracking error would become undetectable.
+
+A completed movement may advance the stationary target only if it was authorised and accepted,
+reached the requested target, converged and settled, **tripped no supervision check**, and had fresh
+feedback throughout. **The new target is then the FINAL REQUESTED TARGET, not the measured
+position** - which preserves residual error as a visible quantity rather than absorbing it, and with
+`Position KI = 0` and imperfect balance there will be a residual. **Returning to zero is a movement
+request like any other**, never implicit in a transition.
+
+**Thirteen separable concerns** govern authorisation, from `GMOV` (default 0) through reference
+validity, READY entry, explicit request, acceptance, trajectory, completion, hold, explicit
+return-to-zero, invalidation, abort, and termination - **which does not exist**, `GIMBAL-010`.
+**`GMOV` being enabled must not by itself initiate movement.** Command-source routes are reviewed and
+**none selected**; normal mount targets are **rejected**, since that is the path C2-A deliberately
+refuses. Existing arming restrictions are preserved.
+
+**An earlier overstatement is corrected.** That draft claimed unexpected-movement monitoring would
+detect a drive running away in its own reference frame. **D and E read the same feedback stream, so
+they detect inconsistency between command and feedback and cannot detect an error both share.** For
+the 2026-12-14 failure E is effective, because the feedback did report the travel. For a *consistent*
+frame offset it is blind: the FC sees a perfectly tracked move while the payload travels elsewhere,
+and **mechanical stops are in physical reality, not in the FC's frame.**
+
+**Tracking-error thresholds must not be derived from `SLEW` alone.** Twelve contributors are listed,
+most unmeasured, and four evidence levels are kept apart - model, provisional SITL settings,
+candidate hardware settings, hardware-validated criteria. **P4 establishes nothing at the last two:
+it was stationary, so no tracking lag was ever exercised, and stationary RMS is a noise floor rather
+than a tracking bound.** No motor-dynamics constant is invented. **The architecture does not depend
+on knowing the final numbers** - thresholds are parameters, checks are structure.
+
+**The seven draft parameters are reduced to two for stage 1.** `GMOV` and a provisional `MVENV`;
+everything else starts as a compile-time constant, as C2-A's thresholds did. **`MVOSC` is not added
+at all** until the oscillation algorithm is defined, since an undefined criterion cannot have units.
+**`MVAGE` is deferred pending review against the existing freshness bounds**, and is explicitly
+**not** SAR ICD `ATT_FRESH` - different path, different consumer, and neither may be set from the
+other.
+
+Files: `Tools/pnu/test_procedures/C2B_design_proposal.md` (new), `CHANGELOG.md`.
+
+**Verification: None, and none applies.** A design proposal. **Not implemented**, no hardware
+involved, and its thresholds are explicitly unvalidated.
+
+---
+
 ## Docs, 2026-12-15 - P5 proposed: a temporary externally measured mechanical centre
 
 `PNU_OFP V5.1.31` unchanged. **Design proposal only. Nothing is implemented and nothing is
