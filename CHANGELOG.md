@@ -203,6 +203,52 @@ answer received or assumed.
 
 ---
 
+## Docs, 2026-12-15 - the blocking matrix restated by stage, and GIMBAL-011 registered
+
+`PNU_OFP V5.1.31` unchanged. **Documentation only.**
+
+**`GIMBAL-011` is registered**: nothing checks whether the reference currently in use is still valid.
+It is **separate from `GIMBAL-007`** and that separation is the reason it exists. `GIMBAL-007` asks
+how to establish a calibrated mechanical reference; **this one asks whether the reference in use is
+still the one we think it is.** Homing would close the first and leave the second untouched - it
+produces a better origin, it adds no check that the origin is still valid at the next boot. **A good
+reference and a trusted reference are different problems.**
+
+Source-confirmed: with `GZRO = 0` the firmware seeds the hold target from the measured position,
+`.cpp:1584`, and `allow_motion()` is true in HOLD, `.h:541`, so positive `PVEL` leaves on the next
+tick. Nothing persists - `_zero_diag_done` is `= false` at `.h:889`, written true only at
+`.cpp:1531`; `_homed_this_boot` and `_mid_offset_valid[]` are volatile; **no `AP_Param` stores an
+origin.** The mechanical-bound check is **warning only** and `"position UNCALIBRATED"` is
+**announced, not enforced**.
+
+> **The quiet case is the dangerous one.** An invalid origin produces no error, no warning and no
+> difference from a valid one - the zero sequence succeeds identically, and neither the operator nor
+> the firmware can tell them apart.
+
+The session-local C2-B strategy **narrows the exposure without closing the issue**: a reference not
+expected to persist cannot be invalidated by an undetected persistence failure, but **the firmware
+still has no validity state**, and that is a property of the code rather than of the procedure.
+
+**A21 is restated by development stage** - offline design, implementation and SITL, limited powered
+bench movement, mechanically referenced and loaded, SAR integration. **Stages 1 and 2 are blocked by
+nothing**: not a mechanical centre, not a vendor response, not any open issue. **Seven items block
+stage 3**, of which four are software that does not yet exist, two are physical facts, and one is
+`GIMBAL-006`.
+
+Yaw's stage-3 entry is marked **conditional and flagged as the weakest judgement in the table**: at
+`SLEW = 5 deg/s` its 110.009 ms worst Gap is 0.55 deg of unobserved travel, a quarter of the
+provisional envelope. **Yaw stays in C2-B architecture and SITL unconditionally**; what is
+conditional is commanding it to move on hardware.
+
+**Neither `GIMBAL-006`, `GIMBAL-007` nor `GIMBAL-011` is closed**, and C2-A is not flight-ready.
+
+Files: `ISSUES.md` (**`GIMBAL-011`** added, **A21** restated), `CHANGELOG.md`.
+
+**Verification: Source review only.** Line references read from the committed baseline. No hardware,
+no execution.
+
+---
+
 ## Docs, 2026-12-15 - P5 proposed: a temporary externally measured mechanical centre
 
 `PNU_OFP V5.1.31` unchanged. **Design proposal only. Nothing is implemented and nothing is

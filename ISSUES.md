@@ -4411,6 +4411,66 @@ planning **can proceed in parallel** with the torque-protection investigation. *
 powered C2-B hardware movement is a separate decision** and does not follow from design progress.
 See `GIMBAL-006`, which **remains OPEN**.
 
+### A21 - what each open limitation actually blocks, by stage
+
+**Five stages.** Written because "it did not affect P4" is not evidence that something is
+non-blocking: **P4 was stationary, unloaded, supported and commanded to zero**, which is the one
+condition under which most of these cannot bite.
+
+| Stage | |
+|---|---|
+| **1** | Offline architecture and software design |
+| **2** | C2-B implementation and SITL |
+| **3** | Limited powered bench movement |
+| **4** | Mechanically referenced stabilisation and loaded tests |
+| **5** | SAR integration and operational readiness |
+
+| Limitation | 1 | 2 | 3 | 4 | 5 |
+|---|---|---|---|---|---|
+| **`GIMBAL-006`** torque / stall protection | no | no | **BLOCKS** | **BLOCKS** | **BLOCKS** |
+| **`GIMBAL-007`** mechanical reference and calibration | no | no | **no - P5 reference A replaces it for relative movement** | **BLOCKS** | **BLOCKS** |
+| **`GIMBAL-011`** startup and runtime reference validity | no | no | **BLOCKS** | **BLOCKS** | **BLOCKS** |
+| **Tracking-error supervision** absent | no | no | **BLOCKS** | **BLOCKS** | **BLOCKS** |
+| **Mechanical-range protection** absent (warning only) | no | no | **BLOCKS** | **BLOCKS** | **BLOCKS** |
+| **Command/feedback origin consistency** unverified | no | no | **BLOCKS** - common-mode, P5 section 11 | **BLOCKS** | **BLOCKS** |
+| **Remaining physical clearance** unmeasured | no | no | **BLOCKS** - P5 section 3 sweep | **BLOCKS** | **BLOCKS** |
+| **`GIMBAL-010`** no normal shutdown | no | no | no - a session ends by removing motor power, as P4's did | **BLOCKS** | **BLOCKS** |
+| **Yaw feedback timing** | no | no | **conditional - see below** | **BLOCKS** | **BLOCKS** |
+| **SAR `ATT_FRESH`** not verified | no | no | no | no | **BLOCKS** |
+| **Thermal characterisation** absent | no | no | no - bench runs are short and attended | **BLOCKS** | **BLOCKS** |
+| **S3** not run | no | no | no - unreachable by construction, A19.9 | no | no |
+| **S12** not run | no | no | no - guards a 6 ms window during zeroing | no | no |
+| **Loaded stabilisation** unverified | no | no | no | **BLOCKS** | **BLOCKS** |
+| **Absolute pointing** unverified | no | no | no - C2-B is relative | no | **BLOCKS** |
+| **Vendor responses** unavailable | **no** | **no** | only via `GIMBAL-006` and origin consistency | - | - |
+
+**Three readings worth stating plainly.**
+
+**Stages 1 and 2 are blocked by nothing.** Not by a mechanical centre, not by a vendor response, not
+by any item above. **That is the point of the session-local strategy** - it moved `GIMBAL-007` out of
+the path of C2-B software work without pretending the issue is closed.
+
+**Seven items block stage 3**, and they are the short list: torque protection, the startup validity
+gap, tracking-error supervision, range protection, origin consistency, measured clearance, and
+conditionally Yaw timing. **Four of the seven are software that does not yet exist**, two are
+physical facts to be measured per session, and one is `GIMBAL-006`.
+
+> **Yaw's stage-3 entry is conditional, and this is the weakest judgement in the table.** Yaw ran at
+> 90.17 Hz against 100 commanded with a 110.009 ms worst Gap (A20.8) and held station for 1812 s
+> regardless. **A stationary axis tolerates stale feedback far better than a moving one**, because
+> the datum it missed had not changed. At `SLEW = 5 deg/s` a 110 ms gap is **0.55 deg of unobserved
+> travel** - a quarter of the provisional envelope. **Yaw stays in C2-B architecture and SITL
+> unconditionally**; what is conditional is commanding it to move on hardware, and on what. See
+> `C2B_design_proposal.md` section 8.
+
+**`GIMBAL-010` does not block bench movement but does block operation.** A C2-B session ends the way
+P4's did, by removing motor power with the payload supported. Acceptable on a bench; not on an
+aircraft.
+
+> **None of this makes C2-A flight-ready.** It remains a stationary, supported, unloaded bench result
+> for a mount that cannot yet be moved under command, cannot be stopped cleanly, and has no
+> calibrated mechanical reference.
+
 ## GIMBAL-002 - homing must be redesigned for Pos-Vel, and its values are unmeasured
 
 | | |
@@ -7203,6 +7263,87 @@ No mechanism is designed in this entry. Doing it properly needs decisions that a
 to make: whether a shutdown must first move the payload (which is C2-B work and therefore gated on
 `GIMBAL-007`), whether it must refuse while a payload is unsupported, and what it does about the
 origin, which `GIMBAL-007` says is lost at every disable regardless. **Those decisions come first.**
+
+## GIMBAL-011 - nothing checks whether the reference currently in use is still valid
+
+| | |
+|---|---|
+| **Status** | OPEN, **found by source review 2026-12-15** during the C2-B design work. **No firmware change is proposed here.** Registered separately from `GIMBAL-007` because it survives that issue's resolution |
+| **Component** | `AP_PNUGimbal_Backend::hold_seed_targets()` `.cpp:1584`; `enter_hold()`; `init_advance()` `.cpp:645`; `invalidate_origin()` `.cpp:2296`; `_homed_this_boot`, `_zero_diag_done` |
+| **Versions** | present for the whole life of the driver. Not a regression |
+| **Related** | `GIMBAL-007` (**having** a reference), `GIMBAL-002` (homing), `GIMBAL-001` (C2-A), A20, A21, `P5_temporary_mechanical_center.md` section 6 |
+
+### The distinction from GIMBAL-007, which is the reason this exists
+
+| | `GIMBAL-007` | **`GIMBAL-011`** |
+|---|---|---|
+| Question | **How do we establish a calibrated mechanical reference?** | **Is the reference we are using right now still the one we think it is?** |
+| Answered by | homing, commissioning, or another validated calibration | a validity state and the checks that maintain it |
+| After homing exists | **closed** | **still open** - homing produces a better origin; it adds no check that the origin is still valid at the next boot |
+
+> **A good reference and a trusted reference are different problems.** `GIMBAL-007` is about quality.
+> **This one is about whether anything notices when the answer goes stale** - and today nothing does.
+
+### What the source actually does
+
+**With `GZRO = 0`, the firmware seeds the hold target from the measured position** -
+`.cpp:1584`, `measured_rad = _zero_diag_done ? 0.0f : state.feedback.position_rad` - and
+**`allow_motion()` is true in HOLD** (`.h:541`), so the first positive `PVEL` leaves on the next
+transmit tick. **That is the path that preceded the 2026-12-14 unintended movement.**
+
+Nothing persists across an FC boot. `_zero_diag_done` is `= false` at `.h:889` and written `true` at
+exactly one place, `.cpp:1531`. `_homed_this_boot` and `_mid_offset_valid[]` are volatile and cleared
+by `clear_origin_state()`. **No `AP_Param` stores an origin** - `AP_PNU_CAN.cpp` has `HOME` (18) and
+`GZRO` (36) and nothing else.
+
+**What is checked before positive `PVEL`:**
+
+| Check | Exists? |
+|---|---|
+| Feedback is fresh | **yes** - FAULT `"stale seed"`, `.cpp:557-563` |
+| All axes enabled and verified | **yes** |
+| Angle inside the configured mechanical bound | **WARNING ONLY** - `enter_hold()`'s own comment: *"it changes nothing here"* |
+| Position is calibrated | **ANNOUNCED, NOT ENFORCED** - `"position UNCALIBRATED, stops not protected"`, `.cpp:662-675` |
+| **The reference in use is still valid** | **NO** |
+
+### The scenarios this has to cover
+
+| Scenario | Today |
+|---|---|
+| **FC reboot** | all FC-side state lost; seeds from measured; **no check** |
+| **Motor reboot** | drive-side origin fate **unknown** - vendor question, deferred. **No check either way** |
+| **CAN loss and recovery** | `invalidate_origin("feedback lost")` `.cpp:2252` clears FC state - **the one case partly handled** |
+| **Unexpected motor-reference change** | **invisible.** Nothing would report it |
+| **Unauthorised zero-setting** | the `zero_allowed()` lockout guards the paths it knows; **`GZRO = 1` left set re-zeroes every boot and reports success each time** |
+| **Stale feedback** | freshness faults exist; **a fresh reading in a wrong frame is not stale** |
+| **Invalidation after fault** | `set_state(FAULT)` disables and invalidates FC-side state |
+| **Future homing or commissioning** | would establish a reference; **would not check it later** |
+
+> **The quiet case is the dangerous one.** An invalid origin produces **no error, no warning, and no
+> difference from a valid one.** The zero sequence succeeds identically. Neither the operator nor the
+> firmware can tell them apart from the GCS.
+
+### Dependency on the session-local C2-B strategy
+
+`P5_temporary_mechanical_center.md` proposes that each authorised bench session establish its own
+zero through the hardware-verified `GZRO` sequence and expect nothing to persist.
+
+**That narrows the exposure. It does not close this issue.**
+
+- A reference that is not expected to survive cannot be invalidated by an undetected persistence
+  failure - **the dependency is removed, not the gap**.
+- **The firmware still has no validity state**, so anyone running `GZRO = 0` after a previous zero is
+  still on the path above.
+- **It is a property of the code, not of the procedure.** A procedure can be followed carefully and
+  still leave the firmware unable to tell a good reference from a lost one.
+
+### Not proposed, and deliberately
+
+No mechanism is designed here. **And no powered test is proposed to find out whether an origin
+survived a reboot**: the obvious experiment - boot, command the measured position, see whether it
+moves - **is the 2026-12-14 event performed on purpose**, and must never be used as a diagnostic.
+
+**Neither this issue nor `GIMBAL-007` is closed by anything in the current work.**
 
 ## GIMBAL-003 - yaw looked broken on the first bench log and is not
 
