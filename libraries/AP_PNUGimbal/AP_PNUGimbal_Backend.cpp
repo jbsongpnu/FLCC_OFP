@@ -33,6 +33,8 @@ const char *AP_PNUGimbal_Backend::state_str(State state)
     case State::STANDBY:     return "STANDBY";
     case State::COMMISSION:  return "COMMISSION";
     case State::HOLD:        return "HOLD";
+    case State::C2B_READY:   return "C2B_READY";
+    case State::C2B_MOVING:  return "C2B_MOVING";
     }
     return "?";
 }
@@ -209,6 +211,22 @@ bool AP_PNUGimbal_Backend::init(void)
         // a silently-off diagnostic would leave the operator believing the drives had been
         // zeroed when they had not, and reading the hold that follows as if they had.
         _frontend.set_init_error("PNU_GZRO needs PNU_GRUN = 1");
+        return false;
+    }
+
+    // GIMBAL-001 stage C2-B, stage 1.  GMOV depends on BOTH, and is refused rather than
+    // ignored for the same reason GZRO is: the only reference C2-B will accept is the
+    // session-local zero that the GZRO sequence establishes and confirms against fresh
+    // post-zero feedback.  Without it there is nothing to express a relative command in,
+    // and an operator who set GMOV expecting otherwise should be told, not left to infer
+    // it from a state that never arrives.
+    _c2b_enabled = (_frontend.get_gimbal_move() != 0);
+    if (_c2b_enabled && !_zero_diag_enabled) {
+        _frontend.set_init_error("PNU_GMOV needs PNU_GZRO = 1");
+        return false;
+    }
+    if (_c2b_enabled && !_run_probe_enabled) {
+        _frontend.set_init_error("PNU_GMOV needs PNU_GRUN = 1");
         return false;
     }
 
@@ -405,6 +423,24 @@ void AP_PNUGimbal_Backend::set_state(State state, const char *reason)
         enter_hold();
         break;
 
+    case State::C2B_READY:
+        // NO ENTRY ACTION THAT COMMANDS ANYTHING, and that is the point.  The targets
+        // already hold the approved stationary values - set when the reference was
+        // established, and advanced only by a completed movement, which stage 1 cannot
+        // produce.  Entering this state therefore commands exactly what was already being
+        // commanded, so the transition cannot move an axis.
+        //
+        // The bug this avoids: if entry seeded the target from the session zero, then
+        // READY -> MOVING -> arrive at +5 deg -> READY would command a move back to 0 as
+        // a side effect of a state change.  See C2B_design_proposal.md section 5.
+        break;
+
+    case State::C2B_MOVING:
+        // UNREACHABLE IN STAGE 1.  c2b_movement_permitted() is a false constant and every
+        // path that could lead here consults it.  Named so the switch stays exhaustive
+        // and stage 2 has an obvious home.
+        break;
+
     case State::RUN:
         // The slew limiter measures the interval between its own calls and only runs in
         // RUN, so on entry there is no previous call to measure from.  Saying so here
@@ -429,6 +465,15 @@ void AP_PNUGimbal_Backend::run_state_machine(void)
     const uint32_t now_ms = AP_HAL::millis();
 
     switch (_state) {
+
+    case State::C2B_MOVING:
+        // UNREACHABLE IN STAGE 1.  c2b_movement_permitted() is a false constant, nothing
+        // calls set_state(C2B_MOVING), and this case exists because -Werror=switch
+        // requires it.  BEING HERE AT ALL WOULD MEAN A DEFECT, so it faults rather than
+        // doing nothing: FAULT disables all three axes, which is the right answer to a
+        // state the driver has no supervision for.  Stage 2 replaces this body.
+        set_state(State::FAULT, "C2B_MOVING is not implemented");
+        return;
 
     case State::STANDBY:
         // GIMBAL-001 stage B.  The ONLY thing this state does is wait, and the only thing
@@ -591,6 +636,10 @@ void AP_PNUGimbal_Backend::run_state_machine(void)
         return;
 
     case State::RUN:
+    // C2B_READY SHARES EVERY ONE OF RUN'S CHECKS and is listed here rather than given its
+    // own branch so it cannot accidentally be given fewer.  The armed abort, the
+    // feedback-valid test, the status test and zero_diag_watch() all apply unchanged.
+    case State::C2B_READY:
         // GIMBAL-001 stage C2-A IS A DISARMED BENCH MODE.  healthy() is false for the whole
         // session so the vehicle should not get this far, but ARMING_SKIPCHK exists and an
         // operator who used it must not end up flying a mount that refuses every target.
@@ -628,6 +677,45 @@ void AP_PNUGimbal_Backend::run_state_machine(void)
             ((now_ms - _rate_report_ms) >= AP_PNUGIMBAL_RUN_REPORT_MS)) {
             rate_report(now_ms, false);
             rate_open(now_ms, AP_PNUGIMBAL_RATE_PHASE_RUN);
+        }
+
+        if (_state == State::C2B_READY) {
+            // REVOCATION, TESTED ON EVERY TICK rather than assumed to be impossible.
+            // Dropping back to RUN leaves the mount exactly where C2-A would have it -
+            // holding the same angle, refusing the same mount targets - so losing C2-B
+            // authorisation costs the C2-B bookkeeping and nothing else.  It does not
+            // move an axis, because RUN commands the same stationary angle.
+            if (!c2b_ready_allowed()) {
+                set_state(State::RUN, "C2B authorisation revoked");
+                return;
+            }
+            // READY COMMANDS THE APPROVED STATIONARY TARGET, EVERY TICK.  In stage 1 that
+            // is the session zero, which is already what hold_seed_targets() wrote, so
+            // this assigns the value that is already there and no frame changes.  It is
+            // done explicitly anyway: the property wanted is "READY commands the approved
+            // target", not "the two happen to be equal", and stage 2 advances one of them.
+            //
+            // advance_commanded() runs in RUN only, so nothing slews here and commanded
+            // follows target directly - which is correct for a stationary target and is
+            // why entering this state cannot produce a step.
+            for (uint8_t axis = 0; axis < AP_PNUGIMBAL_NUM_AXES; axis++) {
+                auto &state = _axis[axis];
+                state.target.position_rad = c2b_stationary_target(axis);
+                state.target.velocity_rads = 0.0f;
+                state.commanded = state.target;
+            }
+            // THE STAGE 1 FAIL-CLOSED GATE, read on every tick rather than once.  Nothing
+            // requests movement, and if something did this is what would refuse it.
+            if (!c2b_movement_permitted()) {
+                return;
+            }
+            return;         // stage 2 puts the movement request handling here
+        }
+
+        // C2-B entry.  Structure only: the state it enters commands the angle already
+        // being commanded, so this transition moves nothing.
+        if (c2b_ready_allowed()) {
+            set_state(State::C2B_READY, "C2B reference valid");
         }
         return;
 
@@ -693,6 +781,8 @@ bool AP_PNUGimbal_Backend::allow_transmit(void) const
     case State::ALIGN:
     case State::RUN:
     case State::HOLD:
+    case State::C2B_READY:
+    case State::C2B_MOVING:
     case State::COMMISSION:
         return true;
     case State::MAINTENANCE:
@@ -1530,6 +1620,128 @@ bool AP_PNUGimbal_Backend::zero_diag_run(uint32_t now_ms)
 
     _zero_diag_done = true;
     GCS_SEND_TEXT(MAV_SEVERITY_INFO, "PNUGimbal: C2 all 3 axes zero-confirmed");
+
+    // GIMBAL-001 stage C2-B.  THIS IS THE ONLY PLACE A SESSION REFERENCE IS ESTABLISHED,
+    // and it is deliberately here rather than anywhere later: this is the one instant in
+    // the session where all three drives have been zeroed and each has confirmed against
+    // its own freshly received post-zero feedback.  Nothing afterwards re-establishes it.
+    c2b_set_reference();
+    return true;
+}
+
+// ---- GIMBAL-001 stage C2-B, stage 1 ------------------------------------------------
+//
+// Structure, reference bookkeeping and target semantics.  NO SUPERVISION, AND THEREFORE
+// NO MOVEMENT: see c2b_movement_permitted().
+
+bool AP_PNUGimbal_Backend::c2b_establish_reference(void)
+{
+    if (_c2b_ref_valid) {
+        return false;           // one reference per session; nothing re-establishes it
+    }
+    for (uint8_t axis = 0; axis < AP_PNUGIMBAL_NUM_AXES; axis++) {
+        // 0.0 rad by construction - it is what the drives were just zeroed to and
+        // confirmed against.  Written explicitly so the frame has a name and a reader
+        // does not have to infer it.
+        _c2b_zero_rad[axis] = 0.0f;
+        // The approved stationary target starts AT the session zero, which is also where
+        // hold_seed_targets() has just put the command.  So C2B_READY, whenever it is
+        // entered, commands the angle already being commanded.
+        _c2b_hold_rad[axis] = _c2b_zero_rad[axis];
+    }
+    _c2b_ref_valid = true;
+    return true;
+}
+
+bool AP_PNUGimbal_Backend::c2b_clear_reference(void)
+{
+    if (!_c2b_ref_valid) {
+        return false;
+    }
+    _c2b_ref_valid = false;
+    // The approved stationary target goes with it.  Leaving a target behind an invalid
+    // reference would leave a number that means nothing - expressed in a frame the
+    // driver has just stopped believing in - available to whatever reads it next.
+    for (uint8_t axis = 0; axis < AP_PNUGIMBAL_NUM_AXES; axis++) {
+        _c2b_zero_rad[axis] = 0.0f;
+        _c2b_hold_rad[axis] = 0.0f;
+    }
+    return true;
+}
+
+void AP_PNUGimbal_Backend::c2b_set_reference(void)
+{
+    if (!c2b_establish_reference()) {
+        return;
+    }
+
+    if (_c2b_enabled) {
+        GCS_SEND_TEXT(MAV_SEVERITY_INFO,
+                      "PNUGimbal: C2B session reference set, envelope %.1f deg",
+                      (double)_frontend.get_gimbal_move_env_deg());
+        // Said every session, because the parameter name reads like a capability.
+        GCS_SEND_TEXT(MAV_SEVERITY_WARNING,
+                      "PNUGimbal: C2B stage 1 - no movement can be requested");
+    }
+}
+
+void AP_PNUGimbal_Backend::c2b_invalidate_reference(const char *reason)
+{
+    if (!c2b_clear_reference()) {
+        return;                 // idempotent, like invalidate_origin() around it
+    }
+    GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "PNUGimbal: C2B reference lost - %s", reason);
+}
+
+bool AP_PNUGimbal_Backend::c2b_ready_allowed(void) const
+{
+    // Read together because they mean one thing: this session has a reference the C2-B
+    // bookkeeping can be expressed in, and the driver is in the state that established
+    // it.  ARMED IS REFUSED for the same reason C2-A refuses it - a bench mode has no
+    // business running on an armed vehicle, and C2-B must not be gentler than C2-A.
+    return _c2b_enabled &&
+           _zero_diag_done &&
+           _c2b_ref_valid &&
+           !hal.util->get_soft_armed();
+}
+
+float AP_PNUGimbal_Backend::c2b_stationary_target(uint8_t axis) const
+{
+    if (axis >= AP_PNUGIMBAL_NUM_AXES) {
+        return 0.0f;
+    }
+    return _c2b_hold_rad[axis];
+}
+
+bool AP_PNUGimbal_Backend::c2b_advance_stationary_target(uint8_t axis, float requested_rad,
+                                                         bool authorised, bool arrived,
+                                                         bool settled, bool supervision_clean,
+                                                         bool feedback_fresh)
+{
+    if (axis >= AP_PNUGIMBAL_NUM_AXES) {
+        return false;
+    }
+    // ALL FIVE, every time.  A move that went wrong must leave the discrepancy visible
+    // rather than quietly redefining success - so if any one of these is false the
+    // approved target does not move, and the watchdog keeps referring to the last target
+    // the FC actually approved.
+    if (!authorised || !arrived || !settled || !supervision_clean || !feedback_fresh) {
+        return false;
+    }
+    if (!_c2b_ref_valid) {
+        return false;           // nothing to express the new target against
+    }
+    // The envelope is measured from the session zero, not from wherever the axis is.
+    const float env_rad = radians(fabsf(_frontend.get_gimbal_move_env_deg()));
+    if (fabsf(requested_rad - _c2b_zero_rad[axis]) > env_rad) {
+        return false;
+    }
+
+    // THE REQUESTED TARGET, NEVER THE MEASURED POSITION.  Taking the measured value would
+    // make the residual error zero by definition and hide it: with Position KI = 0 and
+    // imperfect balance there will be a residual, and it has to stay visible.  This is
+    // also what stops a drifting axis from redefining "correct" one tick at a time.
+    _c2b_hold_rad[axis] = requested_rad;
     return true;
 }
 
@@ -2295,6 +2507,12 @@ bool AP_PNUGimbal_Backend::clear_origin_state(void)
 
 void AP_PNUGimbal_Backend::invalidate_origin(const char *reason)
 {
+    // GIMBAL-001 stage C2-B.  The C2-B session reference dies with the origin, from the
+    // same call, so the two cannot disagree.  Everything that invalidates one - a fault,
+    // a disable, feedback loss - invalidates the other, and C2B_READY becomes
+    // unreachable until a new session establishes a new reference.
+    c2b_invalidate_reference(reason);
+
     if (!clear_origin_state()) {
         return;
     }

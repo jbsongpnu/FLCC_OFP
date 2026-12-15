@@ -338,6 +338,23 @@ const AP_Param::GroupInfo AP_PNU_CAN::var_info[] = {
     // @RebootRequired: True
     AP_GROUPINFO("GZRO", 36, AP_PNU_CAN, _gimbal_zero_diag, 0),
 
+    // @Param: GMOV
+    // @DisplayName: PNU gimbal C2-B controlled-movement bench mode
+    // @Description: GIMBAL-001 stage C2-B, STAGE 1 STRUCTURE ONLY. Requires GRUN 1 and GZRO 1, because the only reference C2-B accepts is the session-local zero the GZRO sequence establishes and confirms. Setting this does NOT command any movement and does not by itself authorise any: stage 1 implements the state structure, the reference-validity gate and the target bookkeeping, and NO MOVEMENT REQUEST IS ACCEPTED FROM ANY SOURCE. The supervision that controlled movement requires - tracking error, unexpected movement, oscillation, moving-axis feedback freshness and any torque protection - is NOT IMPLEMENTED. Mount targets stay refused exactly as under GRUN alone. BENCH USE ONLY, with the vehicle disarmed.
+    // @Values: 0:Disabled,1:C2-B structure armed - still no movement
+    // @User: Advanced
+    // @RebootRequired: True
+    AP_GROUPINFO("GMOV", 37, AP_PNU_CAN, _gimbal_move, 0),
+
+    // @Param: MVENV
+    // @DisplayName: PNU gimbal C2-B relative command envelope
+    // @Description: GIMBAL-001 stage C2-B. The furthest C2-B may ever command an axis from the session-local zero established by GZRO, in degrees. PROVISIONAL DESIGN VALUE ONLY. This is NOT mechanical range protection and must not be relied on as any: it is measured from a session-local reference with no established relationship to the mechanical centre or to the remaining physical clearance, and as of stage 1 NOTHING ENFORCES IT because no movement can be requested. It is not the mechanical bound - MRLL, MPIT and MYAW are that, from a different reference, and they only warn. Setting a value here does not make movement safe, authorised or possible.
+    // @Units: deg
+    // @Range: 0 30
+    // @Increment: 0.1
+    // @User: Advanced
+    AP_GROUPINFO("MVENV", 38, AP_PNU_CAN, _gimbal_move_env_deg, 2.0f),
+
     AP_GROUPEND
 };
 

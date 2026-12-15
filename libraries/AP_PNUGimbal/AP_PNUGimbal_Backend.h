@@ -272,6 +272,13 @@ public:
         // the raw value and 0-7 are fixed by every log already recorded on hardware.  It
         // sits between ALIGN and RUN in time and at the end of the enumeration on the wire.
         HOLD        = 8,    // CAN_Dn_PNU_GRUN: GIMBAL-001 stage C2-A initial hold window
+        // APPENDED AGAIN, same reason: 0-8 are fixed by every log recorded on hardware,
+        // including the seven P4 runs.  GIMB's St column logs the raw value, so these two
+        // may only ever be added at the end - see ISSUES.md A20 for the logs that depend
+        // on it.
+        C2B_READY   = 9,    // CAN_Dn_PNU_GMOV: holding the approved stationary target
+        C2B_MOVING  = 10,   // reserved for stage 2.  UNREACHABLE in stage 1 - see
+                            //   c2b_movement_permitted(), which returns false always
     };
 
     // GIMBAL-001 stage C1, per axis.  COMM_DETECTED is DELIBERATELY NOT a health state:
@@ -538,10 +545,62 @@ protected:
     // clamp is relative to wherever the mount powered up and would prevent ever reaching an
     // endpoint.  During HOMING the ONLY thing protecting the payload is the bounded
     // stiffness and torque the homing commands carry - which is why MIT mode is mandatory.
+    // ---- GIMBAL-001 stage C2-B, stage 1 semantics ------------------------------------
+    //
+    // THE PURE HALVES, split from their reporting wrappers for the reason
+    // clear_origin_state() is split from invalidate_origin(): GCS_SEND_TEXT expands to
+    // gcs().send_text() and GCS::_singleton is nullptr in a test binary, so a semantic
+    // that only exists inside a reporting method cannot be tested at all.  Each returns
+    // whether it changed anything, which is also what makes the wrappers idempotent.
+    bool c2b_establish_reference(void);
+    bool c2b_clear_reference(void);
+
+    // Establish the session reference.  Called once, from the GZRO confirmation path.
+    void c2b_set_reference(void);
+
+    // Revoke it.  Called wherever the origin is already being invalidated, so the two
+    // cannot drift apart.
+    void c2b_invalidate_reference(const char *reason);
+
+    // Every condition for entering C2B_READY, read together.
+    bool c2b_ready_allowed(void) const;
+
+    // The target an axis is approved to hold.  THE ONLY reader of _c2b_hold_rad outside
+    // the advance rule, and the value C2B_READY commands - which is why entering that
+    // state cannot move anything: it commands what is already in force.
+    float c2b_stationary_target(uint8_t axis) const;
+
+    // The five conditions under which a completed movement may advance the approved
+    // stationary target.  Returns false in stage 1 under every input, because no movement
+    // can complete.  The new target is the REQUESTED one, never the measured one.
+    bool c2b_advance_stationary_target(uint8_t axis, float requested_rad,
+                                       bool authorised, bool arrived, bool settled,
+                                       bool supervision_clean, bool feedback_fresh);
+
     bool allow_motion(void) const {
         return (_state == State::RUN) || (_state == State::HOMING) ||
-               (_state == State::HOLD);
+               (_state == State::HOLD) || (_state == State::C2B_READY) ||
+               (_state == State::C2B_MOVING);
     }
+
+    // GIMBAL-001 stage C2-B, THE STAGE 1 FAIL-CLOSED GATE.
+    //
+    // Stage 1 implements the state structure, the reference bookkeeping and the target
+    // semantics.  It implements NONE of the supervision that controlled movement needs:
+    // no tracking-error check, no unexpected-movement check, no oscillation detector, no
+    // moving-axis freshness bound, and no torque protection of any kind - GIMBAL-006 is
+    // open and nothing in this driver addresses it.
+    //
+    // So this returns false, always, with no parameter and no build flag that changes it.
+    // C2B_MOVING is therefore unreachable in production, and every path that could start
+    // a movement consults this first.  The alternative - leaving the path callable
+    // because the checks are "scheduled" - is how an unsupervised movement reaches
+    // hardware.  The constant is the protection.
+    //
+    // Unit tests drive the target bookkeeping by calling the semantic helpers directly.
+    // THERE IS DELIBERATELY NO TEST HOOK THAT FLIPS THIS: a bypass compiled into
+    // production firmware is the thing being prevented.
+    static bool c2b_movement_permitted(void) { return false; }
 
     // True when ANYTHING may go out - a universal, a probe or a motion command.  Beside
     // allow_motion() because the two are read together and mean different things: this one
@@ -725,6 +784,50 @@ protected:
     State _state = State::INIT;
     bool _run_probe_enabled = false;         // CAN_Dn_PNU_GRUN, read once in init()
     bool _zero_diag_enabled = false;         // CAN_Dn_PNU_GZRO, read once in init()
+    bool _c2b_enabled = false;               // CAN_Dn_PNU_GMOV, read once in init()
+    // All three axes latched; the hold targets 0.0 rad rather than the measured angle.
+    // PROTECTED rather than private with the rest of the zero_diag state because
+    // c2b_ready_allowed() reads it as a C2-B prerequisite and the gtest fixture has to be
+    // able to drive that prerequisite - see tests/test_pnugimbal_backend.cpp.
+    bool     _zero_diag_done = false;
+    // Moved here for the same reason: the mount-target refusal is the property that keeps
+    // C2-B from ever being commanded by the mount, and proving it needs the counter plus
+    // the ability to prime the warning's rate limiter, because the statustext itself
+    // cannot run in a test binary.
+    uint32_t _hold_refused_cnt = 0;
+    uint32_t _last_hold_refusal_ms = 0;
+
+    // ---- GIMBAL-001 stage C2-B, stage 1: the reference and target bookkeeping --------
+    //
+    // FIVE QUANTITIES, DELIBERATELY NOT ONE.  Collapsing any pair of them is how a state
+    // transition turns into a movement command, or how a drifting axis redefines what
+    // "correct" means.  See Tools/pnu/test_procedures/C2B_design_proposal.md section 5.
+    //
+    //   1. the session-local zero        - _c2b_zero_rad, IMMUTABLE once set
+    //   2. the approved stationary target - _c2b_hold_rad, advanced only by the rules in
+    //                                       c2b_advance_stationary_target()
+    //   3. the trajectory command         - state.commanded, which already exists
+    //   4. the final requested target     - stage 2; nothing requests anything yet
+    //   5. the measured position          - state.feedback.position_rad, which is
+    //                                       COMPARED against the others and NEVER
+    //                                       ASSIGNED to any of them
+    //
+    // Set once, when the GZRO sequence confirms all three axes, and never written again
+    // for the life of the session.  It is 0.0 rad by construction - that is what the
+    // drives were just zeroed to - and it is stored explicitly rather than assumed so
+    // that the frame every C2-B quantity is expressed in has a name.
+    float    _c2b_zero_rad[AP_PNUGIMBAL_NUM_AXES] = {};
+    // Where each axis is approved to be standing still.  Starts at the session zero.
+    // Advances ONLY through c2b_advance_stationary_target(), which stage 1 can never
+    // satisfy because no movement can complete.
+    float    _c2b_hold_rad[AP_PNUGIMBAL_NUM_AXES] = {};
+    // THE SOFTWARE'S BELIEF THAT A SESSION REFERENCE EXISTS - nothing more.
+    //
+    // It says the GZRO sequence ran this session and confirmed all three axes against
+    // fresh post-zero feedback.  IT DOES NOT SAY THE PHYSICAL MOTOR REFERENCE IS CORRECT,
+    // and it cannot: the FC has no way to tell a valid drive origin from a lost one, and
+    // a fresh reading in a wrong frame is not stale.  GIMBAL-011.
+    bool     _c2b_ref_valid = false;
     bool _probe_due[AP_PNUGIMBAL_NUM_AXES] = {};
 
 private:
@@ -886,9 +989,6 @@ private:
     // confirm anything.
     uint32_t _zero_diag_fc[AP_PNUGIMBAL_NUM_AXES] = {};
     uint32_t _zero_diag_started_ms = 0;
-    bool     _zero_diag_done = false;        // all three latched; hold targets 0.0 rad
-    uint32_t _hold_refused_cnt = 0;
-    uint32_t _last_hold_refusal_ms = 0;
 
     // C2-A rate instrumentation.  Opened by enter_hold() for the hold window, then
     // re-opened at HOLD -> RUN and every AP_PNUGIMBAL_RUN_REPORT_MS after it, so the three

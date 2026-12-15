@@ -95,6 +95,46 @@ public:
     // to the GCS and so cannot run in a test binary
     bool force_clear(void) { return clear_origin_state(); }
 
+    // ---- GIMBAL-001 stage C2-B, stage 1 --------------------------------------------
+    // The PURE halves, for the same reason force_clear() exists: the reporting wrappers
+    // call GCS_SEND_TEXT and cannot run here.  NOTHING BELOW IS A MOVEMENT HOOK - there
+    // is no accessor that makes c2b_movement_permitted() true, because a bypass that
+    // exists for the tests is a bypass compiled into the firmware.
+    using AP_PNUGimbal_Backend::c2b_movement_permitted;
+    bool c2b_establish(void) { return c2b_establish_reference(); }
+    bool c2b_clear(void) { return c2b_clear_reference(); }
+    bool c2b_ref_valid(void) const { return _c2b_ref_valid; }
+    void set_gmov(bool on) { _c2b_enabled = on; }
+    void set_state_for_test(State s) { _state = s; }
+    void set_zero_done(bool on) { _zero_diag_done = on; }
+    bool ready_allowed(void) const { return c2b_ready_allowed(); }
+    float c2b_target_deg(uint8_t axis) const { return degrees(c2b_stationary_target(axis)); }
+    float c2b_zero_deg(uint8_t axis) const { return degrees(_c2b_zero_rad[axis]); }
+    bool c2b_advance(uint8_t axis, float requested_deg, bool authorised, bool arrived,
+                     bool settled, bool clean, bool fresh)
+    {
+        return c2b_advance_stationary_target(axis, radians(requested_deg), authorised,
+                                             arrived, settled, clean, fresh);
+    }
+    void set_grun(bool on) { _run_probe_enabled = on; }
+    uint32_t refusals(void) const { return _hold_refused_cnt; }
+    // report_hold_refusal() warns on its FIRST call and is rate limited after it, so the
+    // limiter is primed to swallow the statustext the harness cannot survive.  The
+    // refusal itself still runs - only its announcement is suppressed.
+    void prime_refusal_limiter(void)
+    {
+        _hold_refused_cnt = 1;
+        _last_hold_refusal_ms = AP_HAL::millis();
+    }
+
+    // what a mount target does when it arrives - the C2-A refusal, re-read in a C2-B state
+    void offer_mount_target(uint8_t axis, float mount_deg)
+    {
+        AP_PNUGimbal_Target t{};
+        t.position_rad = radians(mount_deg);
+        set_target(axis, t);
+    }
+
     // the pure transforms, so the maths can be checked where a vehicle is not needed
     static float fwd(float mount_deg, float dir, float offset_deg, float mech_deg)
     {
@@ -439,6 +479,307 @@ TEST(PNUGimbalBackend, M10_InvalidateOriginClearsEveryAxis)
 
     // idempotent: with nothing left to discard there is nothing to announce
     EXPECT_FALSE(gimbal().force_clear());
+}
+
+// ---------------------------------------------------------------------------
+// GIMBAL-001 stage C2-B, STAGE 1 : structure, reference validity, target semantics.
+//
+// Stage 1 implements no supervision and therefore permits no movement.  Several tests
+// below exist to prove that absence rather than any behaviour - an absence is exactly
+// what stops being true by accident.
+// ---------------------------------------------------------------------------
+
+// gimbal() IS ONE OBJECT FOR THE WHOLE BINARY - AP_PNU_CAN's constructor panics on a
+// second instance - so a test that sets C2-B state must put it back.  Leaving
+// _zero_diag_done set leaks into the C2-A hold tests, where it changes the seed from the
+// measured angle to 0.0 rad and fails six of them.  Found by doing exactly that.
+static void c2b_reset(void)
+{
+    gimbal().set_gmov(false);
+    gimbal().set_grun(false);
+    gimbal().set_zero_done(false);
+    gimbal().c2b_clear();
+    gimbal().set_state_for_test(AP_PNUGimbal_Backend::State::INIT);
+}
+
+TEST(PNUGimbalC2B, S1_TheGateIsAConstantAndNothingOpensIt)
+{
+    // THE WHOLE OF STAGE 1'S MOVEMENT PROTECTION, in one line.  It is a static with no
+    // input, so no parameter, no state, no feedback value and no test hook can make it
+    // true - which is the only reason C2B_MOVING is safe to have defined at all.
+    EXPECT_FALSE(TestBackend::c2b_movement_permitted());
+}
+
+TEST(PNUGimbalC2B, S2_GmovDefaultsToZero)
+{
+    // the parameter, not the member: a default taken from AP_Param, as the frontend
+    // actually supplies it
+    EXPECT_EQ(0, int(gimbal().frontend().get_gimbal_move()));
+}
+
+TEST(PNUGimbalC2B, S3_NoReferenceMeansNoC2BEntry)
+{
+    c2b_reset();
+    gimbal().c2b_clear();
+    gimbal().set_gmov(true);
+    gimbal().set_zero_done(true);
+    gimbal().set_state_for_test(AP_PNUGimbal_Backend::State::RUN);
+    EXPECT_FALSE(gimbal().ready_allowed()) << "an invalid reference must refuse C2-B";
+
+    // and with it, entry is allowed - so the refusal above is the reference and not
+    // something else
+    EXPECT_TRUE(gimbal().c2b_establish());
+    EXPECT_TRUE(gimbal().ready_allowed());
+    c2b_reset();
+}
+
+TEST(PNUGimbalC2B, S4_EveryReadyPrerequisiteIsRequired)
+{
+    c2b_reset();
+    gimbal().set_gmov(true);
+    gimbal().set_zero_done(true);
+    gimbal().c2b_clear();
+    EXPECT_TRUE(gimbal().c2b_establish());
+    EXPECT_TRUE(gimbal().ready_allowed()) << "baseline";
+
+    gimbal().set_gmov(false);
+    EXPECT_FALSE(gimbal().ready_allowed()) << "GMOV alone";
+    gimbal().set_gmov(true);
+
+    gimbal().set_zero_done(false);
+    EXPECT_FALSE(gimbal().ready_allowed()) << "the GZRO sequence must have completed";
+    gimbal().set_zero_done(true);
+
+    EXPECT_TRUE(gimbal().c2b_clear());
+    EXPECT_FALSE(gimbal().ready_allowed()) << "the reference";
+    c2b_reset();
+}
+
+TEST(PNUGimbalC2B, S5_TheReferenceStartsAtTheSessionZeroAndSoDoesTheTarget)
+{
+    c2b_reset();
+    gimbal().c2b_clear();
+    EXPECT_TRUE(gimbal().c2b_establish());
+    for (uint8_t axis = 0; axis < AP_PNUGIMBAL_NUM_AXES; axis++) {
+        EXPECT_FLOAT_EQ(0.0f, gimbal().c2b_zero_deg(axis)) << "axis " << int(axis);
+        // THE REASON ENTERING C2B_READY CANNOT MOVE ANYTHING: the approved target is
+        // already what the GZRO hold is commanding, so commanding it again is a no-op.
+        EXPECT_FLOAT_EQ(0.0f, gimbal().c2b_target_deg(axis)) << "axis " << int(axis);
+    }
+    c2b_reset();
+}
+
+TEST(PNUGimbalC2B, S6_EstablishingIsOncePerSession)
+{
+    c2b_reset();
+    gimbal().c2b_clear();
+    EXPECT_TRUE(gimbal().c2b_establish());
+    EXPECT_FALSE(gimbal().c2b_establish()) << "a second call must change nothing";
+    c2b_reset();
+}
+
+TEST(PNUGimbalC2B, S7_AllFiveConditionsAreRequiredToAdvanceTheTarget)
+{
+    c2b_reset();
+    gimbal().c2b_clear();
+    gimbal().c2b_establish();
+
+    // each of the five, failed alone, with the other four satisfied
+    EXPECT_FALSE(gimbal().c2b_advance(0, 1.0f, false, true,  true,  true,  true))  << "authorised";
+    EXPECT_FALSE(gimbal().c2b_advance(0, 1.0f, true,  false, true,  true,  true))  << "arrived";
+    EXPECT_FALSE(gimbal().c2b_advance(0, 1.0f, true,  true,  false, true,  true))  << "settled";
+    EXPECT_FALSE(gimbal().c2b_advance(0, 1.0f, true,  true,  true,  false, true))  << "supervision";
+    EXPECT_FALSE(gimbal().c2b_advance(0, 1.0f, true,  true,  true,  true,  false)) << "freshness";
+
+    // and after five refusals the approved target has not moved an inch
+    EXPECT_FLOAT_EQ(0.0f, gimbal().c2b_target_deg(0));
+
+    // all five together is the only accepting case
+    EXPECT_TRUE(gimbal().c2b_advance(0, 1.0f, true, true, true, true, true));
+    EXPECT_FLOAT_EQ(1.0f, gimbal().c2b_target_deg(0));
+    c2b_reset();
+}
+
+TEST(PNUGimbalC2B, S8_TheNewTargetIsTheRequestedOneNotTheMeasuredOne)
+{
+    c2b_reset();
+    gimbal().c2b_clear();
+    gimbal().c2b_establish();
+    // a request for 1.0 deg that physically settled 0.3 deg short.  Position KI = 0 and
+    // the gimbal is only approximately balanced, so a residual IS EXPECTED.
+    gimbal().set_feedback(0, 0.7f);
+    EXPECT_TRUE(gimbal().c2b_advance(0, 1.0f, true, true, true, true, true));
+
+    // THE DEFECT THIS TEST EXISTS FOR: taking the measured 0.7 would make the error zero
+    // by definition and hide the residual, and a drifting axis would redefine "correct"
+    // one completed movement at a time.
+    EXPECT_FLOAT_EQ(1.0f, gimbal().c2b_target_deg(0)) << "requested, never measured";
+    c2b_reset();
+}
+
+TEST(PNUGimbalC2B, S9_TheEnvelopeIsMeasuredFromTheSessionZero)
+{
+    c2b_reset();
+    gimbal().c2b_clear();
+    gimbal().c2b_establish();
+    const float env = gimbal().frontend().get_gimbal_move_env_deg();
+
+    EXPECT_FALSE(gimbal().c2b_advance(1, env + 0.5f, true, true, true, true, true))
+        << "outside the envelope";
+    EXPECT_FLOAT_EQ(0.0f, gimbal().c2b_target_deg(1));
+    EXPECT_TRUE(gimbal().c2b_advance(1, env - 0.5f, true, true, true, true, true));
+
+    // and the bound is two-sided
+    EXPECT_FALSE(gimbal().c2b_advance(1, -(env + 0.5f), true, true, true, true, true));
+    EXPECT_FLOAT_EQ(env - 0.5f, gimbal().c2b_target_deg(1));
+    c2b_reset();
+}
+
+TEST(PNUGimbalC2B, S10_AnInvalidReferenceRefusesEveryAdvance)
+{
+    c2b_reset();
+    gimbal().c2b_clear();
+    gimbal().c2b_establish();
+    EXPECT_TRUE(gimbal().c2b_advance(2, 1.0f, true, true, true, true, true));
+    EXPECT_TRUE(gimbal().c2b_clear());
+    EXPECT_FALSE(gimbal().c2b_advance(2, 1.0f, true, true, true, true, true))
+        << "nothing to express a target against";
+    c2b_reset();
+}
+
+TEST(PNUGimbalC2B, S11_ClearingTakesTheApprovedTargetWithIt)
+{
+    c2b_reset();
+    gimbal().c2b_clear();
+    gimbal().c2b_establish();
+    EXPECT_TRUE(gimbal().c2b_advance(0, 1.5f, true, true, true, true, true));
+    EXPECT_FLOAT_EQ(1.5f, gimbal().c2b_target_deg(0));
+
+    EXPECT_TRUE(gimbal().c2b_clear());
+    // a target expressed in a frame the driver has stopped believing in must not survive
+    EXPECT_FLOAT_EQ(0.0f, gimbal().c2b_target_deg(0));
+    EXPECT_FALSE(gimbal().c2b_ref_valid());
+    EXPECT_FALSE(gimbal().c2b_clear()) << "idempotent";
+    c2b_reset();
+}
+
+TEST(PNUGimbalC2B, S12_AMountTargetIsStillRefusedInAC2BState)
+{
+    c2b_reset();
+    gimbal().c2b_clear();
+    gimbal().c2b_establish();
+    gimbal().set_gmov(true);
+    gimbal().set_grun(true);            // GMOV requires it, so it is always true under C2-B
+    gimbal().set_state_for_test(AP_PNUGimbal_Backend::State::C2B_READY);
+    gimbal().prime_refusal_limiter();
+
+    const float before = gimbal().motor_target_deg(0);
+    const uint32_t refusals_before = gimbal().refusals();
+    gimbal().offer_mount_target(0, 7.0f);
+
+    EXPECT_GT(gimbal().refusals(), refusals_before) << "it was refused, not accepted";
+    EXPECT_FLOAT_EQ(before, gimbal().motor_target_deg(0))
+        << "refused AT THE BOUNDARY - no stale mount angle is left in the target";
+    c2b_reset();
+}
+
+TEST(PNUGimbalC2B, S15_FeedbackRecoveryCannotRestoreTheReference)
+{
+    c2b_reset();
+    gimbal().set_gmov(true);
+    gimbal().set_zero_done(true);
+    gimbal().c2b_establish();
+    EXPECT_TRUE(gimbal().ready_allowed());
+
+    // whatever took the reference away - a fault, a disable, feedback loss - went
+    // through invalidate_origin(), which calls the same clear
+    EXPECT_TRUE(gimbal().c2b_clear());
+    EXPECT_FALSE(gimbal().ready_allowed());
+
+    // NOW THE LINK COMES BACK.  Every axis reports fresh, enabled, plausible feedback -
+    // which is exactly the condition that makes an automatic retry tempting.
+    for (uint8_t axis = 0; axis < AP_PNUGIMBAL_NUM_AXES; axis++) {
+        gimbal().set_feedback(axis, 0.0f, 1);
+    }
+    EXPECT_FALSE(gimbal().c2b_ref_valid())
+        << "recovered feedback is not a reference - nothing re-establishes it";
+    EXPECT_FALSE(gimbal().ready_allowed()) << "and C2-B stays unauthorised";
+
+    // In production the sole establishing call sits behind zero_diag_run()'s
+    // _zero_diag_done short circuit, which is boot scoped and never cleared - so the
+    // confirmation point cannot be reached twice and there is no retry to suppress.
+    // _zero_diag_done surviving the invalidation is what proves it here: the zero is
+    // still recorded as done, and the reference is still gone.
+    c2b_reset();
+}
+
+TEST(PNUGimbalC2B, S16_RevokingDoesNotChangeTheTransmittedTarget)
+{
+    c2b_reset();
+    // THE PRODUCTION ORDER, and the order matters.  The session reference is established
+    // at the instant _zero_diag_done becomes true, and enter_hold() seeds the C2-A target
+    // AFTER that - so under GZRO the hold target is 0.0 rad and the C2-B session zero is
+    // 0.0 rad, and they agree by construction.  A C2-B reference alongside a nonzero C2-A
+    // hold target is not a reachable state: there is no path to one without the zero
+    // sequence, and the zero sequence is what makes the hold target 0.0.
+    gimbal().set_gzro(true);
+    gimbal().set_zero_done(true);
+    for (uint8_t axis = 0; axis < AP_PNUGIMBAL_NUM_AXES; axis++) {
+        gimbal().set_feedback(axis, 4.0f);      // a measured angle that is NOT the target
+    }
+    gimbal().seed_hold();
+
+    float before[AP_PNUGIMBAL_NUM_AXES];
+    for (uint8_t axis = 0; axis < AP_PNUGIMBAL_NUM_AXES; axis++) {
+        before[axis] = gimbal().motor_target_deg(axis);
+        EXPECT_NEAR(0.0f, before[axis], 1e-6)
+            << "the C2-A hold commands 0.0, not the measured 4.0";
+    }
+
+    gimbal().set_gmov(true);
+    gimbal().c2b_establish();
+    EXPECT_TRUE(gimbal().ready_allowed());
+    for (uint8_t axis = 0; axis < AP_PNUGIMBAL_NUM_AXES; axis++) {
+        // THE REASON REVOCATION IS FREE: the approved C2-B target and the C2-A hold
+        // target are the same number, so RUN and C2B_READY transmit the same thing.
+        EXPECT_NEAR(gimbal().c2b_target_deg(axis), before[axis], 1e-6) << "axis " << int(axis);
+    }
+
+    // losing authorisation must cost the C2-B bookkeeping and NOTHING ELSE.  RUN commands
+    // the same stationary angle, so the drives see no change on the wire.
+    EXPECT_TRUE(gimbal().c2b_clear());
+    EXPECT_FALSE(gimbal().ready_allowed());
+    for (uint8_t axis = 0; axis < AP_PNUGIMBAL_NUM_AXES; axis++) {
+        EXPECT_NEAR(before[axis], gimbal().motor_target_deg(axis), 1e-6)
+            << "axis " << int(axis) << ": revocation must not move the target";
+    }
+    gimbal().set_gzro(false);
+    c2b_reset();
+}
+
+TEST(PNUGimbalC2B, S13_TheNewStatesAreAppendedAndNamed)
+{
+    // GIMB's St column logs the raw value and 0-8 are fixed by every log recorded on
+    // hardware, the seven P4 runs included.  These two may only ever be added at the end.
+    EXPECT_EQ(0, int(AP_PNUGimbal_Backend::State::INIT));
+    EXPECT_EQ(3, int(AP_PNUGimbal_Backend::State::RUN));
+    EXPECT_EQ(5, int(AP_PNUGimbal_Backend::State::FAULT));
+    EXPECT_EQ(6, int(AP_PNUGimbal_Backend::State::STANDBY));
+    EXPECT_EQ(7, int(AP_PNUGimbal_Backend::State::COMMISSION));
+    EXPECT_EQ(8, int(AP_PNUGimbal_Backend::State::HOLD));
+    EXPECT_EQ(9, int(AP_PNUGimbal_Backend::State::C2B_READY));
+    EXPECT_EQ(10, int(AP_PNUGimbal_Backend::State::C2B_MOVING));
+    EXPECT_STREQ("C2B_READY", AP_PNUGimbal_Backend::state_str(AP_PNUGimbal_Backend::State::C2B_READY));
+    EXPECT_STREQ("C2B_MOVING", AP_PNUGimbal_Backend::state_str(AP_PNUGimbal_Backend::State::C2B_MOVING));
+}
+
+TEST(PNUGimbalC2B, S14_ZeroSettingIsNoMorePermissiveInTheNewStates)
+{
+    // C2-B must not be a route to a second zero.  The existing lockout decides this, and
+    // the new states must simply not be on its allow list.
+    const char *reason = nullptr;
+    EXPECT_FALSE(TestBackend::zero_ok(AP_PNUGimbal_Backend::State::C2B_READY, false, reason));
+    EXPECT_FALSE(TestBackend::zero_ok(AP_PNUGimbal_Backend::State::C2B_MOVING, false, reason));
 }
 
 AP_GTEST_MAIN()

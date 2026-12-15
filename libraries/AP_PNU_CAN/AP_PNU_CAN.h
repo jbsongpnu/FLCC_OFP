@@ -206,6 +206,15 @@ public:
     // GIMBAL-001 stage C2-A : one diagnostic Zero Setting per axis before the hold opens
     uint8_t  get_gimbal_zero_diag(void) const { return uint8_t(_gimbal_zero_diag.get()); }
 
+    // GIMBAL-001 stage C2-B, structure only.  Returning 1 says the state machine may
+    // build its C2-B bookkeeping; it does NOT say movement is permitted, and stage 1
+    // accepts no movement request from any source.
+    uint8_t  get_gimbal_move(void) const { return uint8_t(_gimbal_move.get()); }
+
+    // The provisional C2-B envelope in degrees from the session-local zero.  NOT
+    // mechanical range protection - see the parameter description.
+    float    get_gimbal_move_env_deg(void) const { return _gimbal_move_env_deg.get(); }
+
     // ---- CAN interface health, for backends that must stop when the bus is not working -
     // How many times send_frame() has been refused by the interface, bus-wide.  Pairs with
     // get_last_tx_error(): that says WHY the most recent one failed, this says how many.
@@ -319,6 +328,8 @@ private:
     AP_Int8  _gimbal_commission;
     AP_Int8  _gimbal_run_probe;
     AP_Int8  _gimbal_zero_diag;
+    AP_Int8  _gimbal_move;
+    AP_Float _gimbal_move_env_deg;
 };
 
 namespace AP {
