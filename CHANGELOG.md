@@ -21,6 +21,85 @@ A feature exercised only in SITL is **not** hardware-verified. Entries say so ex
 
 ---
 
+## Docs, 2026-12-15 - P5 revised to a session-local reference, and the stop sweep withdrawn
+
+`PNU_OFP V5.1.31` unchanged. **Design proposal only. Nothing implemented, nothing authorised.**
+
+**Two withdrawals, the second more serious than the first.**
+
+**The precise mechanical centre is withdrawn.** The original P5 required five precision
+establishments per axis, reproduced at every boot, before anything else could start. It made offline
+software work wait on a measurement campaign, and reproducing an exact mechanical midpoint before
+every boot is not practical. **P5 now separates a session-local motor zero - established by the
+hardware-verified `GZRO` sequence, valid for one session, carrying no absolute meaning - from a
+calibrated mechanical zero, which stays with `GIMBAL-007`.** C2-B development and SITL need only the
+first.
+
+**The manual mechanical-stop sweep is withdrawn as incoherent.** The previous revision asked the
+operator to move each axis to both stops **by hand with the drives unpowered** and **read the
+reported position from the GCS**. **Those two things cannot both be true.** An unpowered drive does
+not answer on CAN, so there was no reading to take - and the clearance argument built on it, that a
+shared constant offset would cancel, is withdrawn with it.
+
+**The driver's founding assumption was already known to be wrong**: `GIMBAL-001` is titled *"the
+driver assumes the motors feed back autonomously"*. They do not; they answer commands.
+Source-confirmed, `send_probe()` in Pos-Vel mode sends position 0 and speed limit 0 **for the express
+purpose of eliciting feedback without commanding movement**. Hardware-observed in P4 and earlier:
+motor power alone did not produce continuous feedback, and a Pos-Vel command had to be transmitted
+first. **Operator-observed and NOT independently characterised**, recorded as recollection rather
+than protocol guarantee: DISABLE is understood to be EXIT MOTOR CONTROL MODE, after which feedback
+appeared to stop, and UART parameter access appeared to take the motor out of control state. **That
+last group is not treated as verified anywhere** - but it is already sufficient to reject a procedure
+assuming feedback from an unpowered or disabled motor.
+
+> **`ENABLE` with speed limit 0 is not a free shaft.** Pos-Vel(0,0) is an **energised state holding a
+> position**. P4 establishes that it holds still; it does not establish that the shaft is free,
+> back-driveable, or safe to move by hand. **There is no mode in which an axis is both freely movable
+> and reporting a usable position.**
+
+**Five concepts are separated**: nominal mechanical travel (Roll +/-30, Pitch +/-30, Yaw +/-20 deg -
+**design figures, not verified command limits**), actual physical clearance, calibrated mechanical
+centre, session-local motor zero, and relative command envelope. **Nominal travel describes the axis;
+clearance describes the pose** - an axis booting 25 deg off-centre has 5 deg on one side whatever the
+range says. **And physical stops are not mechanical range protection**: a stop halts the payload by
+being hit, while range protection stops the command getting there, and `enter_hold()`'s check is
+warning-only.
+
+**Clearance is now to be established without touching the stops.** Four candidate methods - design
+geometry, external observation, non-contact measurement, and a **test fixture at a known angle well
+inside the real stops**, which is the most promising because it converts an unknown measurement into
+a known constraint and removes the stops from the test entirely. **None is implemented or
+validated.** No contact by hand or under power, no precise endpoint location, no dependence on
+feedback in the disabled state, no reproducible absolute positioning, no automatic homing.
+
+> **If adequate clearance cannot be established, that powered test is not authorised - and that is an
+> acceptable outcome.** It does not block C2-B software design, implementation or SITL.
+
+The **+/-2 deg** envelope remains **a provisional design candidate only, not an approved hardware
+command limit**. Roll and Pitch may carry gravity torque from imperfect balance, so **their initial
+positions are not required to match between boots** - which is exactly why a reproducible centre is
+impractical. Yaw is approximately vertical and less affected, **which is not immunity** to cable
+forces, inertia, friction, installation inclination or cross-axis coupling. **All three axes stay in
+C2-B scope.**
+
+The hardware-verified C2-A initialisation is preserved unchanged and is the basis for the
+session-local architecture: communication verification, Pos-Vel(0,0), one explicit `SET_ZERO` per
+axis, fresh post-zero confirmation, **near-zero rather than exactly zero**, tolerance of later small
+offsets, **no positive speed limit before all three confirm**, the stationary HOLD phase, and the
+stationary movement watchdog. **`GZRO` stays default 0** and is not expanded into normal flight
+operation.
+
+> **A human observer and an emergency disconnect are not a substitute for a verified continuous
+> torque limit.** They bound how long a bad condition lasts, not the force applied during it, and
+> must never be listed as protection.
+
+Files: `Tools/pnu/test_procedures/P5_temporary_mechanical_center.md`, `CHANGELOG.md`.
+
+**Verification: Source review only**, for the `GZRO = 0` startup trace and the probe behaviour. **The
+proposal has not been executed**, no reference has been established, and no hardware was involved.
+
+---
+
 ## Docs, 2026-12-15 - P5 proposed: a temporary externally measured mechanical centre
 
 `PNU_OFP V5.1.31` unchanged. **Design proposal only. Nothing is implemented and nothing is
