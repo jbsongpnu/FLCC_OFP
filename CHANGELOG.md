@@ -21,6 +21,65 @@ A feature exercised only in SITL is **not** hardware-verified. Entries say so ex
 
 ---
 
+## Docs, 2026-12-15 - P5 proposed: a temporary externally measured mechanical centre
+
+`PNU_OFP V5.1.31` unchanged. **Design proposal only. Nothing is implemented and nothing is
+authorised.** No source, parameter, gain or version change.
+
+P4 proved the drives zero reliably from wherever the shaft happens to rest - 21 of 21 confirmations,
+including from starts displaced up to 12.68 deg - but **every one of those origins was arbitrary**.
+C2-B must command the shaft away from its origin, and without knowing where that origin sits relative
+to the mechanical stops, no commanded angle can be shown to be safe. **That is the whole blocker, and
+it does not require homing to solve** - only a known starting point. Automatic Pos-Vel homing stays
+deferred, since stop detection implies approaching stops under power, which this proposal forbids.
+
+`Tools/pnu/test_procedures/P5_temporary_mechanical_center.md` defines the centre as the midpoint of
+**measured usable travel**, per axis, with the method and instrument recorded, because a centre
+without a recorded method cannot be re-established. Roll and Pitch are gravity-referenced.
+**Yaw has no gravity reference** and needs a mechanical or optical datum; the proposal says that if
+one cannot be defended, that should be stated rather than invented, since an unreproducible Yaw
+centre is worse than an acknowledged gap - later work will trust it.
+
+**Repeatability is measured before the centre is used for anything**: five independent
+establishments per axis, full teardown each time, and the spread feeds the envelope.
+
+**The `GZRO` hazard is the critical control.** Left at 1, the next boot re-zeroes all three drives at
+whatever angle the payload has sagged to, **and nothing in the firmware reports that anything was
+lost**, because the zero sequence succeeds exactly as it always does. P5 makes clearing it to 0, and
+verifying that across a reboot, a required step, plus a one-boot cross-check before every C2-B
+session.
+
+**Five protections are separated, because conflating them is how an unprotected configuration comes
+to look protected**: stationary displacement abort **exists**; tracking-error monitoring **does
+not**; mechanical range protection **does not**; feedback freshness is **partial**; torque protection
+**does not exist** (`GIMBAL-006`). The first does not substitute for the second, since C2-A's abort
+assumes the command never changes, and **none of the first four substitutes for the fifth**, since a
+blocked shaft winding up effort without moving is invisible to every displacement-based check.
+
+**The proposed first envelope is +/-2 deg on each axis**, against nominal mechanical ranges of
+Roll +/-30, Pitch +/-30 and Yaw +/-20 deg. Those nominal figures are recorded as **mechanical
+capability and explicitly not approved command limits**. The envelope should be dominated by the
+centre's uncertainty rather than by what the hardware can reach: at +/-2 deg a centre error of
+several degrees still cannot reach a stop. The only time an axis moved 30 deg under this firmware it
+was unintended and ended at the stops.
+
+Nine prerequisites gate powered movement, of which three are not design work but the gate itself:
+tracking-error supervision implemented and SITL-verified, mechanical range protection implemented and
+SITL-verified, and **a resolution of `GIMBAL-006` - either a verified continuous torque limit, or an
+explicit documented decision to proceed without one.** That choice is deliberately left visible and
+to the operator, rather than being made by default when no answer arrives.
+
+> **This proposal authorises nothing.** P5 establishes a reference. Whether C2-B may then move under
+> power is a separate decision, and progress on design does not imply it. `GIMBAL-007` is **not
+> closed** by this work either: P5 gives C2-B a bench reference, not the vehicle an operational one.
+
+Files: `Tools/pnu/test_procedures/P5_temporary_mechanical_center.md` (new), `CHANGELOG.md`.
+
+**Verification: None, and none applies.** A design proposal. **It has not been executed**, no
+mechanical centre has been established, and no hardware was involved.
+
+---
+
 ## Docs, 2026-12-15 - a CubeMars inquiry, prepared and deliberately not sent
 
 `PNU_OFP V5.1.31` unchanged. **Documentation only.** Nothing has been sent to the vendor.
