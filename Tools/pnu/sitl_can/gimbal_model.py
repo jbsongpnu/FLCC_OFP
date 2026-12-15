@@ -129,15 +129,49 @@ class Axis(object):
         self.cmd = None             # last decoded command, for reporting
         self.cmd_count = 0
         self.fb_count = 0
+
+        # ---- GIMBAL-001 A19 : post-zero reporting bias.  OPT-IN, OFF BY DEFAULT. -----
+        # Exists so the GZRO confirmation window can be exercised in SITL.  set_zero()
+        # otherwise makes the reported angle exactly 0 on the very next frame, which means
+        # the window never has to wait and the out-of-tolerance branches never run.
+        #
+        # THE BIAS IS APPLIED ON THE WIRE ONLY, in reported_tx_rad(), never in
+        # reported_rad().  The control loop keeps reading the true value, so turning this
+        # on does not make the simulated shaft chase the bias - it simulates a drive that
+        # REPORTS something other than where it is, not one that moves.
+        #
+        # With all three left at their defaults reported_tx_rad() == reported_rad() and
+        # nothing anywhere behaves differently.
+        self.zero_bias_rad = 0.0        # reported extra, for the first N frames after zero
+        self.zero_bias_frames = 0       # N.  0 disables the first-phase bias entirely
+        self.post_zero_bias_rad = 0.0   # reported extra, from frame N onwards
+        self._zero_fb_mark = None       # fb_count when set_zero() ran; None = never zeroed
         self.at_stop = None         # 'low', 'high' or None
 
     # ---- reporting ----------------------------------------------------------------
     def reported_rad(self):
         return self.pos_rad - self.zero_rad
 
+    def reported_tx_rad(self):
+        '''What goes on the wire: reported_rad() plus the opt-in post-zero bias.
+
+        Frames are counted from the set_zero() that armed the schedule.  feedback()
+        increments fb_count before reading this, so the FIRST frame after a zero sees
+        since == 1 - the bias therefore covers frames 1..zero_bias_frames inclusive.
+        '''
+        base = self.reported_rad()
+        if self._zero_fb_mark is None:
+            return base
+        since = self.fb_count - self._zero_fb_mark
+        if since <= self.zero_bias_frames:
+            return base + self.zero_bias_rad
+        return base + self.post_zero_bias_rad
+
     def set_zero(self):
         '''sec 3 : set current position to zero.  Persistence is unspecified (sec 9.7).'''
         self.zero_rad = self.pos_rad
+        # arms the opt-in bias schedule above; harmless when it is left at its defaults
+        self._zero_fb_mark = self.fb_count
 
     def set_status(self, status):
         self.status = status
@@ -277,7 +311,7 @@ class Axis(object):
     # ---- the wire -----------------------------------------------------------------
     def feedback(self):
         self.fb_count += 1
-        return icd.build_feedback(self.motor_id, self.status, self.reported_rad(),
+        return icd.build_feedback(self.motor_id, self.status, self.reported_tx_rad(),
                                   self.vel_rads, self.torque_nm,
                                   self.driver_temp_c, self.motor_temp_c, self.limits)
 

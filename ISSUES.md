@@ -3917,6 +3917,108 @@ The log proves it rather than merely suggesting it: the message `C2 zero roll se
 acceptance. **Both 2026-12-15 runs therefore executed code that no commit contains.** See the status
 row: a clean baseline commit is the first thing that should happen next.
 
+#### A19. GZRO test coverage, and why most of it belongs in SITL, 2026-12-15
+
+**A19.1 A harness limit decides the split, not a preference.**
+
+`zero_diag_run()`, `zero_diag_watch()` and `zero_diag_send()` call `GCS_SEND_TEXT` on **every
+branch**. `GCS::_singleton` is `nullptr` in a gtest binary, so calling any of them **segfaults** - the
+limit is recorded at the top of `test_pnugimbal_backend.cpp` and predates this feature. They are also
+`private`, so derivation does not reach them either.
+
+> **This is a testability observation, not a defect, and nothing was changed to work around it.** The
+> implementation that passed on hardware is committed at `4610d97110` and was not refactored. Making
+> the sequence unit-testable would mean extracting pure decision helpers from it - a change to
+> hardware-tested code, which needs approval first.
+
+**A19.2 What the existing suite already proved, so no new test was written.**
+
+Three of the properties worth having were **already covered before this feature existed**, and those
+tests continuing to pass is the evidence that `GZRO` did not disturb them:
+
+| Property | Covered by |
+|---|---|
+| **No speed limit can open before every axis confirms** - because the zero phase runs in ALIGN and ALIGN cannot command motion | `MotionIsAllowedInHoldAndInNoNewStateBesides`, which checks `allow_motion()` across all nine states |
+| **No motion command after an abort** - FAULT transmits only what is pending, then nothing | the same test, plus `allow_transmit()` |
+| **The production zero lockout is untouched** - `zero_allowed()` still refuses everywhere, commissioning FAULT included | the pre-existing `zero_allowed()` tests, which `zero_diag_send()` bypasses from one call site rather than relaxing |
+
+**A19.3 What was added. Two tests, in `PNUGimbalGzro`.**
+
+| Test | What it establishes |
+|---|---|
+| `Z1_DefaultsAreOff` | `GZRO`, `GRUN` and `GCMI` all default to 0, so a production build cannot wander into C2-A |
+| `Z5_HoldSeedsFromFeedbackWhenGzroOff` | **`GZRO = 0` preserves the previous behaviour**: the hold still seeds its target from the measured angle, and the 0.0 rad target is reachable only through the zero path |
+
+**A19.4 Regression results, 2026-12-15.**
+
+| Suite | Result |
+|---|---|
+| `test_pnugimbal_backend` | **59 passed** (57 before, +2) |
+| `test_fake_gimbal.py` after the A19.7 enhancement | **38 passed** (32 before, +6) |
+| `test_pnugimbal_cubemars` | **10 passed** |
+| `test_pnusar_benchdebug` / `_nav` / `_tx` | **2 / 12 / 14 passed** |
+| `test_pmu_model.py`, `test_fake_pmu.py`, `test_fake_sar.py`, `test_mav_tap.py` | **17 / 47 / 29 / 15 passed** |
+| CubeOrangePlus build | passes, 211408 bytes flash free |
+
+**237 tests, all passing. No regression.**
+
+**A19.5 The SITL cases. EXECUTED 2026-12-15.**
+
+`vcan0` was created by the operator; `fake_gimbal.py` gained an **opt-in** post-zero reporting bias
+(A19.7) so the confirmation window could be exercised. Firmware under test is the baseline commit
+`4610d97110`, **unmodified**. Evidence is GCS statustext, the `GHLD` DataFlash records, and a
+frame-level capture of `vcan0`.
+
+| # | Case | Result | Observed |
+|---|---|---|---|
+| S1 | `GZRO = 0` leaves the shipped path unchanged | **PASS** | **0** zero universals on the bus; `ALIGN -> HOLD (seeded from fresh measurement)` |
+| S2 | `GZRO = 1, GRUN = 0` refuses the backend | **PASS** | `PNU_GZRO needs PNU_GRUN = 1` |
+| S3 | No zeroing while armed | **NOT RUN** | C2-A reports unhealthy all session, so arming needs `ARMING_SKIPCHK` and a motor setup the gimbal harness does not build. Code-reviewed only: the check is at the `zero_diag_send()` call |
+| S4 | **No positive speed limit before all three confirm** | **PASS** | last `SET_ZERO` t=3.8750, first non-zero `v_des` t=3.9091. **All 17 Pos-Vel frames before the last zero carried `v_des = 0.0` exactly** |
+| S5 | Baseline taken after transmission acceptance | **PASS** | `zero roll sent, base f132` then `post -0.001 deg f133` - confirmation came from a strictly later frame |
+| S6 | **A first out-of-tolerance sample is not an immediate failure** | **PASS** | first post-zero sample **`0.999 deg`**, outside the 0.5 deg tolerance. **No abort** |
+| S7 | The window accepts a later valid sample | **PASS** | same run: `confirmed -0.001 deg`, then `all 3 axes zero-confirmed`, `ALIGN -> HOLD`. **Before the correction this run would have faulted at the first sample** |
+| S8 | Confirmation timeout produces FAULT | **PASS** | held at `0.999 deg` throughout; `zero roll FAILED at 0.999 deg`, `ALIGN -> FAULT (zero confirmation timeout)`. **HOLD was never entered, so no speed limit ever opened** |
+| S9 | A confirmed axis tolerates a small later offset | **PASS** | confirmed at `-0.001`, then a persistent `+0.19 deg`. No abort, no re-zero, no FAULT across three RUN windows |
+| S10 | Movement abort active in HOLD **and** in RUN | **PASS, both** | RUN: `C2 roll moved 4.92 deg, aborting`, `RUN -> FAULT`. HOLD: `C2 pitch moved 3.98 deg, aborting`, `HOLD -> FAULT` |
+| S11 | The movement reference is not reset at window boundaries | **PASS** | S9's `GHLD.MxD` for Roll reads **0.1983 in the HOLD window and in all three RUN windows**. A re-seeded reference would have dropped it to about 0 |
+| S12 | A pending zero is dropped by an all-axis disable | **NOT RUN** | the queue-to-transmit window is about one 10 ms tick and SITL offers no hook to force a fault inside it. **Weak supporting evidence only**: no `SET_ZERO` follows a `DISABLE` in any run, including S8 and S10 |
+| S13 | No automatic retry within one boot | **PASS** | exactly **one** `SET_ZERO` per axis id across the whole capture: `0x101`, `0x102`, `0x103` - one each |
+| S14 | HOLD target is 0.0 rad, HOLD -> RUN has no discontinuity | **PASS** | `p_des` was **exactly 0.000000000 on all 6077 Pos-Vel frames**, min equal to max, across the transition |
+| S15 | Mount commands refused for the whole session | **PASS** | `C2 bench mode, roll target refused` at tick 1 and still at tick 1501 |
+| S16 | C1 and `GRUN = 0` paths unaffected | **PASS** | C1 commissioning runs normally, **0** zero universals sent |
+
+**14 PASS, 0 FAIL, 2 NOT RUN.** Neither NOT RUN is a firmware limitation: S3 needs an arming setup
+this harness does not build, S12 needs a hook into a 10 ms window.
+
+> **S6, S7 and S8 are the ones that matter most**, because they are regression tests for the
+> confirmation-window correction made on 2026-12-14 before the hardware run. In the pre-correction
+> code S6's `0.999 deg` first sample would have aborted the session immediately. **No defect was
+> found in the production code, and none of it was changed.**
+
+**A19.7 The fake-gimbal enhancement. OPT-IN, DEFAULT OFF.**
+
+`set_zero()` makes the reported angle exactly 0 on the very next frame, so the window never had to
+wait and the out-of-tolerance branches were unreachable. `GimbalAxis` gained three knobs - `--zero-
+bias-deg`, `--zero-bias-frames`, `--post-zero-bias-deg` - applied in a **new** `reported_tx_rad()`.
+
+> **The bias is applied on the wire only, never in `reported_rad()`.** The control loop keeps reading
+> the true angle, so switching it on simulates a drive that **reports** something other than where it
+> is - not one that moves. Biasing the control reference instead would have made the simulated shaft
+> chase the bias, and the test would have been measuring the fake rather than the firmware.
+
+With all three at their defaults `reported_tx_rad() == reported_rad()` and nothing behaves
+differently - the 32 pre-existing `test_fake_gimbal.py` tests pass untouched, and **6 new ones** check
+exactly that, plus each of the four required behaviours.
+
+**A19.6 Three distinctions the SITL cases must not blur.**
+
+**Software queue acceptance** (`queue_zero()` sets a pending bit), **CAN transmission** (the axis
+pending bit clears only after `send_frame()` takes the frame), and **motor execution** (the drive acts
+on it, which nothing on the FC can observe directly) are three different events. The implementation
+already treats the second as the baseline and refuses to treat it as the third - that is why
+confirmation is a window. **A SITL case that asserts on the wrong one of the three proves nothing.**
+
 ## GIMBAL-002 - homing must be redesigned for Pos-Vel, and its values are unmeasured
 
 | | |
@@ -6658,6 +6760,57 @@ it on the bench**, where a disconnected transceiver, a bus-off condition or a co
 1 Mbit/s wire produces `TxF` and a negative `TxErr` naturally. Both attempts did confirm one
 thing: `TxErr` held its sentinel of 1 throughout, which is what distinguishes "no SAR frame has
 ever been refused" from the legitimate `0` meaning "TX queue full".
+
+## GIMBAL-010 - there is no operator-accessible normal shutdown from a healthy RUN
+
+| | |
+|---|---|
+| **Status** | OPEN, **found by source review 2026-12-15**, GIMBAL-001 P4. **No firmware change is proposed here.** Registered because a C2-A bench session currently ends by cutting power, and because the DISABLE evidence collected so far all comes from the fault path |
+| **Component** | `AP_PNUGimbal_Backend::set_state()` FAULT/MAINTENANCE branch - the only place in the driver that disables; `request_clear_errors()`; `CAN_Dn_PNU_MAINT` |
+| **Versions** | present for the whole life of the driver. Not a regression |
+| **Related** | `GIMBAL-007` (the origin is lost on any disable), `GIMBAL-008` (FAULT cannot be cleared), `GIMBAL-001` (C2-A, where it was noticed) |
+
+### What the source actually offers
+
+`set_state(FAULT)` and `set_state(MAINTENANCE)` are the **only** paths that disable the motors; the
+comment at that branch says so explicitly. Of the two:
+
+- **FAULT** is reached by a failure - a lost axis, a bad status, an arming, a movement abort. It is
+  not something an operator asks for, and `request_clear_errors()` goes the other way, back towards
+  INIT.
+- **MAINTENANCE** is reached only by setting `CAN_Dn_PNU_MAINT` **and rebooting**, and exists so a PC
+  can have the UART. It is not a way to stop a running mount.
+
+**So there is no command, parameter or MAVLink action that takes a healthy RUN to a clean stop.** In
+practice a session ends by removing motor power.
+
+### Three things that must not be conflated
+
+| | What it is | What it would have to guarantee |
+|---|---|---|
+| **Normal operational shutdown** | an intentional, operator-initiated end to a session from a healthy RUN | the payload is brought somewhere safe, or known to be supported, **before** torque is removed. Nothing like this exists today |
+| **FAULT-triggered emergency disable** | the existing path. Something has already gone wrong | stop driving immediately. It is correct for its purpose and **must not be softened** to serve as a shutdown |
+| **Torque removal and gravity** | what physically happens at the instant of either | **nothing.** `AP_PNUGimbal_Backend.cpp:1282` already records it: *"THE DISABLE REMOVES HOLDING TORQUE... an axis carrying a payload will move under gravity"* |
+
+> **The third is why the first is not simply the second with a nicer name.** An emergency disable
+> accepts gravity-driven movement because the alternative is worse. A normal shutdown has no such
+> excuse: it happens when nothing is wrong, at a moment the operator chose, and dropping a payload
+> then would be a defect rather than a trade-off. **A shutdown that is just "call the fault path on
+> purpose" would therefore be a regression disguised as a feature.**
+
+### What this costs today
+
+**The all-axis DISABLE has only ever been verified through the fault path** - on hardware in the
+aborted 2026-12-15 13:33 run, and in SITL in the GIMBAL-001 A19 cases that end in FAULT. The
+successful 2026-12-15 16:59 run **ends while still in RUN**, so nothing in the record shows this
+firmware stopping cleanly on request. That gap is noted in A18.5 and is not closed by anything here.
+
+### Not proposed, and deliberately
+
+No mechanism is designed in this entry. Doing it properly needs decisions that are not the driver's
+to make: whether a shutdown must first move the payload (which is C2-B work and therefore gated on
+`GIMBAL-007`), whether it must refuse while a payload is unsupported, and what it does about the
+origin, which `GIMBAL-007` says is lost at every disable regardless. **Those decisions come first.**
 
 ## GIMBAL-003 - yaw looked broken on the first bench log and is not
 

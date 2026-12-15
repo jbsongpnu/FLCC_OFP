@@ -76,7 +76,8 @@ class FakeGimbal(object):
                  travel_deg=DEFAULT_TRAVEL_DEG, limits=None,
                  stop_stiffness=DEFAULT_STOP_STIFFNESS,
                  stall_torque_nm=DEFAULT_STALL_TORQUE_NM, frozen=False,
-                 fb_mode='per-command', fb_rate=0.0, verbose=False):
+                 fb_mode='per-command', fb_rate=0.0, verbose=False,
+                 zero_bias_deg=0.0, zero_bias_frames=0, post_zero_bias_deg=0.0):
         self.interface = interface
         self.verbose = verbose
         self.silent = False
@@ -92,6 +93,13 @@ class FakeGimbal(object):
                                  stall_torque_nm)
         if frozen:
             self.model.freeze(True)
+
+        # GIMBAL-001 A19 : the opt-in post-zero reporting bias, for the GZRO confirmation
+        # window.  All three default to a no-op; see GimbalAxis.reported_tx_rad().
+        for axis in self.model.axes:
+            axis.zero_bias_rad = math.radians(zero_bias_deg)
+            axis.zero_bias_frames = zero_bias_frames
+            axis.post_zero_bias_rad = math.radians(post_zero_bias_deg)
 
         self.fb_mode = fb_mode
         self.fb_rate = fb_rate
@@ -566,6 +574,17 @@ def main():
     parser.add_argument('--stall-torque', type=float, default=DEFAULT_STALL_TORQUE_NM,
                         help='Nm a non-MIT axis reports on a stop; a TEST KNOB, not TMAX '
                              'and not the drive output limit - see GIMBAL-006')
+    # GIMBAL-001 A19 : GZRO confirmation-window simulation.  Opt-in; every default here
+    # is a no-op and the fake behaves exactly as it did before.
+    parser.add_argument('--zero-bias-deg', type=float, default=0.0,
+                        help='report this much extra for the first --zero-bias-frames '
+                             'feedback frames after a set-zero (GZRO cases S6-S8)')
+    parser.add_argument('--zero-bias-frames', type=int, default=0,
+                        help='how many post-zero frames carry --zero-bias-deg. 0 disables')
+    parser.add_argument('--post-zero-bias-deg', type=float, default=0.0,
+                        help='report this much extra from frame --zero-bias-frames+1 '
+                             'onwards, simulating an offset that develops after '
+                             'confirmation (GZRO case S9)')
     parser.add_argument('--freeze', action='store_true',
                         help='start with every axis in scripted mode, kinematics off')
     parser.add_argument('--fb-mode', default='per-command',
@@ -589,7 +608,10 @@ def main():
                         motor_ids=motor_ids, travel_deg=args.travel, limits=limits,
                         stop_stiffness=args.stop_stiffness,
                         stall_torque_nm=args.stall_torque, frozen=args.freeze,
-                        fb_mode=args.fb_mode, fb_rate=args.fb_rate, verbose=args.verbose)
+                        fb_mode=args.fb_mode, fb_rate=args.fb_rate, verbose=args.verbose,
+                        zero_bias_deg=args.zero_bias_deg,
+                        zero_bias_frames=args.zero_bias_frames,
+                        post_zero_bias_deg=args.post_zero_bias_deg)
 
     signal.signal(signal.SIGUSR1, lambda *_: gimbal.set_silent(not gimbal.silent))
     signal.signal(signal.SIGTERM, lambda *_: setattr(gimbal, 'running', False))

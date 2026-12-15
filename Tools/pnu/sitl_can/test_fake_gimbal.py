@@ -585,3 +585,90 @@ if __name__ == '__main__':
             print('FAIL  %s  %s' % (name, err))
     print('%s' % ('all passed' if failures == 0 else '%u FAILED' % failures))
     sys.exit(1 if failures else 0)
+
+
+# ---------------------------------------------------------------------------
+# GIMBAL-001 A19 : the opt-in post-zero reporting bias, for the GZRO confirmation
+# window.  The point of every test here is that the DEFAULT is a no-op - the bias
+# exists to make SITL cases S6-S9 reachable and must not change anything else.
+
+def _near(got, want, tol=1e-6):
+    return abs(got - want) < tol
+
+
+def _axis_at(deg):
+    axis = GimbalModel().axes[0]
+    axis.pos_rad = math.radians(deg)
+    return axis
+
+
+def test_post_zero_bias_defaults_to_nothing():
+    axis = _axis_at(5.0)
+    assert _near(axis.reported_tx_rad(), axis.reported_rad())
+    axis.set_zero()
+    for _ in range(5):
+        axis.fb_count += 1
+        assert _near(axis.reported_tx_rad(), axis.reported_rad())
+        assert _near(axis.reported_tx_rad(), 0.0)
+
+
+def test_bias_covers_the_first_n_frames_then_stops():
+    # S6 and S7: the first samples are outside a 0.5 deg tolerance, a later one is inside
+    axis = _axis_at(5.0)
+    axis.zero_bias_rad = math.radians(1.0)
+    axis.zero_bias_frames = 3
+    axis.set_zero()
+    seen = []
+    for _ in range(6):
+        axis.fb_count += 1
+        seen.append(math.degrees(axis.reported_tx_rad()))
+    assert all(_near(v, 1.0, 1e-4) for v in seen[:3]), seen
+    assert all(_near(v, 0.0, 1e-4) for v in seen[3:]), seen
+
+
+def test_bias_can_persist_past_any_window():
+    # S8: never comes inside tolerance, so the confirmation window must time out
+    axis = _axis_at(-2.0)
+    axis.zero_bias_rad = math.radians(1.0)
+    axis.zero_bias_frames = 100000
+    axis.set_zero()
+    for _ in range(300):
+        axis.fb_count += 1
+    assert _near(math.degrees(axis.reported_tx_rad()), 1.0, 1e-4)
+
+
+def test_offset_can_appear_after_confirmation():
+    # S9: confirms at zero, then develops a small offset that must NOT revoke the latch
+    axis = _axis_at(5.0)
+    axis.zero_bias_frames = 2
+    axis.zero_bias_rad = 0.0
+    axis.post_zero_bias_rad = math.radians(0.2)
+    axis.set_zero()
+    seen = []
+    for _ in range(4):
+        axis.fb_count += 1
+        seen.append(math.degrees(axis.reported_tx_rad()))
+    assert all(_near(v, 0.0, 1e-4) for v in seen[:2]), seen
+    assert all(_near(v, 0.2, 1e-4) for v in seen[2:]), seen
+
+
+def test_bias_never_reaches_the_control_loop():
+    # the bias is a REPORTING fault, not a movement one: reported_rad() drives the
+    # position loop and must stay true, or turning the bias on would make the simulated
+    # shaft chase it and the test would be measuring the fake instead of the firmware
+    axis = _axis_at(5.0)
+    axis.zero_bias_rad = math.radians(1.0)
+    axis.zero_bias_frames = 10
+    axis.set_zero()
+    axis.fb_count += 1
+    assert _near(math.degrees(axis.reported_rad()), 0.0, 1e-4)
+    assert _near(math.degrees(axis.reported_tx_rad()), 1.0, 1e-4)
+
+
+def test_unzeroed_axis_is_never_biased():
+    axis = _axis_at(5.0)
+    axis.zero_bias_rad = math.radians(1.0)
+    axis.zero_bias_frames = 10
+    for _ in range(5):
+        axis.fb_count += 1
+        assert _near(axis.reported_tx_rad(), axis.reported_rad())

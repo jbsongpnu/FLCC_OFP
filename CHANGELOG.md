@@ -21,6 +21,70 @@ A feature exercised only in SITL is **not** hardware-verified. Entries say so ex
 
 ---
 
+## Tools, 2026-12-15 - GZRO validated in SITL, 14 of 16 cases, and the test infrastructure for it
+
+`PNU_OFP V5.1.31` unchanged. **No production code was changed.** The firmware under test is the
+baseline commit `4610d97110` exactly as committed; the CubeOrangePlus build is byte-size identical to
+the one it produced, 1754664 B used and 211408 B free.
+
+**GZRO SITL validation: 14 PASS, 0 FAIL, 2 NOT RUN.** Cases are listed in `ISSUES.md` A19.5. Evidence
+is GCS statustext, `GHLD` DataFlash records, and a frame-level capture of `vcan0`.
+
+The three that matter most are **regression tests for the confirmation-window correction** made on
+2026-12-14 before the hardware run. With the fake reporting `0.999 deg` on the first post-zero frame -
+outside the 0.5 deg tolerance - the run **did not abort**, kept sampling, and confirmed later at
+`-0.001 deg`. In the pre-correction code that first sample would have faulted the session. Held out
+of tolerance indefinitely it times out instead: `ALIGN -> FAULT (zero confirmation timeout)`, with
+HOLD never entered and no speed limit ever opened.
+
+Three results came from the frame capture rather than from statustext. **All 17 Pos-Vel frames before
+the last `SET_ZERO` carried `v_des = 0.0` exactly**, with the first non-zero speed 34 ms after it.
+**`p_des` was exactly 0.000000000 on all 6077 Pos-Vel frames**, min equal to max, across HOLD -> RUN.
+And **exactly one `SET_ZERO` went to each axis id** for the whole boot.
+
+The movement abort fired correctly in **both** phases - `RUN -> FAULT` at 4.92 deg and `HOLD -> FAULT`
+at 3.98 deg - and `GHLD.MxD` held at 0.1983 across the HOLD window and all three RUN windows under a
+persistent offset, which is what shows the deviation reference is not re-seeded at window boundaries.
+
+**Two cases were not run, neither for a firmware reason.** Zeroing while armed needs an arming setup
+this harness does not build, since C2-A reports unhealthy all session. The `PENDING_ZERO`-cleared-on-
+disable correction needs a hook into the roughly 10 ms window between queueing and transmission, which
+SITL does not offer; the only supporting evidence is that no `SET_ZERO` follows a `DISABLE` in any run.
+
+**Fake-gimbal enhancement, opt-in and default off.** `set_zero()` made the reported angle exactly 0 on
+the next frame, so the confirmation window never had to wait. Three new knobs feed a **new**
+`reported_tx_rad()`. **The bias is applied on the wire only, never in `reported_rad()`** - the control
+loop keeps reading the true angle, so it simulates a drive that misreports rather than one that moves.
+At their defaults the two functions are identical and the 32 pre-existing tests pass untouched.
+
+**`GIMBAL-010` registered**: there is no operator-accessible normal shutdown from a healthy RUN.
+`set_state(FAULT|MAINTENANCE)` is the only path that disables, FAULT is reached by failure rather than
+by request, and MAINTENANCE needs a parameter and a reboot. **No mechanism is proposed** - the entry
+records the distinction between a normal shutdown, an emergency disable, and the gravity-driven
+movement that follows either.
+
+**Two unit tests added earlier in the day** in a new `PNUGimbalGzro` suite: the three parameters
+default to 0, and `GZRO = 0` still seeds the hold from the measured angle. Three further properties
+needed no new test - `allow_motion()` excluding ALIGN, `allow_transmit()` in FAULT, and the
+`zero_allowed()` lockout were **already covered before this feature existed**.
+
+Files: `libraries/AP_PNUGimbal/tests/test_pnugimbal_backend.cpp`,
+`Tools/pnu/sitl_can/gimbal_model.py`, `Tools/pnu/sitl_can/fake_gimbal.py`,
+`Tools/pnu/sitl_can/test_fake_gimbal.py`, `Tools/pnu/sitl_can/run_all3.sh`,
+`ISSUES.md` (**A19** rewritten, **GIMBAL-010** added), `CHANGELOG.md`.
+
+**Verification: SITL and Unit test.** 237 tests pass with no regression - 97 C++ across five binaries
+and 146 Python across five suites, `test_fake_gimbal.py` up from 32 to 38. flake8 clean.
+CubeOrangePlus builds.
+
+**Not verified:** the two NOT RUN cases above. SITL is not hardware: the fake gimbal's timing,
+compliance and stall behaviour are a model, and a green run says the firmware is self-consistent, not
+that the drives behave this way. Nothing here revisits what hardware already established in A18, and
+nothing here is a hardware result.
+
+---
+
+
 ## Tools, 2026-12-15 - the successful motor gain set recorded so it can be reproduced
 
 `PNU_OFP V5.1.31` unchanged. **Documentation only** - no source, parameter or motor change, and

@@ -75,6 +75,12 @@ public:
         _axis[axis].feedback.status = status;
     }
 
+    // GIMBAL-001 stage C2-A, CAN_Dn_PNU_GZRO.  ONLY THE REACHABLE SURFACE IS HERE.
+    // zero_diag_run(), zero_diag_watch() and zero_diag_send() are private AND report to
+    // the GCS on every branch, so neither derivation nor the harness limit at the top of
+    // this file lets them run - see the GZRO coverage note below.
+    const AP_PNU_CAN &frontend(void) const { return _frontend; }
+    void set_gzro(bool on) { _zero_diag_enabled = on; }
     bool offset_valid(uint8_t axis) const { return _mid_offset_valid[axis]; }
     float offset_deg(uint8_t axis) const { return degrees(_mid_offset_rad[axis]); }
     float motor_target_deg(uint8_t axis) const { return degrees(_axis[axis].target.position_rad); }
@@ -1273,3 +1279,70 @@ TEST(PNUGimbalC2A, TheSummaryAndTheLogRowAgreeOnTheSameWindow)
 }
 
 #endif  // AP_PNUGIMBAL_ENABLED
+
+// ---------------------------------------------------------------------------
+// GIMBAL-001 stage C2-A diagnostic Zero Setting, CAN_Dn_PNU_GZRO.
+//
+// WHAT IS AND IS NOT COVERED HERE, so the gap is visible rather than assumed.  The
+// sequence itself - request, transmit acceptance, the post-acceptance baseline, the
+// confirmation window, the latch and the movement abort - lives in zero_diag_run() and
+// zero_diag_watch(), which GCS_SEND_TEXT on every branch.  GCS::_singleton is nullptr in
+// this binary, so calling either one SEGFAULTS, for the reason recorded at the top of this
+// file.  Those cases are covered in SITL, where a GCS exists, and the division is recorded
+// in ISSUES.md A19.
+//
+// What IS reachable is the part that decides whether the sequence can run at all, and the
+// part that decides what the hold commands once it has - which between them carry the two
+// safety properties: nothing moves before every axis has confirmed, and the production
+// zero lockout is untouched by any of it.
+
+// GZRO and GRUN are both opt-in, and C2-A is not something a production build can wander
+// into.  Defaults come from AP_Param::setup_object_defaults() on the one frontend.
+TEST(PNUGimbalGzro, Z1_DefaultsAreOff)
+{
+    EXPECT_EQ(0U, unsigned(gimbal().frontend().get_gimbal_zero_diag()))
+        << "CAN_Dn_PNU_GZRO must default to 0";
+    EXPECT_EQ(0U, unsigned(gimbal().frontend().get_gimbal_run_probe()))
+        << "CAN_Dn_PNU_GRUN must default to 0";
+    EXPECT_EQ(0U, unsigned(gimbal().frontend().get_gimbal_commission()))
+        << "CAN_Dn_PNU_GCMI must default to 0";
+}
+
+// The two state gates need no new test either.  allow_motion() excluding ALIGN is THE
+// safety property the whole sequence rests on - no positive speed limit can leave the FC
+// while any axis is still unconfirmed, because the zero phase runs in a state that cannot
+// command motion at all - and allow_transmit() returning any_pending() in FAULT is what
+// stops a motion command following an abort.  Both are already covered, across every
+// state, by MotionIsAllowedInHoldAndInNoNewStateBesides above.  GZRO changes neither, and
+// those tests continuing to pass is the evidence.
+
+// The production lockout needs no new test: zero_allowed() is unchanged by this feature
+// and is already covered above - zero_diag_send() bypasses it from one call site rather
+// than relaxing it, so those tests continuing to pass IS the evidence that it still
+// refuses everywhere it refused before, the commissioning FAULT included.
+
+// GZRO = 0 PRESERVES THE PREVIOUS BEHAVIOUR.  With the diagnostic off, the hold still seeds
+// its target from the measured angle, which is what shipped and what every earlier test and
+// SITL run exercised.  The 0.0 rad target is reachable only through the zero path.
+TEST(PNUGimbalGzro, Z5_HoldSeedsFromFeedbackWhenGzroOff)
+{
+    TestBackend &b = gimbal();
+    b.set_gzro(false);
+    b.set_feedback(0, 7.5f);
+    b.set_feedback(1, -3.25f);
+    b.set_feedback(2, 11.0f);
+
+    b.seed_hold();
+
+    EXPECT_NEAR(7.5f, b.motor_target_deg(0), 1e-3)
+        << "with GZRO off the hold must command the measured angle, as before";
+    EXPECT_NEAR(-3.25f, b.motor_target_deg(1), 1e-3);
+    EXPECT_NEAR(11.0f, b.motor_target_deg(2), 1e-3);
+
+    // and the hold opens the command on every axis, which is what lets the speed limit out
+    for (uint8_t axis = 0; axis < AP_PNUGIMBAL_NUM_AXES; axis++) {
+        EXPECT_TRUE(b.target_is_valid(axis));
+        EXPECT_NEAR(0.0f, b.motor_target_vel_degs(axis), 1e-6)
+            << "Pos-Vel takes its speed from PVEL; this field must stay zero";
+    }
+}

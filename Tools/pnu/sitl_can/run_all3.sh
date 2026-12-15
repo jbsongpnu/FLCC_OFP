@@ -40,6 +40,7 @@ WIPE=1
 DURATION=0
 SCENARIO=
 EXTRA_PARAM=
+GIMBAL_EXTRA=
 PMU_MAVLINK=tcp:127.0.0.1:5763
 PMU_ECU=0
 PMU_VERSTS=1
@@ -76,6 +77,9 @@ Starts the three fakes on one vcan0, then SITL, then holds until Ctrl-C.
   --scenario FILE   run FILE after boot, then tear down.  It is given four arguments:
                     <mavlink url> <gimbal fifo> <sar fifo> <pmu fifo>
   --param FILE      extra parameter file, appended after the generated one
+  --gimbal-extra A  extra arguments passed straight to fake_gimbal.py, as one string.
+                    GIMBAL-001 A19 uses it for the GZRO confirmation-window options:
+                    --gimbal-extra "--zero-bias-deg 1.0 --zero-bias-frames 3"
   --pmu-mavlink U   where the fake PMU watches for takeoff (default SERIAL2, or "none")
   --pmu-ecu         run the fake PMU as an ECU V2.0 device instead of a legacy PMU
   --pmu-no-versts   the fake PMU answers every status RTR except VERSTS
@@ -122,6 +126,7 @@ while [ $# -gt 0 ]; do
         --no-wipe)      WIPE=0; shift ;;
         --duration)     DURATION=$2; shift 2 ;;
         --scenario)     SCENARIO=$2; shift 2 ;;
+        --gimbal-extra) GIMBAL_EXTRA=$2; shift 2 ;;
         --param)        EXTRA_PARAM=$2; shift 2 ;;
         --pmu-mavlink)  PMU_MAVLINK=$2; shift 2 ;;
         --pmu-ecu)      PMU_ECU=1; shift ;;
@@ -287,7 +292,7 @@ echo "--- starting the fakes on $IFACE ---"
 GIMBAL_IDS=
 if [ -n "$MOTOR_IDS" ]; then GIMBAL_IDS="--motor-ids $MOTOR_IDS"; fi
 "$TOOLS/fake_gimbal.py" --interface "$IFACE" --mode "$GIMBAL_MODE" \
-    --fb-mode "$FB_MODE" --fb-rate "$FB_RATE" $GIMBAL_IDS \
+    --fb-mode "$FB_MODE" --fb-rate "$FB_RATE" $GIMBAL_IDS $GIMBAL_EXTRA \
     $VFLAG < "$OUT/gimbal.fifo" 2>&1 | stamp > "$OUT/gimbal.log" &
 "$TOOLS/fake_sar.py" --interface "$IFACE" --counter 777000 \
     $VFLAG < "$OUT/sar.fifo" 2>&1 | stamp > "$OUT/sar.log" &
