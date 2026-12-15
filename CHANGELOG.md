@@ -21,6 +21,37 @@ A feature exercised only in SITL is **not** hardware-verified. Entries say so ex
 
 ---
 
+## Tools, 2026-12-15 - the successful motor gain set recorded so it can be reproduced
+
+`PNU_OFP V5.1.31` unchanged. **Documentation only** - no source, parameter or motor change, and
+nothing was written to any drive.
+
+The three CubeMars GL60 II drives hold the gain set under which C2-A stationary holding passed **only
+in their own non-volatile memory**. The FC cannot read it back and no DataFlash log records it, so a
+drive reset, a swap or a drive-side firmware update would erase the one configuration known to hold
+this gimbal - and re-deriving it means repeating two sessions of tuning. `Tools/pnu/motor_config/`
+writes it down.
+
+The record keeps three levels of evidence apart and does not promote between them: **CONFIRMED**, the
+tuned gains stated for this configuration; **RECORDED 2026-12-14**, the drive settings read before the
+tuning session and **not re-read after it**, so any of them may have changed without being reported;
+and **UNCONFIRMED**, which is where the drive firmware revisions and the stored encoder origins sit.
+The superseded gain set from the run that oscillated is kept beside it, marked do-not-restore.
+
+> **A transcription is not an export.** If the CubeMars utility can write a configuration file, those
+> exports should be collected later and committed beside these notes - what is here can be read, but
+> not flashed. **No restore has been tested**, and no claim is made that these values alone are enough
+> to reconstruct a drive without re-tuning.
+
+Files: `Tools/pnu/motor_config/README.md`,
+`Tools/pnu/motor_config/2026-12-15_c2a_hold_pass.md`, `CHANGELOG.md`.
+
+**Verification: None.** A written record of settings reported by the operator and read from an earlier
+utility session. **Nothing in it has been verified against the drives**, and the fourth motor remains
+excluded from all testing.
+
+---
+
 ## Docs, 2026-12-15 - C2-A stationary holding PASSED on hardware, and the test history consolidated
 
 `PNU_OFP V5.1.31` unchanged. **Documentation only** - no source, parameter, motor gain, CAN protocol,
