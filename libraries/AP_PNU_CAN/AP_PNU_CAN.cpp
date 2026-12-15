@@ -330,6 +330,14 @@ const AP_Param::GroupInfo AP_PNU_CAN::var_info[] = {
     // @RebootRequired: True
     AP_GROUPINFO("GRUN", 35, AP_PNU_CAN, _gimbal_run_probe, 0),
 
+    // @Param: GZRO
+    // @DisplayName: PNU gimbal C2-A diagnostic Zero Setting before the initial hold
+    // @Description: GIMBAL-001 stage C2-A diagnostic. Requires GRUN 1. After all three axes pass communication verification and while they are still being sent Pos-Vel(0,0), send ONE CAN Zero Setting to each axis, wait for freshly received feedback, and require that axis to report within 0.5 deg of zero before any positive speed limit is used. The initial hold then targets 0.0 rad rather than the measured angle. THIS REDEFINES THE DRIVE POSITION REFERENCE and is neither mechanical centering nor commissioning: the operator is expected to have decided that deliberately. One zero per axis per boot, refused while armed, and never repeated in HOLD, RUN or after a fault is cleared. LEAVING THIS SET RE-ZEROES ALL THREE DRIVES ON EVERY SUBSEQUENT BOOT: clear it to 0 after the diagnostic run. BENCH USE ONLY, with the vehicle disarmed and motor power independently disconnectable.
+    // @Values: 0:Disabled,1:Zero each axis before the initial hold
+    // @User: Advanced
+    // @RebootRequired: True
+    AP_GROUPINFO("GZRO", 36, AP_PNU_CAN, _gimbal_zero_diag, 0),
+
     AP_GROUPEND
 };
 

@@ -159,6 +159,24 @@
 // while the mount is still in front of them.
 #define AP_PNUGIMBAL_RUN_REPORT_MS   (5000U)
 
+// GIMBAL-001 stage C2-A diagnostic Zero Setting, CAN_Dn_PNU_GZRO.
+//
+// THESE THREE ARE INITIAL ENGINEERING VALUES FOR ONE BENCH TEST, chosen by the operator
+// and NOT validated against hardware.  They are compile-time rather than parameters so
+// that changing them is a deliberate, reviewable act rather than a field edit between
+// runs - the first hardware result is what decides whether any of them is right.
+//
+// TOL is the window a FRESHLY RECEIVED post-zero sample must fall in for that axis to be
+// called zero-confirmed.  It is 238x the 2.0983 mdeg feedback resolution at PMAX = 1.2,
+// so it tests the drive and not the encoding.
+#define AP_PNUGIMBAL_ZERODIAG_TOL_DEG   (0.5f)
+// DEV is the movement-abort limit, measured from the same 0.0 rad the axes were zeroed to.
+// It is NOT a torque limit and NOT a verified safety limit: it bounds TRAVEL, and only
+// while feedback keeps arriving.  At PVEL = 5 deg/s an axis takes 400 ms to cross it.
+#define AP_PNUGIMBAL_ZERODIAG_DEV_DEG   (2.0f)
+// How long all three axes get to produce fresh post-zero feedback before the run aborts.
+#define AP_PNUGIMBAL_ZERODIAG_WAIT_MS   (1000U)
+
 // The phase marker written to GHLD's Ph column, so a log holds the hold window and the RUN
 // windows as separate, comparable rows rather than one running total.  INIT and ALIGN are
 // deliberately absent: GCMI already carries those, measured at the 100 ms probe period
@@ -706,6 +724,7 @@ protected:
     // can be exercised at all.  The other two are here for the same reason and no other.
     State _state = State::INIT;
     bool _run_probe_enabled = false;         // CAN_Dn_PNU_GRUN, read once in init()
+    bool _zero_diag_enabled = false;         // CAN_Dn_PNU_GZRO, read once in init()
     bool _probe_due[AP_PNUGIMBAL_NUM_AXES] = {};
 
 private:
@@ -713,6 +732,12 @@ private:
     void run_state_machine(void);
     void set_state(State state, const char *reason);
     void enter_init(void);              // INIT entry actions, shared with init()
+
+    // GIMBAL-001 stage C2-A diagnostic Zero Setting, CAN_Dn_PNU_GZRO.  All three are
+    // no-ops unless that parameter is set, and all three live only on the C2-A path.
+    bool zero_diag_run(uint32_t now_ms);    // true once every axis is zero-confirmed
+    bool zero_diag_watch(void);             // false once it has aborted into FAULT
+    void zero_diag_send(uint8_t axis);      // the narrow lockout exception, one per axis
 
     // GIMBAL-001 stage B.  Called once per tick from INIT only.
     void run_probe(uint32_t now_ms);
@@ -837,6 +862,31 @@ private:
     // The angle each axis was commanded to hold, motor frame.  Kept separately from
     // _axis[].target so the report can say how far the drive actually drifted from it.
     float _hold_rad[AP_PNUGIMBAL_NUM_AXES] = {};
+
+    // GIMBAL-001 stage C2-A diagnostic Zero Setting state, CAN_Dn_PNU_GZRO.
+    //
+    // _zero_diag_sent IS BOOT SCOPED AND IS NEVER CLEARED.  enter_init() does not touch
+    // it and neither does request_clear_errors(), so a second pass through ALIGN after a
+    // cleared fault finds every axis already sent and cannot zero a drive twice.  That is
+    // the whole mechanism preventing a repeat, and it is deliberately not a state test.
+    bool     _zero_diag_sent[AP_PNUGIMBAL_NUM_AXES] = {};
+    // Set when the driver has ACCEPTED the zero frame, which is when the confirmation
+    // baseline below is taken.  Acceptance is not proof the drive has acted on it - see
+    // zero_diag_run() - which is why confirmation gets a window rather than one sample.
+    bool     _zero_diag_based[AP_PNUGIMBAL_NUM_AXES] = {};
+    bool     _zero_diag_shown[AP_PNUGIMBAL_NUM_AXES] = {};  // first post-zero sample printed
+    // Latched per axis, and nothing below revokes it.  A static offset that develops after
+    // confirmation is the gimbal's own imbalance working against Position KI = 0; that is
+    // zero_diag_watch()'s business, not this flag's.
+    bool     _zero_diag_ok[AP_PNUGIMBAL_NUM_AXES] = {};
+    // feedback.frame_cnt latched when the zero frame was ACCEPTED BY THE DRIVER, not when
+    // it was queued: frames arriving in between are still pre-zero and must not count.  A
+    // strictly greater count is the only thing accepted as a post-zero sample, so a
+    // retained pre-zero reading - the exact failure mode the operator called out - cannot
+    // confirm anything.
+    uint32_t _zero_diag_fc[AP_PNUGIMBAL_NUM_AXES] = {};
+    uint32_t _zero_diag_started_ms = 0;
+    bool     _zero_diag_done = false;        // all three latched; hold targets 0.0 rad
     uint32_t _hold_refused_cnt = 0;
     uint32_t _last_hold_refusal_ms = 0;
 

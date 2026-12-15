@@ -21,6 +21,119 @@ A feature exercised only in SITL is **not** hardware-verified. Entries say so ex
 
 ---
 
+## Docs, 2026-12-15 - C2-A stationary holding PASSED on hardware, and the test history consolidated
+
+`PNU_OFP V5.1.31` unchanged. **Documentation only** - no source, parameter, motor gain, CAN protocol,
+SAR or PMU change. Records the 2026-12-15 bench results against the `GZRO` implementation of the entry
+below, which **remains uncommitted**.
+
+**Stage C2-A stationary zero-position holding PASSED.** Log `2026-12-15 16-59-05.bin`, re-analysed
+independently here; every operator-reported figure reproduced to six decimal places from `GIMB`,
+`GHLD` and `MSG`. All three axes stayed within **0.05 deg** of the local zero across 53.4 s of RUN -
+worst 0.049314 deg on Pitch - with `GIMB.Cmd` exactly 0.0 on all **8166** samples, `Stat` 0x1
+throughout, no FAULT and no movement abort. Zero-setting confirmed on the **first** post-zero frame on
+every axis, from +3.38, -4.45 and +4.20 deg to -0.001 deg.
+
+**The movement abort and all-axis DISABLE were verified separately**, in the earlier `2026-12-15
+13-33-37.bin` run where Yaw developed a growing oscillation after about 16 s, the 2 deg guard fired,
+and all three axes reported disabled about 10 ms later. That log is **not held locally** and those
+figures are operator-reported. **Shutdown from RUN was never exercised** - the successful log ends in
+RUN.
+
+**An empirically successful motor gain combination is recorded in ISSUES.md A18.2 for reproduction.**
+Pitch and Yaw moved to Speed KP 0.010, Speed KI 0.003, Position KP 8.04 and Damping Factor 10; Roll was
+untouched. **Four values changed per axis at once, so this is not a diagnosis** - Position KP fell 3.3x
+on Pitch and 1.7x on Yaw, at least as plausible a cause as the damping. These live only in the drives'
+non-volatile memory; the FC cannot read them back and no log records them.
+
+**A quantisation cross-check computed here:** all ten reported values are exact half-integer multiples
+of their decode LSB. Peak torque was **0.5 to 1.5 counts** against **99.5 counts** at the 2026-12-14
+stall - unambiguous, but still not a measurement of holding torque and not a torque-limiter
+verification. GIMBAL-006 is untouched.
+
+**A configuration-management defect found during the review.** The firmware stamped githash
+`3f8a4422`, which is HEAD - but HEAD contains only documentation and the entire `GZRO` feature is
+uncommitted. The log proves it: `C2 zero roll sent, base f10` exists only in the corrected
+implementation. **Both hardware runs executed code that no commit contains.**
+
+Files: `ISSUES.md` (**A18** added; GIMBAL-001 status and A17.8 updated), `CHANGELOG.md`.
+
+**Verification: Bench, for stationary holding only.** Normal loaded stabilisation, controlled position
+changes, full communication timing compliance and SAR `ATT_FRESH` all remain **PENDING**.
+
+**Not verified:** Yaw feedback timing is unresolved and now better characterised - 89.30 Hz RX against
+99.04 and 98.18, worst Gap 100.001 ms, worst Age 90 ms, and **worst of all at startup**, 73 of 101
+answers in the initial HOLD window. Yaw held correctly regardless, so **the stage C oscillation is not
+attributed to CAN timing.** SAR ICD 14.7 `ATT_FRESH` <= 40 ms stays unverified, and whether gimbal
+feedback age enters that chain at all has not been established. `GZRO` SITL and unit-test regression
+stay deferred. The 0.05 deg result is an observation, not an acceptance requirement and not SAR
+pointing accuracy.
+
+---
+
+## AP_PNUGimbal, 2026-12-14 - C2-A zeroes all three drives before the hold, behind CAN_Dn_PNU_GZRO
+
+`PNU_OFP V5.1.31` **unchanged, deliberately**: the version is not bumped until the hardware test has
+been run. **Authorised explicitly by the operator** as a bench experiment on the three installed
+drives, closing the theoretical investigation of A11-A16 in favour of running the hardware.
+
+**What changed.** With the new `CAN_Dn_PNU_GZRO = 1` (and `GRUN = 1`, which it requires), C2-A sends
+**one CAN Zero Setting per axis in ALIGN** - after communication verification, while the probe is still
+sending `Pos-Vel(0,0)`, and before anything opens a positive speed limit. Each axis must then report
+within **0.5 deg** of zero on a **freshly received** sample before it is confirmed. The initial HOLD
+targets **the literal 0.0 rad** rather than the pre-zero measured angle, which is the behaviour the
+failed run of 2026-12-14 is attributed to. With `GZRO = 0` the path is **bit-for-bit the one that
+shipped**.
+
+**Confirmation is separated from hold performance.** The assembled gimbal has a centre-of-gravity
+imbalance and the drives run `Position KI = 0`, so a loaded axis is expected to settle slightly off
+target. Confirmation is a one-shot test on the first fresh post-zero sample, latched per axis, never
+revoked by a later offset, with no simultaneity requirement - and **Zero Setting is never repeated to
+trim an offset away**.
+
+**The fresh-feedback rule.** `frame_cnt` is latched **after the CAN driver accepts the zero frame**,
+and only a strictly greater count qualifies, so **a retained pre-zero reading cannot confirm an axis**.
+Acceptance is not proof the drive has acted, so confirmation is a **1000 ms window**: an axis latches
+on the first sample within 0.5 deg, and only the window expiring aborts the run.
+
+**A queued zero now dies with an all-axis disable.** `send_universal()` ranks DISABLE above ZERO but
+did not drop it, and `allow_transmit()` returns `any_pending()` in FAULT - so a zero queued just before
+a fault would have gone out on the tick *after* the disable, writing a new origin at whatever angle the
+unpowered axis had sagged to. `queue_enable(false)` now clears `PENDING_ZERO`.
+
+**A C2-A-only movement abort** trips at **2.0 deg** from the zero reference, per axis from the moment
+that axis confirms - so it is live before HOLD entry, through HOLD, and through RUN. It reuses the
+existing HOLD-entry reference and the existing FAULT/DISABLE path, and because `_hold_rad` is 0.0 here
+it is the same quantity `GHLD.MxD` already records.
+
+**The lockout exception is one call site.** `zero_allowed()` is unchanged and `request_zero()` still
+refuses. The diagnostic requires `GRUN`, `GZRO`, `ALIGN`, disarmed, and an axis that has not already
+been zeroed this boot - a flag that is never cleared, including by clearing a fault.
+
+**Not implemented, and explicitly excluded:** automatic homing, mechanical midpoint calculation, C2-B
+movement, a loaded-payload FAULT policy, zero-speed arrest, and any change to flight-operational
+initialization. `CAN_Dn_PNU_HOME` stays 0.
+
+Files: `AP_PNUGimbal_Backend.cpp`, `AP_PNUGimbal_Backend.h`, `AP_PNUGimbal_CubeMars.cpp`,
+`AP_PNU_CAN.cpp`, `AP_PNU_CAN.h`,
+`ISSUES.md` (A16 retired, **A17** added), `CHANGELOG.md`.
+
+**Verification: Build only.** CubeOrangePlus `./waf copter` passes, 211544 bytes flash free. Source
+review covered the revised state sequence, the lockout exception, the fresh-feedback rule and the
+FAULT/transmission ordering, and confirmed in source that `allow_motion()` excludes ALIGN so the zero
+phase cannot command motion.
+
+**Not verified:** everything else. **Hardware PENDING - the firmware has never run against a drive.**
+**SITL and unit-test regression DEFERRED BY ENGINEERING DECISION**, to be run once the hardware
+behaviour is established. The 0.5 deg, 2.0 deg and 1000 ms constants are **initial engineering values
+chosen by the operator, not hardware-validated safety limits.** The movement abort bounds **travel,
+not torque**: once an axis is mechanically blocked, the wind-up that follows is invisible to a travel
+limit. On 2026-12-14 that was **Roll and Pitch**, which travelled to their stops and then built torque
+while stationary; **Yaw held correctly, with no sustained torque increase.** The independent motor
+power disconnect remains mandatory.
+
+---
+
 ## Docs, 2026-12-14 - the 2026-12-07 bench evidence reassessed, and a zero-setting diagnostic proposed
 
 `PNU_OFP V5.1.31` unchanged. **Documentation only** - no source, parameter, CAN protocol, SAR ICD or

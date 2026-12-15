@@ -560,7 +560,18 @@ void AP_PNUGimbal_CubeMars::queue_enable(bool enable)
         if (enable) {
             _pending[axis] = (_pending[axis] & ~PENDING_DISABLE) | PENDING_ENABLE;
         } else {
-            _pending[axis] = (_pending[axis] & ~PENDING_ENABLE) | PENDING_DISABLE;
+            // A QUEUED ZERO DIES WITH THE DISABLE.  send_universal() ranks DISABLE above
+            // ZERO but does not drop it, and allow_transmit() returns any_pending() in
+            // FAULT and MAINTENANCE - so without this clear, a zero queued microseconds
+            // before a fault would go out on the tick AFTER the disable, writing a new
+            // origin at whatever angle the unpowered axis had just sagged to.  That is the
+            // precise hazard the zero-setting lockout exists for, arriving by the one route
+            // the lockout does not watch.  GIMBAL-001 A17.
+            //
+            // queue_enable_axis() deliberately does NOT do this: it is C1's one-axis-at-a-
+            // time path, C1 cannot queue a zero at all, and the all-axis disable above is
+            // the only disable a C2-A session can reach.
+            _pending[axis] = (_pending[axis] & ~(PENDING_ENABLE | PENDING_ZERO)) | PENDING_DISABLE;
         }
     }
 }

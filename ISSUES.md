@@ -30,7 +30,7 @@ Current status and plan are in `README.md`; the version-by-version record is in 
 
 | | |
 |---|---|
-| **Status** | OPEN. **Blocks step 3f**, and therefore 3g. Status by part: C1 initial communication detection **HARDWARE VERIFIED**; cold-start reproducibility **HARDWARE VERIFIED**; C1 sustained communication verification **HARDWARE VERIFIED** - three axes, 6/6 answered probes, worst gap 93-102 ms; stage C2-A, the INIT probe and the initial current-position hold, **RUN ON HARDWARE 2026-12-14 AND FAILED** (A11-A14) - the FC commanded no movement and `GIMB.Cmd` never changed, but two of three axes travelled about 30 deg each to their mechanical stops at the configured `PNU_PVEL`. Cause narrowed to the drive's position-command reference (H2); mechanism unidentified. The signed-velocity reading H1 is **REFUTED** by the V5 bench observation (A15.1). A zero-setting diagnostic is **PROPOSED, NOT RUN** (A16). **Do not repeat C2-A energised.** A displacement gate on HOLD -> RUN does not exist and is the highest-value change identified; normal RUN communication at the control rate **NOT VERIFIED**; SAR ICD 14.7 40 ms `ATT_FRESH` **NOT VERIFIED**; stage C2-B controlled movement **NOT IMPLEMENTED**; stage 5 Pos-Vel homing **NOT IMPLEMENTED**. The RUN feedback rate is what still blocks 3f. Automatic Zero Setting remains prohibited |
+| **Status** | OPEN. **Blocks step 3f**, and therefore 3g. Status by part: C1 initial communication detection **HARDWARE VERIFIED**; cold-start reproducibility **HARDWARE VERIFIED**; C1 sustained communication verification **HARDWARE VERIFIED** - three axes, 6/6 answered probes, worst gap 93-102 ms; stage C2-A, the INIT probe and the initial current-position hold, **RUN ON HARDWARE 2026-12-14 AND FAILED** (A11-A14) - the FC commanded no movement and `GIMB.Cmd` never changed, but two of three axes travelled about 30 deg each to their mechanical stops at the configured `PNU_PVEL`. Cause narrowed to the drive's position-command reference (H2); mechanism unidentified. The signed-velocity reading H1 is **REFUTED** by the V5 bench observation (A15.1). A revised three-axis C2-A that zeroes all three drives before the hold is **IMPLEMENTED** (A17), gated by `CAN_Dn_PNU_GZRO` which defaults to 0, and **stage C2-A stationary zero-position holding PASSED ON HARDWARE 2026-12-15** under the recorded bench configuration and tuned motor gains (A18): three axes within 0.05 deg of the local zero for 53.4 s of RUN, `GIMB.Cmd` exactly 0.0 on all 8166 samples, no FAULT. The 2 deg movement abort and the all-axis DISABLE were verified **separately**, in the aborted 2026-12-15 13:33 run (A18.1 stage C). **Still UNVERIFIED: normal loaded stabilisation, controlled position changes (C2-B), full communication timing compliance, and SAR `ATT_FRESH`.** The single-motor diagnostic of A16 is **RETIRED**. **The tested binary is not reproducible from any commit** - the whole `GZRO` feature is uncommitted while the firmware stamps githash `3f8a4422` (A18.8), and a clean baseline commit is the first outstanding task. `GZRO` SITL and unit-test regression remain **DEFERRED BY ENGINEERING DECISION**. **Do not repeat C2-A energised.** A displacement gate on HOLD -> RUN does not exist and is the highest-value change identified; normal RUN communication at the control rate **NOT VERIFIED**; SAR ICD 14.7 40 ms `ATT_FRESH` **NOT VERIFIED**; stage C2-B controlled movement **NOT IMPLEMENTED**; stage 5 Pos-Vel homing **NOT IMPLEMENTED**. The RUN feedback rate is what still blocks 3f. Automatic Zero Setting remains prohibited |
 | **Component** | `libraries/AP_PNUGimbal/AP_PNUGimbal_Backend.cpp`, `AP_PNUGimbal_CubeMars.{h,cpp}` |
 | **Versions** | present since 5.1.13; exposed by the fake gimbal 2026-10-30; stage B instrumentation, stage C1 commissioning, the C1 hardening (D1-D3) and stage C2-A all added 2026-12-07 within V5.1.31; first hardware run of C2-A 2026-12-14, FAILED |
 | **Related** | `SAR-001`, `GIMBAL-004`, `GIMBAL-006` (bench evidence capture), `GIMBAL-009` (log coverage), `CHANGELOG.md` V5.1.23 |
@@ -3537,6 +3537,19 @@ power-up position would overwrite a calibrated origin on every boot is reinforce
 
 #### A16. The zero-setting diagnostic, PROPOSED - nothing implemented, 2026-12-14
 
+> **SUPERSEDED BY ENGINEERING DECISION, 2026-12-14. See A17.** The proposal below is built on a
+> mechanically isolated single-motor test article, and A16.1 in particular recommends rehearsing the
+> procedure on the fourth, spare GL60 II. **That motor cannot be wired into the existing gimbal
+> harness**, so the rehearsal it describes cannot be performed as written. The staged plan - utility
+> comparison first, spare second, installed drive third - is **RETIRED FROM ACTIVE WORK**, together
+> with the REF-0 to REF-6 condition ladder that was drafted from it and never entered this file.
+> **Nothing single-motor is planned.** The reasoning is kept because it is why the thresholds and the
+> fresh-feedback rule in A17 are shaped the way they are, and because A16.5's limits on how far V1-V6
+> transfer are unaffected by the change of test article.
+>
+> **A16.7 is NOT retired.** The distinction it draws - diagnostic zero-setting is not mechanical
+> centring, not commissioning, and not automatic homing - is the premise A17 is authorised under.
+
 **Purpose: determine whether zero-setting restores command/feedback reference consistency on a drive
 that actually exhibits the fault.** Not homing, not mechanical centring, not commissioning. **The
 normal C2-A path is unchanged by this proposal.**
@@ -3627,6 +3640,282 @@ for the assembled machine** and must be replaced by the Appendix 1 procedure bef
 nothing here proposes implementing automatic Pos-Vel homing. The diagnostic uses a **manual** zero
 through the vendor utility specifically so that no zeroing or homing capability is added to the
 firmware at all, and **the zero-setting lockout is not removed**.
+
+#### A17. The revised C2-A with diagnostic Zero Setting, IMPLEMENTED - hardware verification pending, 2026-12-14
+
+**AUTHORISED EXPLICITLY BY THE OPERATOR, 2026-12-14**, as a bench experiment on the three installed
+drives, in these words: *"This is an explicitly authorized C2-A bench-test experiment"* and *"The
+operator understands that this experiment changes the drive's position reference and is not mechanical
+centering or commissioning."* The theoretical investigation of A11-A16 is closed in favour of running
+the hardware. **This entry records what was built, not what was verified.**
+
+**A17.1 What the revised sequence does.**
+
+The change is confined to one window. ALIGN already waits for a fresh sample from all three axes while
+the probe sends `Pos-Vel(0,0)`; the zeroing happens there, after that wait and before anything opens a
+positive speed limit. That window is the one place in the session where the drives are verified,
+answering, and still being commanded to stand still - which is the state the 2026-12-07 bench run
+performed its own zero from.
+
+| Step | Before | After `CAN_Dn_PNU_GZRO = 1` |
+|---|---|---|
+| CLEAR, ENABLE, communication verification | unchanged | unchanged |
+| `Pos-Vel(0,0)` probes | unchanged | unchanged |
+| Zero Setting | never sent | **one per axis**, in ALIGN, while the probe still sends `Pos-Vel(0,0)` |
+| Zero confirmation | n/a | **freshly received** feedback only, within **0.5 deg** of zero, latched per axis |
+| HOLD target | the measured angle, seeded from feedback | **the literal 0.0 rad** |
+| Speed limit opens | at HOLD entry | at HOLD entry, **only after all three axes have confirmed** |
+| HOLD and RUN measurement | unchanged | unchanged; `GHLD`, `GHLD.Mov` and `GHLD.MxD` keep their meanings |
+
+**A17.2 The fresh-feedback rule, which is the part that carries the result.**
+
+`feedback.frame_cnt` is latched **after the CAN driver has accepted the zero frame** - the axis
+pending bit clears only once `send_frame()` has taken it - and only a strictly greater count is
+accepted as a post-zero sample. **A retained pre-zero reading can therefore never confirm an axis**,
+which matters because the pre-zero angle is exactly the value that would confirm wrongly.
+
+> **Corrected 2026-12-14, before the hardware run.** The first implementation latched the count
+> *before* queueing. Frames arriving between the queue and the transmission are still pre-zero and
+> still advance `frame_cnt`, so one of them could have passed as post-zero and confirmed against the
+> old origin.
+
+**Acceptance by the driver is not proof the drive has acted on the command** - the frame has left the
+controller, nothing more, and the drive may answer once or twice more from its old origin. That is
+why confirmation is a window, below, rather than a verdict on one sample.
+
+**A17.3 Confirmation is separated from hold performance, at the operator's direction.**
+
+> *"The feedback position does not need to remain exactly zero after Zero Setting... Do not revoke the
+> confirmation merely because a small position offset develops afterward."*
+
+The assembled gimbal has a centre-of-gravity imbalance and the drives run `Position KI = 0`, so a loaded
+axis is **expected** to settle slightly off its target. Confirmation therefore latches on the **first
+post-zero sample that falls within 0.5 deg**, per axis, for the rest of the session, with no
+requirement that the three report zero simultaneously. A static offset appearing afterwards is the
+movement guard's business, not the confirmation's, and **Zero Setting is never repeated to trim one
+away.**
+
+> **Corrected 2026-12-14, before the hardware run.** The first implementation aborted if the *first*
+> post-zero sample was outside tolerance. **A sample outside the tolerance is not a failure, it is
+> simply not yet a confirmation**: each axis now keeps its full 1000 ms window and only the window
+> expiring ends the run. This is what lets a drive answer once or twice from its old origin without
+> aborting a test that was about to succeed.
+
+**A17.4 Thresholds. INITIAL ENGINEERING VALUES, NOT HARDWARE-VALIDATED LIMITS.**
+
+| Constant | Value | Rationale |
+|---|---|---|
+| `AP_PNUGIMBAL_ZERODIAG_TOL_DEG` | **0.5 deg** | 238x the 2.0983 mdeg feedback resolution at `PMAX = 1.2` (A12), so it tests the drive and not the encoding |
+| `AP_PNUGIMBAL_ZERODIAG_DEV_DEG` | **2.0 deg** | movement abort, measured from the same 0.0 rad the axes were zeroed to. At `PVEL = 5 deg/s` an axis needs **400 ms** to cross it |
+| `AP_PNUGIMBAL_ZERODIAG_WAIT_MS` | **1000 ms** | budget for all three axes to produce fresh post-zero feedback |
+
+They are compile-time rather than parameters so that changing one is a reviewable act rather than a
+field edit between runs. **The first hardware result is what decides whether any of them is right.**
+
+**A17.5 The movement guard limits TRAVEL, not TORQUE.**
+
+It reads the deviation at the backend tick, from the 0.0 rad reference, **per axis from the moment that
+axis confirmed** - so an axis already zeroed is guarded while the others are still being zeroed, before
+HOLD is in sight. Because `_hold_rad` is 0.0 on this path, it is the same quantity
+`note_feedback_received()` already accumulates into `GHLD.MxD`.
+
+> **A blocked axis winding up effort against a mechanical stop does not move, so this guard will not
+> see it.** On 2026-12-14 that was **Roll and Pitch**: each travelled about 30 deg to its mechanical
+> stop and then wound up torque at +0.183 N.m/s while stationary. The guard would have caught them
+> *during the travel*, at 2 deg - but once an axis is blocked, everything that follows is invisible to
+> a travel limit. **Yaw is not an example of this: Yaw held its position, with no sustained torque
+> increase, and was the one axis that behaved correctly.** **The independent motor power disconnect
+> remains mandatory and this does not replace it.** The guard is also blind whenever feedback stops
+> arriving, which is `check_feedback_timeout()`'s job and not this one's.
+
+**A17.6 The lockout exception, and why it is narrow.**
+
+`zero_allowed()` is **unchanged**, and `request_zero()` - the path a human reaches - still refuses. The
+diagnostic bypasses it from one call site under every one of these conditions:
+
+| Condition | Why |
+|---|---|
+| `CAN_Dn_PNU_GRUN = 1` | the C2-A bench path, which already refuses to arm and reports unhealthy throughout |
+| `CAN_Dn_PNU_GZRO = 1` | a **second, separate** parameter, requiring a reboot. `GZRO` without `GRUN` refuses the whole backend |
+| `_state == ALIGN` | before any motion is commanded and before any FAULT |
+| not armed | checked at the call, not inherited |
+| `_zero_diag_sent[axis]` false | **boot scoped and never cleared** - not by `enter_init()`, not by clearing a fault |
+
+The commissioning lockout it bypasses exists against a different hazard: **an operator reaching for a
+zero *after* a C2 session has ended in FAULT having printed three uncalibrated angles.** That is a human
+acting on a misleading display at the end of a run. This fires at the other end of the session, from
+code, once. The two do not overlap.
+
+**A17.7 What this is not.** Automatic homing, mechanical midpoint calculation, C2-B movement, a
+loaded-payload FAULT policy, zero-speed arrest, and any change to flight-operational initialization are
+all **NOT IMPLEMENTED** and were explicitly excluded. `CAN_Dn_PNU_HOME` stays 0. The A16.7 distinction
+stands: **this redefines the drive's position reference and is neither centring nor commissioning.**
+
+**A17.8 Verification status.**
+
+| Layer | Status |
+|---|---|
+| Source-level review of the revised sequence, the lockout exception, the fresh-feedback rule and FAULT ordering | **DONE** (this entry) |
+| `allow_motion()` excludes ALIGN, so the zero phase cannot command motion | **CONFIRMED IN SOURCE** - `RUN`, `HOMING`, `HOLD` only |
+| CubeOrangePlus build | **PASSES** |
+| Hardware, zero-setting and stationary hold | **PASSED 2026-12-15** - A18.3, re-analysed from the log on this machine |
+| Hardware, 2 deg movement abort and all-axis DISABLE | **PASSED 2026-12-15 13:33** - A18.1 stage C, operator-reported; that log is not held locally |
+| Hardware, shutdown from RUN | **NOT EXERCISED** - the stage E log ends in RUN |
+| SITL regression, unit tests | **STILL DEFERRED BY ENGINEERING DECISION** |
+
+> **Updated 2026-12-15.** The paragraph that stood here said no part of A17 had ever executed against a
+> drive. That is no longer true: both 2026-12-15 runs exercised the zero sequence, the confirmation
+> rule and the movement abort on hardware, and A18 records what each one established. **The SITL and
+> unit-test gap is unchanged**, and the code that ran is still uncommitted (A18.8).
+
+#### A18. The C2-A hardware test history, consolidated, 2026-12-15
+
+**Independently re-analysed from `2026-12-15 16-59-05.bin` on this machine.** Every figure the operator
+reported was reproduced to six decimal places from the log's own `GIMB`, `GHLD` and `MSG` records. The
+comparison log `2026-12-15 13-33-37.bin` is **NOT present locally**; everything attributed to it below
+is operator-reported and is marked as such.
+
+**A18.1 The five stages, in order. Earlier failures are evidence and are not rewritten.**
+
+| | Date | What happened | Outcome |
+|---|---|---|---|
+| **A** | 2026-12-14 | C2-A as originally written: HOLD seeded from the measured angle, no zero-setting. Roll and Pitch travelled about 30 deg each to their mechanical stops at `PVEL` while `GIMB.Cmd` never changed; Yaw held | **FAILED.** A11-A14 |
+| **B** | 2026-12-14 | `CAN_Dn_PNU_GZRO` added: verification, `Pos-Vel(0,0)` probing, explicit zero-setting on all three axes, post-zero confirmation, target 0.0 rad with positive `PVEL`, and a 2 deg movement abort | Implemented, A17 |
+| **C** | 2026-12-15 13:33 | Zero-setting succeeded. Holding was initially good, then **Yaw developed a growing oscillation after about 16 s** | **ABORTED** by the 2 deg guard. Operator-reported |
+| **D** | 2026-12-15 | Pitch and Yaw motor gains retuned in the CubeMars utility. **Several values changed at once** | see A18.2 |
+| **E** | 2026-12-15 16:59 | All three axes held the zero reference for about 53.4 s of RUN | **PASSED.** A18.3 |
+
+> **The fourth-motor correction still stands and is not affected by any of this.** The 2026-12-07
+> single-motor bench work used a **separate fourth GL60 II that is not in the gimbal**, carrying CAN id
+> `0x01` by coincidence of addressing. See A15.4 and the bench table.
+
+**A18.2 The successful gain combination. RECORD FOR REPRODUCTION.**
+
+Motor-side CubeMars utility settings, **not FC parameters**. These are what stage E ran with.
+
+| Setting | Roll | Pitch | Yaw |
+|---|---|---|---|
+| Speed KP | 0.004 | **0.010** | **0.010** |
+| Speed KI | 0.004 | **0.003** | **0.003** |
+| Position KP | 53.6 | **8.04** | **8.04** |
+| Position KI | 0 | 0 | 0 |
+| Damping Factor | 4 | **10** | **10** |
+
+Stage C, which oscillated, used Pitch `0.008 / 0.004 / 26.8 / 0 / 4` and Yaw `0.006 / 0.004 / 13.4 / 0
+/ 4`. **Roll was not touched between C and E.** Damping Factor 10 is the utility maximum, per the
+operator.
+
+> **THIS IS AN EMPIRICALLY SUCCESSFUL COMBINATION, NOT A DIAGNOSIS.** Four values changed per axis
+> simultaneously - two speed gains, the position gain and the damping factor. **Nothing here shows
+> that raising the Damping Factor alone fixed the oscillation**, and no single-variable test was run.
+> Position KP in particular fell by 3.3x on Pitch and 1.7x on Yaw, which is at least as plausible a
+> cause. These settings live only in the drives' own non-volatile memory: **the FC cannot read them
+> back, and no log records them.** Losing them means re-tuning from scratch.
+
+**A18.3 Stage E, verified independently from the log.**
+
+| | Roll | Pitch | Yaw |
+|---|---|---|---|
+| Samples (`Val=1`, post-zero) | 2722 | 2722 | 2722 |
+| Max abs position error (deg) | 0.040913 | **0.049314** | 0.045113 |
+| Position mean (deg) | -0.000720 | -0.001402 | -0.000968 |
+| Position std (deg) | 0.011593 | 0.011685 | 0.011034 |
+| Max abs reported velocity (deg/s) | 8.353 | 6.758 | 6.338 |
+| Max abs reported torque (N.m) | 0.002442 | 0.007326 | 0.007326 |
+| `GHLD.MxD` worst over 10 RUN windows (deg) | 0.04091 | 0.04931 | 0.04511 |
+
+`GIMB.Cmd` was **exactly 0.0 on all 8166 samples**, with no step at HOLD -> RUN. `Stat` was `0x1` on
+every sample on every axis. The log ends at 67.604 s with `GIMB.St = 3` (RUN).
+
+**Zero-setting worked on the first try and on the first frame.** Roll was confirmed from frame 11
+against a baseline of 10; Pitch and Yaw from frame 10 against 9. The 1000 ms confirmation window was
+never needed - but **the post-acceptance baseline correction was exercised**, because the confirming
+frame is the very next one after acceptance, which is exactly the frame the original pre-queue
+baseline would have mis-attributed.
+
+| Axis | Pre-zero | Post-zero |
+|---|---|---|
+| Roll | +3.38 deg | -0.001 deg |
+| Pitch | -4.45 deg | -0.001 deg |
+| Yaw | +4.20 deg | -0.001 deg |
+
+**A18.4 A quantisation cross-check, computed here and not reported by the operator.**
+
+Every reported value is an **exact half-integer multiple of its own decode LSB** - 10 of 10. That is a
+strong independent check that these are genuine decoded CAN frames rather than transcription.
+
+| Channel | LSB | Stage E peak | In counts |
+|---|---|---|---|
+| Position, 16-bit over +/-`PMAX` 1.2 | 0.0020983 deg | 0.049314 deg | 23.5 |
+| Post-zero residual | same | 0.001 deg | **0.5** |
+| Velocity, 12-bit over +/-`VMAX` 3.0 | 0.0839499 deg/s | 8.353 deg/s | 99.5 |
+| Torque, 12-bit over +/-`TMAX` 10 | 0.0048840 N.m | 0.007326 N.m | **1.5** |
+
+> **The torque channel is at its floor and says almost nothing quantitative.** Peak effort was 0.5 to
+> 1.5 counts. What it does say is the one thing that matters: at the 2026-12-14 stall the same channel
+> read **99.5 counts** (0.486 N.m). A 66x to 200x difference is unambiguous even at this resolution.
+> **This is not a measurement of holding torque and not a verification of any torque limiter** -
+> GIMBAL-006 is untouched by it.
+
+**A18.5 What stage E does NOT establish.**
+
+- **Shutdown and DISABLE were not exercised.** The log ends in RUN. The DISABLE path was verified in
+  **stage C instead**, where the 2 deg guard fired, FAULT followed, and all three axes reported
+  disabled about 10 ms later - operator-reported, and recorded separately on purpose.
+- **0.05 deg is an observation, not a requirement.** It is not an acceptance threshold, and it is not
+  SAR pointing accuracy: it is deviation from a local zero that was set 13 s earlier by the drives
+  themselves, with no mechanical reference behind it. GIMBAL-007 is unaffected.
+- **`PVEL` is not a guaranteed shaft-speed limit.** Reported velocity peaked at 8.353 deg/s against
+  `PVEL` 5.0 - 1.67x - on a stationary axis. Consistent with A13: the drive's real limiter is
+  `SpeedLimit = 53.47`, and `VMAX` is a feedback encoding range.
+- **Nothing was loaded, commanded to move, or flown.** This is a stationary hold at a single point.
+
+**A18.6 Yaw communication, still unresolved and now better characterised.**
+
+Totals over the ten completed 5000 ms RUN windows, recomputed from `GHLD`:
+
+| | Roll | Pitch | Yaw |
+|---|---|---|---|
+| TX / RX | 5000 / 4952 | 5000 / 4909 | 5000 / **4465** |
+| RX rate (Hz) | 99.04 | 98.18 | **89.30** |
+| Late / Uns | 46 / 48 | 91 / 91 | **534 / 535** |
+| Max Gap (ms) | 20.056 | 20.208 | **100.001** |
+| Max Age (ms) | 11 | 11 | **90** |
+| TxF | 0 | 0 | 0 |
+
+**A finding not in the operator's report: Yaw's communication is worst at startup, not in RUN.** In the
+initial HOLD window Yaw returned **73 of 101** answers - 72 Hz, with 28 unanswered in one second -
+against the 89.30 Hz it averaged across RUN. Roll and Pitch returned 100 and 99.
+
+Per the existing `GHLD` field definitions, `Late` is *"an upper bound on losses, not a loss count"* and
+`Uns` is TX - RX at the window's close. **TX - RX is not proven frame loss** without establishing the
+command-response relationship. A 100.001 ms gap is ten consecutive command periods at 100 Hz.
+
+> **Yaw held perfectly well despite this.** Max abs error 0.045113 deg, between Roll's 0.040913 and
+> Pitch's 0.049314. **Do not attribute the stage C oscillation to CAN timing** - stage E has the same
+> timing behaviour and does not oscillate. Yaw communication stays a separate, open issue.
+
+**A18.7 SAR ICD 14.7 `ATT_FRESH` <= 40 ms: still UNVERIFIED, and now with a number worth watching.**
+
+Yaw's `GHLD.Age` reached **90 ms**, and `GIMB.Age` reached 80 ms. Both sit comfortably inside the
+driver's own `FB_TIMEOUT_MS` of 500 - **the driver is healthy and correctly reports it so.**
+
+> **These are four different quantities and must not be conflated:** feedback inter-arrival **Gap**
+> (100.001 ms), FC-side feedback **Age** (90 ms), wire latency (**never measured**), and end-to-end SAR
+> attitude source freshness (**ATT_FRESH, never measured**). Whether gimbal feedback age even enters
+> the `ATT_FRESH` chain **has not been established**. If it does, 90 ms already exceeds the entire
+> 40 ms budget by 2.25x on its own. **That conditional is the open question, not a finding.**
+
+**A18.8 A configuration-management defect found during this review.**
+
+The firmware printed `PNU_OFP V5.1.31 (3f8a4422)`, and `3f8a442208` is the current HEAD. **The binary
+is not reproducible from that commit.** HEAD contains only documentation; the entire `GZRO` feature is
+uncommitted - 523 insertions across five source files at the time of writing.
+
+The log proves it rather than merely suggesting it: the message `C2 zero roll sent, base f10` exists
+**only in the corrected implementation**, the one that moved the confirmation baseline after transmit
+acceptance. **Both 2026-12-15 runs therefore executed code that no commit contains.** See the status
+row: a clean baseline commit is the first thing that should happen next.
 
 ## GIMBAL-002 - homing must be redesigned for Pos-Vel, and its values are unmeasured
 

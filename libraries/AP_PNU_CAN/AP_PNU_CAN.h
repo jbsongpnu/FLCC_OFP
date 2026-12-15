@@ -203,6 +203,8 @@ public:
     uint8_t  get_gimbal_commission(void) const { return uint8_t(_gimbal_commission.get()); }
     // GIMBAL-001 stage C2-A : probe inside normal INIT, then hold the measured position
     uint8_t  get_gimbal_run_probe(void) const { return uint8_t(_gimbal_run_probe.get()); }
+    // GIMBAL-001 stage C2-A : one diagnostic Zero Setting per axis before the hold opens
+    uint8_t  get_gimbal_zero_diag(void) const { return uint8_t(_gimbal_zero_diag.get()); }
 
     // ---- CAN interface health, for backends that must stop when the bus is not working -
     // How many times send_frame() has been refused by the interface, bus-wide.  Pairs with
@@ -316,6 +318,7 @@ private:
     AP_Int8  _gimbal_probe;
     AP_Int8  _gimbal_commission;
     AP_Int8  _gimbal_run_probe;
+    AP_Int8  _gimbal_zero_diag;
 };
 
 namespace AP {

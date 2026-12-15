@@ -199,6 +199,19 @@ bool AP_PNUGimbal_Backend::init(void)
         _zero_locked_by_commission = true;
     }
 
+    // GIMBAL-001 stage C2-A diagnostic Zero Setting.  A SEPARATE PARAMETER FROM GRUN on
+    // purpose.  GRUN on its own is the unchanged C2-A that seeds the hold from the measured
+    // angle; zeroing redefines the coordinate system the drive reports in, so an operator
+    // has to ask for it by name, in addition, and reboot to do it.
+    _zero_diag_enabled = (_frontend.get_gimbal_zero_diag() != 0);
+    if (_zero_diag_enabled && !_run_probe_enabled) {
+        // Refuse the backend rather than ignore the parameter, for the reason given above:
+        // a silently-off diagnostic would leave the operator believing the drives had been
+        // zeroed when they had not, and reading the hold that follows as if they had.
+        _frontend.set_init_error("PNU_GZRO needs PNU_GRUN = 1");
+        return false;
+    }
+
     _state_entered_ms = AP_HAL::millis();
 
     if (_startup_delay_ms > 0) {
@@ -247,6 +260,13 @@ bool AP_PNUGimbal_Backend::init(void)
 // apart.  Clear any latched fault first, then ask for motor control.
 void AP_PNUGimbal_Backend::enter_init(void)
 {
+    // GIMBAL-001 stage C2-A diagnostic Zero Setting: the per-axis BUDGET restarts if INIT
+    // is re-entered after a cleared fault, but _zero_diag_sent does NOT - so a second pass
+    // waits for fresh feedback and re-checks the tolerance without ever sending a second
+    // zero to a drive.  Resetting the clock only stops that pass timing out instantly
+    // against the first pass's start and reporting the wrong reason.
+    _zero_diag_started_ms = 0;
+
     for (uint8_t axis = 0; axis < AP_PNUGIMBAL_NUM_AXES; axis++) {
         _axis[axis].target_valid = false;
     }
@@ -531,6 +551,24 @@ void AP_PNUGimbal_Backend::run_state_machine(void)
                 }
                 return;
             }
+            // GIMBAL-001 stage C2-A diagnostic Zero Setting, CAN_Dn_PNU_GZRO.  IT SITS
+            // HERE, and nowhere else, because this is the only window in the whole session
+            // where all three drives are verified, answering, and still being told
+            // Pos-Vel(0,0) by the ALIGN probe - which is precisely the state the successful
+            // single-motor bench run of 2026-12-07 performed its zero from.  The probe
+            // keeps running above while this works, so the commanded position and the
+            // speed limit both stay at zero until every axis has been confirmed.
+            if (_zero_diag_enabled) {
+                if (!zero_diag_watch()) {
+                    return;
+                }
+                if (!zero_diag_run(now_ms)) {
+                    return;             // still working, or already aborted into FAULT
+                }
+                comm_stop();
+                set_state(State::HOLD, "zero-confirmed, holding 0.0 deg");
+                return;
+            }
             // RE-SEED FROM THE FRESH SAMPLE.  set_state(ALIGN) already seeded once on
             // entry; that one is now known to be older than the bound and is overwritten.
             seed_commanded_from_feedback();
@@ -546,6 +584,9 @@ void AP_PNUGimbal_Backend::run_state_machine(void)
         return;
 
     case State::HOLD:
+        if (!zero_diag_watch()) {
+            return;
+        }
         run_hold(now_ms);
         return;
 
@@ -574,6 +615,9 @@ void AP_PNUGimbal_Backend::run_state_machine(void)
                                         ? "fault reported" : "not enabled");
                 return;
             }
+        }
+        if (!zero_diag_watch()) {
+            return;
         }
         // C2-A's measurement does not stop at the end of the hold window, and it does not
         // run on as one total either: RUN gets its own windows, so "the link during the
@@ -1338,11 +1382,206 @@ bool AP_PNUGimbal_Backend::align_fresh(uint32_t now_ms, const char *&reason) con
 // ground station - so the one property that matters, that the commanded angle is the
 // measured angle AND IS NOT CLAMPED, can be proved in a unit test.  GCS::_singleton is
 // nullptr in a test binary and any statustext there is a segfault.
+// GIMBAL-001 stage C2-A diagnostic Zero Setting, CAN_Dn_PNU_GZRO.  THE ONLY EXCEPTION TO
+// THE ZERO-SETTING LOCKOUT, and it is written as a bypass of zero_allowed() rather than as
+// a new case inside it, so that the ordinary rule keeps exactly the shape it has.
+//
+// WHY THE BYPASS IS NOT A WEAKENING.  zero_allowed() refuses C2-A because init() sets
+// _zero_locked_by_commission for the whole boot, and the hazard it names is an OPERATOR
+// reaching for a zero AFTER a C2 session has ended in FAULT having printed three
+// uncalibrated angles.  That hazard is about a human acting on a misleading display at the
+// end of a run.  This call happens at the other end: in ALIGN, before any motion is
+// commanded, before any FAULT, while the drives are being told Pos-Vel(0,0) - and only
+// because the operator set a second parameter and rebooted.  The two do not overlap, and
+// request_zero() - the path a human reaches - is untouched and still refuses.
+//
+// EVERY CONDITION BELOW IS REQUIRED.  The one carrying the weight is _zero_diag_sent,
+// which is boot scoped and never cleared: this runs once per axis per boot no matter how
+// the state machine is driven afterwards.
+void AP_PNUGimbal_Backend::zero_diag_send(uint8_t axis)
+{
+    if (axis >= AP_PNUGIMBAL_NUM_AXES) {
+        return;
+    }
+    if (!_run_probe_enabled || !_zero_diag_enabled ||
+        (_state != State::ALIGN) || _zero_diag_sent[axis] ||
+        hal.util->get_soft_armed()) {
+        // Reaching here means the caller is not the one place this was written for, so the
+        // run ends rather than the zero being skipped quietly.
+        GCS_SEND_TEXT(MAV_SEVERITY_CRITICAL, "PNUGimbal: C2 zero refused for %s",
+                      axis_name(axis));
+        set_state(State::FAULT, "C2 zero refused");
+        return;
+    }
+    _zero_diag_sent[axis] = true;
+    queue_zero(axis);
+}
+
+// Walks all three axes from "not yet zeroed" to "zero-confirmed".  Returns true only when
+// every axis has latched, which is the single gate on opening the speed limit.
+bool AP_PNUGimbal_Backend::zero_diag_run(uint32_t now_ms)
+{
+    if (_zero_diag_done) {
+        return true;
+    }
+    if (_zero_diag_started_ms == 0) {
+        _zero_diag_started_ms = now_ms;
+        // SAID AT THE MOMENT IT HAPPENS, not in init().  A warning emitted during init is
+        // routinely missed on a USB GCS that is still enumerating - the same reason
+        // CAN_Dn_PNU_GDLY exists - and this is the one that has to be read, because the
+        // parameter is persistent and nothing else reminds the operator it is still set.
+        GCS_SEND_TEXT(MAV_SEVERITY_WARNING,
+                      "PNUGimbal: C2 GZRO set - ZEROING ALL 3 DRIVES NOW");
+        GCS_SEND_TEXT(MAV_SEVERITY_WARNING,
+                      "PNUGimbal: C2 set GZRO 0 or every boot re-zeroes");
+        GCS_SEND_TEXT(MAV_SEVERITY_INFO, "PNUGimbal: C2 tol %.1f deg, window %u ms",
+                      (double)AP_PNUGIMBAL_ZERODIAG_TOL_DEG,
+                      (unsigned)AP_PNUGIMBAL_ZERODIAG_WAIT_MS);
+    }
+
+    for (uint8_t axis = 0; axis < AP_PNUGIMBAL_NUM_AXES; axis++) {
+        if (_zero_diag_ok[axis]) {
+            continue;
+        }
+        const AP_PNUGimbal_Feedback &fb = _axis[axis].feedback;
+
+        if (!_zero_diag_sent[axis]) {
+            if (!fb.valid) {
+                continue;               // align_fresh() has already guaranteed this
+            }
+            GCS_SEND_TEXT(MAV_SEVERITY_INFO, "PNUGimbal: C2 zero %s req at %.2f deg",
+                          axis_name(axis), (double)degrees(fb.position_rad));
+            zero_diag_send(axis);
+            continue;                   // queued only; the baseline is NOT taken yet
+        }
+
+        // ACCEPTED BY THE DRIVER, not merely queued.  The axis pending bit clears only
+        // after send_frame() has taken the universal, and transmit() sends universals
+        // ahead of motion, so it goes out before the next Pos-Vel(0,0) of the probe.
+        if (axis_pending(axis)) {
+            continue;
+        }
+
+        if (!_zero_diag_based[axis]) {
+            // THE BASELINE BELONGS HERE, AFTER ACCEPTANCE - not at queue time.  Between
+            // queueing and transmission the drive is still reporting its OLD position, and
+            // those frames advance frame_cnt; a baseline taken at queue time would let one
+            // of them pass as post-zero and confirm against a pre-zero angle.
+            //
+            // ACCEPTANCE IS STILL NOT PROOF THE DRIVE HAS ACTED.  The frame has left the
+            // controller, nothing more; the drive may answer once or twice more from its
+            // old origin before the zero takes effect.  That is exactly why confirmation
+            // below is a WINDOW and not a verdict on the first sample.
+            _zero_diag_based[axis] = true;
+            _zero_diag_fc[axis] = fb.frame_cnt;
+            GCS_SEND_TEXT(MAV_SEVERITY_INFO, "PNUGimbal: C2 zero %s sent, base f%u",
+                          axis_name(axis), (unsigned)fb.frame_cnt);
+            continue;
+        }
+
+        // FRESH FEEDBACK ONLY.  frame_cnt advances once per accepted frame, so a count
+        // strictly greater than the baseline is a sample the drive produced after the zero
+        // left.  A retained pre-zero reading can never satisfy this, which is the point:
+        // the pre-zero angle is exactly the value that would wrongly confirm.
+        if (!fb.valid || (fb.frame_cnt <= _zero_diag_fc[axis])) {
+            continue;
+        }
+        const float pos_deg = degrees(fb.position_rad);
+        if (!_zero_diag_shown[axis]) {
+            _zero_diag_shown[axis] = true;
+            GCS_SEND_TEXT(MAV_SEVERITY_INFO, "PNUGimbal: C2 zero %s post %.3f deg f%u",
+                          axis_name(axis), (double)pos_deg, (unsigned)fb.frame_cnt);
+        }
+        // A SAMPLE OUTSIDE THE TOLERANCE IS NOT A FAILURE, it is simply not yet a
+        // confirmation.  The axis keeps its full window; only the window expiring below
+        // ends the run.  This is what lets the drive answer once or twice more from its
+        // old origin without aborting a test that was about to succeed.
+        if (fabsf(pos_deg) > AP_PNUGIMBAL_ZERODIAG_TOL_DEG) {
+            continue;
+        }
+        // LATCHED FOR THE REST OF THE SESSION, on the FIRST qualifying sample.  Step 4 of
+        // the operator's requirement: a small offset appearing later does not revoke this,
+        // because against Position KI = 0 a loaded axis is expected to sit slightly off
+        // its target.  From here the 2 deg movement guard is this axis's protection.
+        _zero_diag_ok[axis] = true;
+        GCS_SEND_TEXT(MAV_SEVERITY_INFO, "PNUGimbal: C2 zero %s confirmed %.3f deg",
+                      axis_name(axis), (double)pos_deg);
+    }
+
+    // NO SIMULTANEITY REQUIREMENT.  Each axis latches on its own tick and keeps the latch;
+    // this only asks whether all three have done so by now.
+    for (uint8_t axis = 0; axis < AP_PNUGIMBAL_NUM_AXES; axis++) {
+        if (!_zero_diag_ok[axis]) {
+            if ((now_ms - _zero_diag_started_ms) > AP_PNUGIMBAL_ZERODIAG_WAIT_MS) {
+                // ONE MESSAGE, TWO FAILURES, told apart by the angle.  No qualifying
+                // sample inside the window is either "the drive never answered" or "it
+                // answered and never came within tolerance"; _zero_diag_shown says which.
+                GCS_SEND_TEXT(MAV_SEVERITY_CRITICAL,
+                              "PNUGimbal: C2 zero %s FAILED at %.3f deg%s", axis_name(axis),
+                              (double)degrees(_axis[axis].feedback.position_rad),
+                              _zero_diag_shown[axis] ? "" : ", no post-zero data");
+                // Out through the ordinary path, which disables every motor.  No speed
+                // limit has been opened, so nothing has been asked to move.
+                set_state(State::FAULT, "zero confirmation timeout");
+            }
+            return false;
+        }
+    }
+
+    _zero_diag_done = true;
+    GCS_SEND_TEXT(MAV_SEVERITY_INFO, "PNUGimbal: C2 all 3 axes zero-confirmed");
+    return true;
+}
+
+// The C2-A-only movement abort.  Returns false once it has aborted, so every caller stops.
+//
+// THE REFERENCE IS THE 0.0 RAD THE AXES WERE ZEROED TO, which after enter_hold() is also
+// _hold_rad - so this is the same deviation note_feedback_received() already accumulates
+// into GHLD.MxD, and GHLD keeps its meaning unchanged.  It is read at the backend tick
+// rather than per frame to keep set_state() off the CAN thread; at PVEL = 5 deg/s an axis
+// needs 400 ms to travel the 2 deg limit, against a tick measured in milliseconds.
+//
+// THIS LIMITS TRAVEL, NOT TORQUE.  A blocked axis winding up effort against a mechanical
+// stop does not move, so this will not see it - that is what the independent motor power
+// disconnect is for, and this does not replace it.
+bool AP_PNUGimbal_Backend::zero_diag_watch(void)
+{
+    if (!_run_probe_enabled || !_zero_diag_enabled) {
+        return true;
+    }
+    for (uint8_t axis = 0; axis < AP_PNUGIMBAL_NUM_AXES; axis++) {
+        // Per axis, from the moment IT confirmed - so an axis already zeroed is guarded
+        // while the others are still being zeroed, before HOLD is anywhere in sight.
+        if (!_zero_diag_ok[axis]) {
+            continue;
+        }
+        const AP_PNUGimbal_Feedback &fb = _axis[axis].feedback;
+        if (!fb.valid) {
+            continue;               // feedback validity is check_feedback_timeout()'s job
+        }
+        const float dev_deg = fabsf(degrees(fb.position_rad));
+        if (dev_deg > AP_PNUGIMBAL_ZERODIAG_DEV_DEG) {
+            GCS_SEND_TEXT(MAV_SEVERITY_CRITICAL,
+                          "PNUGimbal: C2 %s moved %.2f deg, aborting", axis_name(axis),
+                          (double)dev_deg);
+            report_axis_fault(axis, "C2 movement abort");
+            return false;
+        }
+    }
+    return true;
+}
+
 void AP_PNUGimbal_Backend::hold_seed_targets(void)
 {
     for (uint8_t axis = 0; axis < AP_PNUGIMBAL_NUM_AXES; axis++) {
         AxisState &state = _axis[axis];
-        const float measured_rad = state.feedback.position_rad;
+        // GIMBAL-001 stage C2-A diagnostic Zero Setting: the target is the LITERAL 0.0 rad
+        // the drive was just zeroed to, not the angle it happens to report now.  Those two
+        // differ by whatever static offset the gimbal's own imbalance produces against
+        // Position KI = 0, and folding that offset into the target would command the
+        // imbalance instead of measuring it - which is the mistake the previous C2-A made
+        // in a different form when it seeded from a pre-zero measurement.
+        const float measured_rad = _zero_diag_done ? 0.0f : state.feedback.position_rad;
 
         state.target = AP_PNUGimbal_Target{};
         state.target.position_rad = measured_rad;
@@ -1368,6 +1607,16 @@ void AP_PNUGimbal_Backend::enter_hold(void)
     hold_seed_targets();
 
     rate_open(now_ms, AP_PNUGIMBAL_RATE_PHASE_HOLD);
+
+    // THE FIRST POSITIVE SPEED LIMIT OF THE SESSION leaves on the next transmit() tick,
+    // because hold_seed_targets() has just set target_valid and allow_motion() opens with
+    // it.  Everything before this line was Pos-Vel(0,0).  Said separately so the log shows
+    // exactly where the drives stopped being commanded to stand still.
+    if (_zero_diag_done) {
+        GCS_SEND_TEXT(MAV_SEVERITY_INFO,
+                      "PNUGimbal: C2 speed limit opening to %.1f deg/s, target 0.0 deg",
+                      (double)_frontend.get_posvel_speed_degs());
+    }
 
     GCS_SEND_TEXT(MAV_SEVERITY_INFO,
                   "PNUGimbal: C2 hold %u ms at r%.1f p%.1f y%.1f deg, PVEL %.1f deg/s",
