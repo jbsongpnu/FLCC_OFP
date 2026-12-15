@@ -3954,16 +3954,52 @@ tests continuing to pass is the evidence that `GZRO` did not disturb them:
 | Suite | Result |
 |---|---|
 | `test_pnugimbal_backend` | **59 passed** (57 before, +2) |
-| `test_fake_gimbal.py` after the A19.7 enhancement | **38 passed** (32 before, +6) |
+| `test_fake_gimbal.py` after the A19.7 enhancement | **38 defined, 32 ACTUALLY RUN** - see the correction below |
 | `test_pnugimbal_cubemars` | **10 passed** |
 | `test_pnusar_benchdebug` / `_nav` / `_tx` | **2 / 12 / 14 passed** |
 | `test_pmu_model.py`, `test_fake_pmu.py`, `test_fake_sar.py`, `test_mav_tap.py` | **17 / 47 / 29 / 15 passed** |
 | CubeOrangePlus build | passes, 211408 bytes flash free |
 
-**243 tests, all passing. No regression.** C++ 97 (59 + 10 + 2 + 12 + 14), Python 146
-(38 + 17 + 47 + 29 + 15). **An earlier draft of this section said 237**, which was the correct total
-*before* the six `test_fake_gimbal.py` additions below; the component figures were updated and the
-total was not. Corrected 2026-12-15 after the counts were re-run.
+**A19.4a CORRECTION, 2026-12-15, found during the C2-B stage 1 work.**
+
+**The 38 was wrong, and so was the 243 total that replaced the original 237.**
+
+The six tests A19.7 added were appended to `test_fake_gimbal.py` BELOW its
+`if __name__ == '__main__':` block. That block collects tests by iterating `globals()`, so it only
+ever saw the names defined above it. **The six were defined, were never collected, and had never
+executed once** - including when A19.4 recorded them as passing.
+
+> **This was a false pass in the record.** 38 was the number of `def test_` lines; 32 was the number
+> the runner executed.
+
+The record now reads, precisely:
+
+| | |
+|---|---|
+| The six tests | **existed, and were not collected by the execution path in use** |
+| **The previous ACTUAL total** | **237** - what the suites really ran on that date |
+| The previously reported **243** | **incorrect for the execution that took place**, because six of the tests it counted did not run |
+| The six, now | **actually execute and pass** |
+| **The corrected EXISTING count** | **243** |
+| With the **16** new stage 1 C++ tests | **259** |
+
+> **The six are NOT retroactively described as having passed during P3.** They did not run then. They
+> run now, and that is a different statement about a different execution.
+
+The collector now sits at the end of the file. **The independently executed SITL evidence is
+unaffected**: A19.5's S6 to S9 results came from SITL runs against the real firmware, not from these
+unit tests, and they stand on their own.
+
+---
+
+**237 tests actually executed on this date, all passing. No regression.** C++ 97
+(59 + 10 + 2 + 12 + 14), Python 140 (32 + 17 + 47 + 29 + 15).
+
+> **This figure was briefly restated as 243 and that restatement was wrong for this execution.** 243
+> counts the six `test_fake_gimbal.py` tests described in A19.7, which were defined but **not
+> collected by the runner in use on this date and therefore did not run**. See A19.4a. The collector
+> was fixed during the C2-B stage 1 work; **243 is the corrected count of the existing suites, and
+> it describes a later execution, not this one.**
 
 **A19.5 The SITL cases. EXECUTED 2026-12-15.**
 
@@ -4410,6 +4446,182 @@ apart, because it only ever had one.
 planning **can proceed in parallel** with the torque-protection investigation. **Authorisation of
 powered C2-B hardware movement is a separate decision** and does not follow from design progress.
 See `GIMBAL-006`, which **remains OPEN**.
+
+### A22 - C2-B stage 1 implemented: structure, reference validity, target semantics
+
+**2026-12-15. Implemented, built and tested. NOT HARDWARE VERIFIED, and it authorises no movement.**
+
+> **A new build is not hardware verified because the baseline it came from was.** P4 verified
+> `4610d97110`'s behaviour on hardware. This build is different code. What is claimed below is unit
+> and SITL evidence; nothing here has been run on a drive.
+
+**A22.1 What stage 1 is, and what it deliberately is not.** It implements the state structure, the
+session-local reference bookkeeping and the five-quantity target semantics. **It implements no
+supervision at all** - no tracking-error check, no unexpected-movement check, no oscillation
+detector, no moving-axis freshness bound, and no torque protection. `GIMBAL-006` is untouched.
+
+**A22.2 The fail-closed gate.** `c2b_movement_permitted()` is `static bool ... { return false; }`.
+
+| | |
+|---|---|
+| Parameter that changes it | **none** |
+| Build flag that changes it | **none** |
+| Test hook that changes it | **none - deliberately** |
+| Therefore `C2B_MOVING` is | **unreachable**, and `run_state_machine()` faults if it is ever entered |
+
+> **The constant IS the protection.** Leaving a movement path callable because its checks are
+> "scheduled for stage 2" is how an unsupervised movement reaches hardware. A test-only bypass would
+> be the same hole with a different name, so the unit tests drive the bookkeeping helpers directly
+> and none of them can make the gate true.
+
+**A22.3 The seven ways movement stays impossible**, each independent of the others:
+
+| | Status |
+|---|---|
+| `GMOV` defaults to 0 | AP_Param default, unit-tested |
+| `GMOV = 1` initiates nothing | SITL: 7908 Pos-Vel commands, **every one `p_des` exactly 0.0** |
+| Entering `C2B_READY` initiates nothing | the state commands the target already in force; no entry action |
+| Mount targets refused | the existing `_run_probe_enabled` refusal, which `GMOV` requires |
+| External movement requests refused | **there is no request path to refuse** - none is implemented |
+| Invalid reference blocks C2-B entry | `c2b_ready_allowed()`, tested five ways |
+| Arming blocks C2-B entry | same predicate, plus the existing armed abort |
+
+**A22.4 The five quantities, kept apart.** Session-local zero (`_c2b_zero_rad`, immutable), approved
+stationary target (`_c2b_hold_rad`), trajectory command (`commanded`), final requested target (stage
+2), measured position (**compared, never assigned**).
+
+A completed movement advances the approved target only when **all five** of authorised, arrived,
+settled, supervision-clean and feedback-fresh hold, and **the new target is the requested value, not
+the measured one** - which keeps the residual visible instead of absorbing it. Stage 1 can never
+satisfy the conditions, because no movement can complete.
+
+**A22.5 Reference validity - what the flag does and does not mean.**
+
+`_c2b_ref_valid` says the `GZRO` sequence ran this session and confirmed all three axes against fresh
+post-zero feedback. It is established at exactly one call site and revoked from `invalidate_origin()`
+so it cannot disagree with the origin state.
+
+> **IT DOES NOT SAY THE PHYSICAL MOTOR REFERENCE IS CORRECT**, and it cannot. The FC has no way to
+> tell a valid drive origin from a lost one; a fresh reading in a wrong frame is not stale.
+> **`GIMBAL-011` is unaffected by this work.**
+
+Unresolved invalidation scenarios, all recorded under `GIMBAL-011` and none addressed here: a motor
+reboot that the FC does not observe, a drive-side reference change with feedback still flowing, and
+any wrong-frame reading that is internally consistent. **How validity is established, revoked and
+NOT automatically restored is reviewed in A22.8c.**
+
+**A22.6 Parameters.** Two, at **unused indices 37 and 38**; nothing renumbered.
+
+| | Index | Default | Note |
+|---|---|---|---|
+| `GMOV` | 37 | **0** | requires `GRUN = 1` and `GZRO = 1`, refused at init otherwise |
+| `MVENV` | 38 | 2.0 deg | **provisional. NOT mechanical range protection**, and stage 1 enforces it only inside the advance rule, which cannot run |
+
+`MVTERR`, `MVTDWL`, `MVUNEX`, `MVOSC` and `MVAGE` were **not added**, per the stage 1 review.
+
+**A22.7 State numbering.** `C2B_READY = 9` and `C2B_MOVING = 10`, **appended**. Values 0 to 8 are
+unchanged and verified by unit test, because `GIMB`'s `St` column logs the raw value and every
+hardware log - the seven P4 runs included - depends on them.
+
+**A22.8 Results.**
+
+| | |
+|---|---|
+| `test_pnugimbal_backend` | **75 passed** (59 before, **+16** for C2-B) |
+| All C++ PNU suites | **113 passed**, 0 failed |
+| All Python suites | **146 passed**, 0 failed, flake8 clean |
+| SITL **M1** (`GMOV = 0`) | **superseded by A22.8a**, which reruns the whole A19 matrix instead. The original wording is withdrawn there |
+| SITL **M2** (`GMOV = 1`, `GZRO = 0`) | **PASS.** Backend refused at init, `PNU_GMOV needs PNU_GZRO = 1`, **0 CAN frames transmitted** |
+| SITL **M16** (`GMOV = 1`, `GZRO = 1`) | **PASS.** `RUN -> C2B_READY`, reference set, run continued normally |
+| SITL no-movement check | **PASS.** 7908 Pos-Vel commands, 0 nonzero, 9 universals (one CLEAR, ENABLE and SET_ZERO per axis) |
+| CubeOrangePlus | builds, **1 755 512 used, 210 560 free**. **+848 B against the P3 build** (1 754 664 used, 211 408 free), which is the correct baseline |
+
+**A22.8a The A19 matrix, RERUN against stage 1 with `GMOV = 0`, 2026-12-15.**
+
+> **The earlier M1 claim was loose and is withdrawn.** It said the `GMOV = 0` statustext was
+> "identical to `GMOV = 1`", which cannot be true - `GMOV = 1` emits `RUN -> C2B_READY` and two C2-B
+> lines. What was actually compared was **the two stage 1 runs with the C2-B lines filtered out and
+> all numbers masked**, and the only difference was two extra RUN-window reports from the longer
+> run. **That compares stage 1 against stage 1**, which is the wrong axis: it shows `GMOV` changes
+> nothing else, and says nothing about stage 1 against the pre-stage-1 baseline.
+
+So the real comparison was run: **all 14 executable A19 cases, re-executed against stage 1 firmware
+with `GMOV = 0`**, and compared against the results A19.5 recorded for baseline `4610d97110`.
+
+| # | Case | Stage 1, `GMOV = 0` | Evidence |
+|---|---|---|---|
+| S1 | `GZRO = 0` leaves the shipped path unchanged | **PASS** | **0** `SET_ZERO` (0xFE) universals on the bus; only CLEAR and ENABLE. `ALIGN -> HOLD (seeded from fresh measurement)` |
+| S2 | `GZRO = 1, GRUN = 0` refuses the backend | **PASS** | `PNU_GZRO needs PNU_GRUN = 1`, **0 CAN frames** |
+| S3 | No zeroing while armed | **NOT RUN** | unchanged - the condition blocks arming outright |
+| S4 | No positive speed limit before all three confirm | **PASS, strong form** | last `SET_ZERO` `...819.753636`, all three answered `...819.754144`, first positive `v_des` `...819.856933`. **102.8 ms margin**, order intact |
+| S5 | Baseline taken after transmission acceptance | **PASS** | `sent, base f10` then `post f11` - strictly later frame, all three axes |
+| S6 | A first out-of-tolerance sample is not an immediate failure | **PASS** | first post-zero sample **0.994 deg**, outside the 0.5 deg tolerance, **no abort** |
+| S7 | The window accepts a later valid sample | **PASS** | same run: `confirmed -0.010 deg`, `all 3 axes zero-confirmed`, `ALIGN -> HOLD` |
+| S8 | Confirmation timeout produces FAULT | **PASS** | `C2 zero roll FAILED at 0.994 deg`, `ALIGN -> FAULT (zero confirmation timeout)`. **HOLD never entered, no speed limit ever opened** |
+| S9 | A confirmed axis tolerates a small later offset | **PASS** | confirmed, then a persistent **+0.18 deg** through HOLD and **four** RUN windows. No abort, no re-zero, no FAULT |
+| S10 | Movement abort active in HOLD **and** in RUN | **PASS, both** | HOLD: `C2 pitch moved 4.99 deg`, `HOLD -> FAULT` at FC 3.995 inside the 3.598-4.598 window. RUN: same message, `RUN -> FAULT` |
+| S11 | The movement reference is not reset at window boundaries | **PASS** | `GHLD.MxD` reads **0.1858 in all 15 records** - the HOLD window and every RUN window. A re-seeded reference would have dropped it to about 0 |
+| S12 | A pending zero is dropped by an all-axis disable | **NOT RUN** | unchanged - no hook inside the measured 6 ms window |
+| S13 | No automatic retry within one boot | **PASS** | exactly **one** 0xFE per axis id across the whole capture |
+| S14 | HOLD target is 0.0 rad, no discontinuity | **PASS** | `p_des` **exactly 0.000000000 on all 4320 Pos-Vel frames** |
+| S15 | Mount commands refused for the whole session | **PASS** | `C2 bench mode, roll target refused (1)` and again at `(1501)`, with `MNT1_TYPE 15` |
+| S16 | C1 and `GRUN = 0` paths unaffected | **PASS** | C1 commissioning runs normally, **0** `SET_ZERO` |
+
+**S3 and S12 remain NOT RUN.** Neither was executed and neither is claimed. **The matrix is not fully
+verified**, and 14 of 16 is what the evidence supports.
+
+**A22.8b A pre-existing deadline race, found while reproducing S8.** `AP_PNUGIMBAL_ALIGN_FRESH_MS`
+(1000 ms, from ALIGN entry) and `AP_PNUGIMBAL_ZERODIAG_WAIT_MS` (1000 ms, from zero start) expire
+within milliseconds of each other when a zero never confirms. With per-command feedback the ALIGN
+probe period is 100 ms and `AP_PNUGIMBAL_SEED_MAX_AGE_MS` is 20 ms, so `align_fresh()` is false about
+80 % of ticks - and the stale-seed check runs on exactly those ticks, while the zero timeout is only
+reachable on the other 20 %. **The stale-seed fault therefore wins almost every time**, and S8's
+intended `zero confirmation timeout` is only reached with continuous feedback.
+
+> **This is NOT a stage 1 regression.** `git diff` shows all four constants untouched, and the
+> behaviour follows from values that predate this work. S8 was reproduced by giving the fake
+> `--fb-mode periodic`, which keeps `align_fresh()` true. **No firmware change is proposed here** -
+> it is recorded as an observation about which of two faults an operator will actually see.
+
+**A22.8c Reference invalidation and automatic re-entry, reviewed.** Four things kept apart:
+
+| | |
+|---|---|
+| Loss of **mode authorisation** | `GMOV` is read once in `init()`; it does not change at runtime |
+| Loss of **reference validity** | `c2b_clear_reference()`, reached only from `invalidate_origin()` |
+| **Communication recovery** | feedback returning, which restores `fb.valid` and nothing else |
+| **Reference re-establishment** | `c2b_establish_reference()`, from the zero-confirmation point only |
+
+**Recovery cannot restore validity.** The sole establishing call sits below `zero_diag_run()`'s
+`if (_zero_diag_done) { return true; }` short circuit, and `_zero_diag_done` is boot scoped and never
+cleared - not by `enter_init()`, not by `request_clear_errors()`. So the confirmation point cannot be
+reached twice in a session, and **there is no retry to suppress because there is no second attempt.**
+No automatic re-zeroing and no retry were introduced. Unit test **S15** pins it: after invalidation,
+restoring fresh enabled feedback on all three axes leaves `_c2b_ref_valid` false and
+`c2b_ready_allowed()` false.
+
+**Revoking C2-B does not change what is transmitted.** Unit test **S16** pins it: the approved C2-B
+target and the C2-A hold target are **the same number** - the session reference is established at the
+instant `_zero_diag_done` becomes true, and `enter_hold()` seeds the C2-A target afterwards, so under
+`GZRO` both are 0.0 rad. Dropping `C2B_READY -> RUN` therefore transmits the same angle. **A C2-B
+reference alongside a nonzero C2-A hold target is not a reachable state.**
+
+**A22.9 Limitations of this verification.**
+
+- **SITL is not hardware.** The fake gimbal answers one frame per command by assumption, which is
+  the whole of `GIMBAL-001`; it is not a drive.
+- **The no-movement result is an absence**, proven over one 32 s run. It is strong evidence that
+  nothing commands movement, not a proof that nothing ever could.
+- **S3 and S12 remain NOT RUN**, unchanged by this work.
+- **No hardware ran at any point.** No drive has executed this build.
+
+**A22.10 One production change that is not C2-B.** Three member declarations - `_zero_diag_done`,
+`_hold_refused_cnt` and `_last_hold_refusal_ms` - moved from private to protected so the gtest
+fixture can drive them. **Access level only; no behaviour, no logic and no value changed.** The
+alternative was leaving the mount-target refusal in a C2-B state untestable, which is the property
+most worth having a test for.
+
+---
 
 ### A21 - what each open limitation actually blocks, by stage
 

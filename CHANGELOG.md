@@ -203,6 +203,81 @@ answer received or assumed.
 
 ---
 
+## AP_PNUGimbal, 2026-12-15 - C2-B stage 1: structure, no movement
+
+`PNU_OFP V5.1.31` unchanged. **Implemented, built and tested. NOT hardware verified, and it
+authorises no movement.**
+
+> **A new build is not hardware verified because the baseline it came from was.** P4 verified
+> `4610d97110` on hardware; this is different code, and no drive has run it.
+
+Stage 1 implements the C2-B state structure, the session-local reference bookkeeping and the
+five-quantity target semantics. **It implements no supervision** - no tracking-error check, no
+unexpected-movement check, no oscillation detector, no moving-axis freshness bound, no torque
+protection. `GIMBAL-006` is untouched and stays open.
+
+**So movement is refused at the source.** `c2b_movement_permitted()` is a `static bool` returning a
+false constant, with no parameter, build flag or test hook that changes it, which makes `C2B_MOVING`
+unreachable; `run_state_machine()` faults if it is ever entered anyway. **The constant is the
+protection**: leaving a path callable because its checks are scheduled for stage 2 is how an
+unsupervised movement reaches hardware, and a test-only bypass would be the same hole with a
+different name. The unit tests drive the bookkeeping helpers directly and none can open the gate.
+
+Seven independent things keep movement impossible: `GMOV` defaults to 0; `GMOV = 1` initiates
+nothing; entering `C2B_READY` commands the target already in force so the transition cannot move an
+axis; mount targets stay refused by the existing `_run_probe_enabled` check, which `GMOV` requires;
+**there is no external movement-request path to refuse, because none is implemented**; an invalid
+reference blocks C2-B entry; and so does arming.
+
+The five quantities are kept apart - immutable session zero, approved stationary target, trajectory
+command, final requested target, and a measured position that is **compared and never assigned**. A
+completed movement advances the approved target only on all five of authorised, arrived, settled,
+supervision-clean and feedback-fresh, and **the new target is the requested value, not the measured
+one**, which keeps the residual visible rather than absorbing it. Stage 1 can never satisfy those
+conditions.
+
+`_c2b_ref_valid` says the `GZRO` sequence confirmed all three axes against fresh post-zero feedback,
+and dies with the origin from inside `invalidate_origin()` so the two cannot disagree. **It does not
+say the physical motor reference is correct and cannot**: a fresh reading in a wrong frame is not
+stale. **`GIMBAL-011` is unaffected.**
+
+Two parameters, at **unused indices 37 and 38**, nothing renumbered: `GMOV` (default 0, refused at
+init without `GRUN = 1` and `GZRO = 1`) and a **provisional** `MVENV`, which is **not mechanical
+range protection**. `MVTERR`, `MVTDWL`, `MVUNEX`, `MVOSC` and `MVAGE` were not added.
+`C2B_READY = 9` and `C2B_MOVING = 10` are **appended**; 0 to 8 are unchanged and unit-tested,
+because `GIMB`'s `St` column logs the raw value and every hardware log depends on them.
+
+**A false pass is corrected.** The six tests A19.7 added to `test_fake_gimbal.py` sat below its
+`if __name__ == '__main__':` block, which collects by iterating `globals()` - so they were defined,
+never collected, and **had never executed once**, including when A19.4 recorded them as passing. The
+collector now sits at the end of the file and all 38 run. **Both earlier totals were wrong about
+something**: the challenged 237 was the figure that matched what actually executed, and the 243 that
+replaced it counted six tests that did not run.
+
+Files: `AP_PNUGimbal_Backend.{h,cpp}`, `AP_PNU_CAN.{h,cpp}`, `tests/test_pnugimbal_backend.cpp`,
+`Tools/pnu/sitl_can/test_fake_gimbal.py` (collector), `Tools/pnu/sitl_can/check_c2b_no_movement.py`
+(new), `ISSUES.md`, `CHANGELOG.md`.
+
+**Verification: unit tests, SITL and build. NO HARDWARE.** `test_pnugimbal_backend` 75 passed (59
+before, +16); all C++ PNU suites 113 passed; all Python suites 146 passed, flake8 clean. **All 14
+executable A19 cases were rerun against stage 1 with `GMOV = 0`, and all 14 pass** - S1, S2, S4 to
+S11 and S13 to S16 - against the results recorded for baseline `4610d97110`. **S3 and S12 remain NOT
+RUN and the matrix is not fully verified.** An earlier claim that the `GMOV = 0` statustext was
+"identical to `GMOV = 1`" is **withdrawn**: it compared stage 1 against stage 1, which is the wrong
+axis, and `GMOV = 1` necessarily emits `RUN -> C2B_READY`. **M2**
+`GMOV = 1, GZRO = 0` - refused at init with **0 CAN frames transmitted**; **M16** `GMOV = 1,
+GZRO = 1` - `RUN -> C2B_READY`, run continued normally. Reference validity reviewed: **feedback
+recovery cannot restore it**, because the sole establishing call sits below `zero_diag_run()`'s
+boot-scoped `_zero_diag_done` short circuit, so there is no second attempt and no retry to suppress;
+and **revoking C2-B changes nothing on the wire**, because the approved C2-B target and the C2-A
+hold target are the same number. No-movement check: **7908 Pos-Vel commands,
+every `p_des` exactly 0.0**, 9 universals. CubeOrangePlus builds, 1 755 512 used, 210 560 free - **+848 B against the P3 build**, 1 754 664
+used and 211 408 free.
+**SITL is not hardware**, the no-movement result is an absence proven over one 32 s run, and **S3
+and S12 remain NOT RUN**.
+
+---
+
 ## Docs, 2026-12-15 - the blocking matrix restated by stage, and GIMBAL-011 registered
 
 `PNU_OFP V5.1.31` unchanged. **Documentation only.**
