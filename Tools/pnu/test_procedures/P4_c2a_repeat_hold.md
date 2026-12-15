@@ -3,8 +3,23 @@
 **Purpose.** Establish whether the 2026-12-15 C2-A stationary-hold result **reproduces across power
 cycles** and **holds for longer than the 53.41 s of RUN it achieved**. Nothing here tunes anything.
 
-**Status.** DRAFT, awaiting approval. Not yet executed.
-**Prerequisite reading:** `ISSUES.md` A18 (hardware history), A19 (SITL matrix), `GIMBAL-010`.
+**Status. EXECUTED 2026-12-15. PASSED.** Seven runs, 2250.17 s of RUN in total: six repeats plus
+one continuous 1812.16 s hold. **Results are recorded in `ISSUES.md` A20, which is the record of what
+happened; this file remains the record of what was asked for.** Deviations between the two are listed
+in A20.11 - six repetitions rather than five, test 3 at 58.66 s rather than 70 s, P4.2 and P4.3
+consolidated into one run, and **drive temperature not captured** despite section 8 requiring it.
+
+> **Evidence provenance:** hardware logs externally analyzed by ChatGPT; extracted results provided
+> by the operator. Original BIN files were not supplied to Claude for this review.
+
+**Prerequisite reading:** `ISSUES.md` A18 (hardware history), A19 (SITL matrix), A20 (P4 results),
+`GIMBAL-010`.
+
+> **Re-running this procedure is not currently indicated.** A20.10 lists what P4 left open, and
+> **none of it is addressable by further stationary holding** - the gaps are thermal capture,
+> mechanical reference, torque bound, Yaw timing and shutdown, not more hold time. The one thing a
+> repeat would add is drive temperature, and that should be attached to a run that has another
+> purpose rather than motivating one of its own.
 
 > **This procedure has no clean stop.** `GIMBAL-010`: there is no operator-accessible normal DISABLE
 > from a healthy RUN. A successful run is ended by **removing motor power**, with the payload

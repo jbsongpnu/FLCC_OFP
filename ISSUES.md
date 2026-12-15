@@ -30,10 +30,10 @@ Current status and plan are in `README.md`; the version-by-version record is in 
 
 | | |
 |---|---|
-| **Status** | OPEN. **Blocks step 3f**, and therefore 3g. Status by part: C1 initial communication detection **HARDWARE VERIFIED**; cold-start reproducibility **HARDWARE VERIFIED**; C1 sustained communication verification **HARDWARE VERIFIED** - three axes, 6/6 answered probes, worst gap 93-102 ms; stage C2-A, the INIT probe and the initial current-position hold, **RUN ON HARDWARE 2026-12-14 AND FAILED** (A11-A14) - the FC commanded no movement and `GIMB.Cmd` never changed, but two of three axes travelled about 30 deg each to their mechanical stops at the configured `PNU_PVEL`. Cause narrowed to the drive's position-command reference (H2); mechanism unidentified. The signed-velocity reading H1 is **REFUTED** by the V5 bench observation (A15.1). A revised three-axis C2-A that zeroes all three drives before the hold is **IMPLEMENTED** (A17), gated by `CAN_Dn_PNU_GZRO` which defaults to 0, and **stage C2-A stationary zero-position holding PASSED ON HARDWARE 2026-12-15** under the recorded bench configuration and tuned motor gains (A18): three axes within 0.05 deg of the local zero for 53.4 s of RUN, `GIMB.Cmd` exactly 0.0 on all 8166 samples, no FAULT. The 2 deg movement abort and the all-axis DISABLE were verified **separately**, in the aborted 2026-12-15 13:33 run (A18.1 stage C). **Still UNVERIFIED: normal loaded stabilisation, controlled position changes (C2-B), full communication timing compliance, and SAR `ATT_FRESH`.** The single-motor diagnostic of A16 is **RETIRED**. **The tested binary is not reproducible from any commit** - the whole `GZRO` feature is uncommitted while the firmware stamps githash `3f8a4422` (A18.8), and a clean baseline commit is the first outstanding task. `GZRO` SITL and unit-test regression remain **DEFERRED BY ENGINEERING DECISION**. **Do not repeat C2-A energised.** A displacement gate on HOLD -> RUN does not exist and is the highest-value change identified; normal RUN communication at the control rate **NOT VERIFIED**; SAR ICD 14.7 40 ms `ATT_FRESH` **NOT VERIFIED**; stage C2-B controlled movement **NOT IMPLEMENTED**; stage 5 Pos-Vel homing **NOT IMPLEMENTED**. The RUN feedback rate is what still blocks 3f. Automatic Zero Setting remains prohibited |
+| **Status** | OPEN. **Blocks step 3f**, and therefore 3g. Status by part: C1 initial communication detection **HARDWARE VERIFIED**; cold-start reproducibility **HARDWARE VERIFIED**; C1 sustained communication verification **HARDWARE VERIFIED** - three axes, 6/6 answered probes, worst gap 93-102 ms; stage C2-A, the INIT probe and the initial current-position hold, **RUN ON HARDWARE 2026-12-14 AND FAILED** (A11-A14) - the FC commanded no movement and `GIMB.Cmd` never changed, but two of three axes travelled about 30 deg each to their mechanical stops at the configured `PNU_PVEL`. Cause narrowed to the drive's position-command reference (H2); mechanism unidentified. The signed-velocity reading H1 is **REFUTED** by the V5 bench observation (A15.1). A revised three-axis C2-A that zeroes all three drives before the hold is **IMPLEMENTED** (A17), gated by `CAN_Dn_PNU_GZRO` which defaults to 0, and **stage C2-A stationary zero-position holding PASSED ON HARDWARE 2026-12-15** under the recorded bench configuration and tuned motor gains (A18): three axes within 0.05 deg of the local zero for 53.4 s of RUN, `GIMB.Cmd` exactly 0.0 on all 8166 samples, no FAULT. The 2 deg movement abort and the all-axis DISABLE were verified **separately**, in the aborted 2026-12-15 13:33 run (A18.1 stage C). **Still UNVERIFIED: normal loaded stabilisation, controlled position changes (C2-B), full communication timing compliance, and SAR `ATT_FRESH`.** The single-motor diagnostic of A16 is **RETIRED**. **P4 repeat and endurance verification is COMPLETE and PASSED, 2026-12-15** (A20): **seven runs totalling 2250.17 s of RUN**, six repeats plus one continuous **1812.16 s** hold, all three axes within **0.07 deg** of the local zero throughout, `GIMB.Cmd` exactly 0.0 on all 338,600 HOLD/RUN records, `Stat` `0x1` throughout, **no unexpected FAULT and no movement abort**, and **21 of 21 zero confirmations succeeded** including from starts displaced up to 12.68 deg. The growing Yaw oscillation **did not recur** and Yaw RMS fell over the long run. **P4 evidence is operator-supplied and externally analyzed; no BIN file was read here** (A20 provenance note). **The A18.8 traceability defect is CLOSED for P4**: the firmware stamps githash `0b2dcbd8`, whose production source is identical to the baseline `4610d97110` (A20.1). `GZRO` SITL and unit-test regression are **COMPLETE, 14 of 16 cases** (A19); **S3 and S12 remain NOT RUN** (A19.9). **Still UNVERIFIED after P4:** normal shutdown from RUN (`GIMBAL-010`, and all seven logs end in RUN), mechanical centre and absolute reference (`GIMBAL-007`), continuous torque limiting (`GIMBAL-006`), motor temperature and continuous-duty qualification (**asked for by the P4 procedure and not supplied**), Yaw feedback timing, SAR ICD 14.7 40 ms `ATT_FRESH`, controlled position changes (**C2-B NOT IMPLEMENTED**), loaded stabilisation, absolute SAR pointing accuracy, and stage 5 Pos-Vel homing (**NOT IMPLEMENTED**). **C2-A success is NOT flight-readiness qualification.** Yaw's RX rate of 90.17 Hz against 100 Hz commanded, with a 110.009 ms worst Gap, is what still blocks 3f. Automatic Zero Setting remains prohibited outside `GZRO` |
 | **Component** | `libraries/AP_PNUGimbal/AP_PNUGimbal_Backend.cpp`, `AP_PNUGimbal_CubeMars.{h,cpp}` |
-| **Versions** | present since 5.1.13; exposed by the fake gimbal 2026-10-30; stage B instrumentation, stage C1 commissioning, the C1 hardening (D1-D3) and stage C2-A all added 2026-12-07 within V5.1.31; first hardware run of C2-A 2026-12-14, FAILED |
-| **Related** | `SAR-001`, `GIMBAL-004`, `GIMBAL-006` (bench evidence capture), `GIMBAL-009` (log coverage), `CHANGELOG.md` V5.1.23 |
+| **Versions** | present since 5.1.13; exposed by the fake gimbal 2026-10-30; stage B instrumentation, stage C1 commissioning, the C1 hardening (D1-D3) and stage C2-A all added 2026-12-07 within V5.1.31; first hardware run of C2-A 2026-12-14, FAILED; C2-A PASSED 2026-12-15 after motor gain tuning; P4 repeat and endurance PASSED 2026-12-15 on githash `0b2dcbd8` |
+| **Related** | `SAR-001`, `GIMBAL-004`, `GIMBAL-006` (torque bound), `GIMBAL-007` (mechanical origin), `GIMBAL-009` (log coverage), `GIMBAL-010` (no normal shutdown), `CHANGELOG.md` V5.1.23 |
 
 **A NOTE ON DATES.** Every bench run and every firmware change recorded in this issue happened
 on **2026-12-07**. An earlier revision of these sections dated some of them 2026-12-08, which
@@ -4000,6 +4000,29 @@ unattempted, it is unreachable, because C2-A's own unhealthy report blocks armin
 > code S6's `0.999 deg` first sample would have aborted the session immediately. **No defect was
 > found in the production code, and none of it was changed.**
 
+**A19.6 Three distinctions the SITL cases must not blur.**
+
+**Software queue acceptance** (`queue_zero()` sets a pending bit), **CAN transmission** (the axis
+pending bit clears only after `send_frame()` takes the frame), and **motor execution** (the drive acts
+on it, which nothing on the FC can observe directly) are three different events. The implementation
+already treats the second as the baseline and refuses to treat it as the third - that is why
+confirmation is a window. **A SITL case that asserts on the wrong one of the three proves nothing.**
+
+**A19.7 The fake-gimbal enhancement. OPT-IN, DEFAULT OFF.**
+
+`set_zero()` makes the reported angle exactly 0 on the very next frame, so the window never had to
+wait and the out-of-tolerance branches were unreachable. `GimbalAxis` gained three knobs - `--zero-
+bias-deg`, `--zero-bias-frames`, `--post-zero-bias-deg` - applied in a **new** `reported_tx_rad()`.
+
+> **The bias is applied on the wire only, never in `reported_rad()`.** The control loop keeps reading
+> the true angle, so switching it on simulates a drive that **reports** something other than where it
+> is - not one that moves. Biasing the control reference instead would have made the simulated shaft
+> chase the bias, and the test would have been measuring the fake rather than the firmware.
+
+With all three at their defaults `reported_tx_rad() == reported_rad()` and nothing behaves
+differently - the 32 pre-existing `test_fake_gimbal.py` tests pass untouched, and **6 new ones** check
+exactly that, plus each of the four required behaviours.
+
 **A19.8 S4 and S10 re-examined. Two results were weaker than first reported.**
 
 **S4 as first captured proved the wrong thing.** "Every Pos-Vel frame *before* the last `SET_ZERO`
@@ -4076,28 +4099,317 @@ infrastructure with no production change, and it is **proposed, not done**.
 > `queue_enable()` is to this day supported only by code review and by the negative observation that
 > no `SET_ZERO` follows a `DISABLE` in any run.
 
-**A19.7 The fake-gimbal enhancement. OPT-IN, DEFAULT OFF.**
+### A20 - P4 hardware verification, 2026-12-15. SEVEN RUNS, ALL PASSED
 
-`set_zero()` makes the reported angle exactly 0 on the very next frame, so the window never had to
-wait and the out-of-tolerance branches were unreachable. `GimbalAxis` gained three knobs - `--zero-
-bias-deg`, `--zero-bias-frames`, `--post-zero-bias-deg` - applied in a **new** `reported_tx_rad()`.
+> **Provenance.** Hardware logs externally analyzed by ChatGPT; extracted results provided by the
+> operator. Original BIN files were not supplied to Claude for this review.
+>
+> **Everything in A20 is operator-supplied.** No BIN file was read here and none was requested. What
+> *was* done locally is arithmetic on the supplied figures (A20.9) and a Git check of the reported
+> githash (A20.1). Neither is a reprocessing of the logs, and nothing below should be read as one.
 
-> **The bias is applied on the wire only, never in `reported_rad()`.** The control loop keeps reading
-> the true angle, so switching it on simulates a drive that **reports** something other than where it
-> is - not one that moves. Biasing the control reference instead would have made the simulated shaft
-> chase the bias, and the test would have been measuring the fake rather than the firmware.
+**A20.1 Firmware identity - and the traceability defect of A18.8 is CLOSED for P4.**
 
-With all three at their defaults `reported_tx_rad() == reported_rad()` and nothing behaves
-differently - the 32 pre-existing `test_fake_gimbal.py` tests pass untouched, and **6 new ones** check
-exactly that, plus each of the four required behaviours.
+All seven P4 logs stamp githash **`0b2dcbd8`**. That resolves to commit `0b2dcbd8d5`, and
+**its production source is identical to the hardware-tested baseline `4610d97110`** - checked with
+`git diff --name-only 4610d97110..0b2dcbd8`, which lists ten files, **none of them production
+source**: documentation, SITL tooling, and `libraries/AP_PNUGimbal/tests/`.
 
-**A19.6 Three distinctions the SITL cases must not blur.**
+| | 2026-12-15 16:59 (A18) | **P4 (A20)** |
+|---|---|---|
+| Stamped githash | `3f8a4422` | **`0b2dcbd8`** |
+| Did that commit contain the feature under test? | **No - zero `GZRO` occurrences** | **Yes** |
+| Binary reconstructible from the stamp? | **No** | **Yes** |
 
-**Software queue acceptance** (`queue_zero()` sets a pending bit), **CAN transmission** (the axis
-pending bit clears only after `send_frame()` takes the frame), and **motor execution** (the drive acts
-on it, which nothing on the FC can observe directly) are three different events. The implementation
-already treats the second as the baseline and refuses to treat it as the third - that is why
-confirmation is a window. **A SITL case that asserts on the wrong one of the three proves nothing.**
+> **This is the single biggest evidentiary improvement in P4.** A18.8 recorded that the firmware which
+> passed on 2026-12-15 stamped a commit holding only documentation, so the tested binary could not be
+> rebuilt from its own hash. The P4 firmware can be. **What is still not evidenced** is the SHA-256 of
+> the `.apj` actually uploaded - the procedure asked for it and it was not supplied - so the chain is
+> githash-complete but not upload-complete.
+
+Board CubeOrangePlus, `PNU_OFP V5.1.31`, motor gains **unchanged** from the set recorded in
+`Tools/pnu/motor_config/`. **No further tuning was performed.**
+
+**A20.2 `MNT1_TYPE` was 0 on every hardware run. A claimed discrepancy was my error.**
+
+An earlier draft of this section stated that P4 ran with `MNT1_TYPE = 0` while the 2026-12-15 16:59
+run used `MNT1_TYPE = 15`, and called the two sessions configuration-different. **That was wrong.**
+Re-read from the original `PARM` records, `MNT1_TYPE = 0` in **all three** hardware logs:
+`2026-12-15 13-33-37.bin`, `2026-12-15 16-59-05.bin` and `2026-12-15 19-06-22.bin`.
+
+> **Where the 15 came from.** `Tools/pnu/sitl_can/run_all3.sh:215` writes `MNT1_TYPE 15` into the
+> **SITL** parameter file. It was read off the simulation harness and attributed to hardware. The
+> correct value was already in `fc_parameters.txt` in the preserved-artifact directory, extracted
+> from the 16:59 log's own `PARM` records - **the contradicting evidence was in hand and not
+> consulted.** Corrected 2026-12-15 on the operator's re-read of the originals.
+
+**So the hardware sessions are consistent with each other**, and no configuration difference needs
+explaining. `CAN_P1_BITRATE 1000000` is recorded for the first time.
+
+> **One consequence survives the correction, and it matters.** With `MNT1_TYPE = 0` there is no mount
+> frontend on **any** hardware run, so no mount target is ever generated and **the bench-mode
+> target-refusal path has never been exercised on hardware.** SITL case S15 is its only evidence -
+> `C2 bench mode, roll target refused` at tick 1 and still at tick 1501, under `MNT1_TYPE 15`.
+> **Keep the two apart: S15 is a SITL result, and the stationary hardware tests say nothing about
+> target refusal because they never presented a target to refuse.**
+
+**A20.3 The seven runs. ACTUAL RUN durations, measured from `HOLD -> RUN`.**
+
+| # | Log (reference only, not supplied) | **RUN duration** |
+|---|---|---|
+| 1 | `2026-12-15 18-52-31.bin` | 78.27 s |
+| 2 | `2026-12-15 18-54-58.bin` | 69.97 s |
+| 3 | `2026-12-15 18-58-12.bin` | **58.66 s** |
+| 4 | `2026-12-15 18-59-43.bin` | 82.50 s |
+| 5 | `2026-12-15 19-01-44.bin` | 72.33 s |
+| 6 | `2026-12-15 19-04-08.bin` | 76.28 s |
+| 7 | `2026-12-15 19-06-22.bin` | **1812.16 s** |
+
+**Total RUN: 2250.17 s (37 min 30 s).** Four repeats exceeded 70 s, one was about 70 s, and
+**one (test 3) was 58.66 s, short of the 70 s the procedure specified**.
+
+> **Run 7 is ONE run, not three.** P4.2 and P4.3 were consolidated: its first 600 s *represent* P4.2
+> and its first 1800 s *represent* P4.3. **Those intervals must never be counted as independent
+> hardware runs.** The campaign is seven runs, of which one is long.
+
+All seven completed startup verification, confirmed zero on all three axes, entered HOLD then RUN
+normally, held station, and **ended with their last valid records still in RUN**, with no unexpected
+FAULT and no movement abort.
+
+**A20.4 Different initial positions - 21 of 21 zero confirmations succeeded.**
+
+Pre-zero reported position, degrees relative to the previously reported origin:
+
+| # | Roll | Pitch | Yaw |
+|---|---|---|---|
+| 1 | -0.00 | 0.02 | 0.01 |
+| 2 | **8.30** | 0.14 | **5.35** |
+| 3 | -0.00 | -0.00 | -0.00 |
+| 4 | -0.01 | 0.07 | 0.01 |
+| 5 | -0.04 | 0.07 | -0.00 |
+| 6 | **12.68** | **-0.98** | **-4.94** |
+| 7 | -0.02 | 0.11 | -0.00 |
+
+Post-zero confirmation was **-0.001 deg on every axis except test 1 Yaw at -0.022 deg**, all well
+inside the 0.5 deg tolerance. Runs 2 and 6 started from genuinely displaced positions - up to
+**12.68 deg** on Roll - and zeroed and held exactly as the undisplaced runs did.
+
+> **What this does and does not show.** It demonstrates **reproducible establishment of a LOCAL zero
+> and stationary holding from the initial positions actually tested.** It does **not** validate the
+> mechanical centre, any absolute pointing reference, or the full mechanical travel envelope. The
+> origin remains wherever the payload happened to rest - `GIMBAL-007` is untouched by this.
+
+**A20.5 Six repeated runs: position holding.**
+
+Maximum absolute deviation, GIMB and GHLD combined (degrees):
+
+| # | Roll | Pitch | Yaw |
+|---|---|---|---|
+| 1 | 0.040913 | 0.049314 | 0.045113 |
+| 2 | 0.040913 | 0.049314 | 0.043010 |
+| 3 | 0.040913 | 0.026228 | 0.043010 |
+| 4 | 0.040913 | 0.049314 | 0.043010 |
+| 5 | 0.040913 | 0.049314 | 0.043010 |
+| 6 | 0.040913 | 0.049314 | 0.045113 |
+
+Aggregate over **66,623** valid HOLD/RUN GIMB records: position std 0.011402 / 0.012315 / 0.010952
+deg and RMS 0.011462 / 0.012372 / 0.010986 deg for Roll / Pitch / Yaw.
+
+**`GIMB.Cmd` was exactly 0.0 deg on every record. `Stat` was `0x1` on every valid HOLD/RUN record.
+No growing oscillation envelope.** The repeat-to-repeat spread is at or below one position LSB.
+
+**A20.6 The continuous run: 1812.16 s.**
+
+| Boot-relative | Event |
+|---|---|
+| 12.411 s | `STANDBY -> INIT` |
+| 13.029 s | all axes VERIFIED; `INIT -> ALIGN` |
+| 13.049 s | Zero Setting requested |
+| **13.061 s** | **zero transmission acceptance recorded** |
+| 13.069 s | all axes zero-confirmed; `ALIGN -> HOLD` |
+| **14.070 s** | **`HOLD -> RUN`** |
+| 1826.229 s | last valid GIMB sample, **still in RUN** |
+
+**271,977** valid HOLD/RUN GIMB records, 90,659 per axis. `Cmd` exactly 0.0 and `Stat` `0x1`
+throughout; no unexpected FAULT, no movement abort.
+
+| | Roll | Pitch | Yaw |
+|---|---|---|---|
+| GIMB min / max position | -0.040913 / 0.038823 | -0.049314 / 0.047210 | **-0.066096** / 0.063999 |
+| GIMB max abs error | 0.040913 | 0.049314 | **0.066096** |
+| **GHLD max abs `MxD`** | **0.059805** | 0.049314 | **0.066096** |
+| Position mean | -0.001057 | -0.001085 | -0.001081 |
+| Position std / RMS | 0.012670 / 0.012713 | 0.011587 / 0.011637 | 0.010501 / 0.010557 |
+
+Peak reported velocity 11.879 / 10.284 / 7.597 deg/s; peak reported torque 0.012210 / 0.007326 /
+0.002442 N.m.
+
+> **`GHLD.MxD` earned its place.** Roll's 0.059805 deg peak **was not visible in the ~50 Hz GIMB
+> position record**, whose Roll maximum was 0.040913 deg. Per-feedback maximum tracking caught an
+> excursion that periodic logging missed - a 46 % underestimate had GIMB been the only source. **Any
+> future analysis that uses GIMB alone will understate peak excursion.**
+
+> **Two things the reported numbers are not.** Reported torque is the drive's own figure, **not an
+> independently measured physical torque** (`GIMBAL-006`). And `PVEL` is a commanded limit, **not a
+> guaranteed physical speed bound** - the 11.879 deg/s Roll peak is 2.4x the 5.0 deg/s `PVEL`. That
+> peak cannot be real sustained motion, since position never left +/-0.066 deg; one position LSB
+> differentiated over about 0.18 ms yields 11.9 deg/s, so it is consistent with quantisation noise in
+> the drive's velocity estimate. **Consistent with, not proven to be** - it is unexplained, and it is
+> the one number in A20 that would be worth a direct answer from the vendor.
+
+**A20.7 Long-duration stability: flat, with Yaw improving.**
+
+Position RMS by five-minute RUN interval (deg):
+
+| Interval | Roll | Pitch | Yaw |
+|---|---|---|---|
+| 0-5 min | 0.012269 | 0.011615 | 0.011200 |
+| 5-10 | 0.012763 | 0.011495 | 0.011819 |
+| 10-15 | 0.012838 | 0.011581 | 0.010729 |
+| 15-20 | 0.012754 | 0.011647 | 0.009917 |
+| 20-25 | 0.012751 | 0.011780 | 0.009849 |
+| 25-30 | 0.012874 | 0.011694 | **0.009674** |
+
+Maximum absolute `GHLD.MxD` in the same intervals stays at 0.040913 / 0.049314 / 0.045113 but for
+Roll's single 0.059805 excursion in 15-20 min and Yaw's 0.066096 in 5-10 min.
+
+**No growing displacement envelope and no sustained torque ramp.** The 2026-12-14 failure signature -
+torque climbing while position does not move - **did not appear**. The previously observed divergent
+Yaw oscillation **did not recur**, and Yaw RMS *fell* over the run, from 0.011200 to 0.009674.
+
+All three axes stayed **within 0.07 deg of the local zero** for the whole recorded run, on the
+available GIMB and GHLD observations.
+
+> **0.07 deg is not a requirement, and neither is 0.05 deg.** Both are observations from this bench,
+> this payload and this support. Neither has been justified as an acceptance threshold, and the
+> earlier 0.049314 deg figure must not be back-fitted into one either.
+
+**A20.8 CAN communication. Yaw is still the outlier.**
+
+Six repeats, 84 completed five-second RUN windows, 420.011 s:
+
+| | Roll | Pitch | Yaw |
+|---|---|---|---|
+| TX / RX | 42001 / 41698 | 42001 / 41321 | 42001 / **38575** |
+| RX rate | 99.28 Hz | 98.38 Hz | **91.84 Hz** |
+| Max Gap / Age | 20.920 ms / 11 ms | 20.908 ms / 11 ms | **110.009 ms / 100 ms** |
+| Late / Uns / TxF | 302 / 303 / 0 | 682 / 680 / 0 | **3425 / 3426** / 0 |
+
+Continuous run, 362 windows, 1810 s:
+
+| | Roll | Pitch | Yaw |
+|---|---|---|---|
+| TX / RX | 181000 / 179212 | 181000 / 178467 | 181000 / **162508** |
+| RX rate | 99.01 Hz | 98.60 Hz | **89.78 Hz** |
+| Max Gap / Age | 21.040 ms / 11 ms | 21.006 ms / 11 ms | **70.699 ms / 60 ms** |
+| Late / Uns / TxF | 1785 / 1788 / 0 | 2527 / 2533 / 0 | **18460 / 18492** / 0 |
+
+Yaw specifics: **180 of 362** GHLD windows had Gap > 40 ms; **9 of 362** had Age > 40 ms; **5 of
+90609** RUN GIMB samples had Age > 40 ms.
+
+Combined across all seven runs, 446 windows, 2230.011 s: RX rate 99.06 / 98.56 / **90.17** Hz, max
+Gap 21.040 / 21.006 / **110.009** ms, **TxF 0 on every axis**, and 669,003 FC-side position-command
+submissions with **zero reported TX failures in completed GHLD windows**.
+
+> **Those three counts describe three different measurement methods** - per-window Gap, per-window
+> Age, and per-sample Age - and none is an exhaustive measurement of continuous-time freshness
+> violation. **Gap, sampled Age, wire latency and end-to-end SAR attitude freshness remain four
+> distinct quantities.** And **TX minus RX is not a proven per-command packet loss count**: it is the
+> difference between two counters whose exact semantics have not been established.
+>
+> **SAR ICD 14.7 `ATT_FRESH` <= 40 ms remains NOT VERIFIED.** Yaw's 110.009 ms worst Gap and 100 ms
+> worst Age are the relevant numbers, and they are far outside it. See A18.7 and `GIMBAL-001`.
+
+**A20.9 Internal consistency of the supplied figures. CHECKED LOCALLY, AND IT HOLDS.**
+
+Arithmetic on the numbers in A20, performed here. **This is not a reprocessing of the logs** - it
+tests whether the supplied values are mutually consistent and correctly decoded.
+
+- **All 16 distinct physical values are exact half-integer multiples of their quantisation step.**
+  Position LSB 0.0020983 deg at `PMAX 1.2`: the ten distinct position figures land on 12.5, 18.5,
+  19.5, 20.5, 21.5, 22.5, 23.5, 28.5, 30.5 and 31.5 LSB. Torque LSB 0.0048840 N.m: 0.5, 1.5, 2.5.
+  Velocity LSB 0.0839499 deg/s: 90.5, 122.5, 141.5.
+- **TX matches an exact 100 Hz**: 2230.011 s x 100 = 223,001, the reported figure to the frame.
+- **GIMB counts match an exact 50 Hz**: ~22,200 per axis expected for the repeats against 22,207
+  reported; 90,658 expected for the continuous run against 90,659.
+- **Durations reconcile**: the six repeats sum to 438.01 s against 420.011 s of completed windows -
+  18.00 s in partial windows, 3.00 s per test; the continuous run leaves 2.16 s partial. Total
+  2250.17 s against the reported 2250.16 s.
+- **Yaw's unanswered count equals its RX shortfall exactly**: 181,000 - 162,508 = 18,492, the
+  reported `Uns`.
+
+Every check passes to the LSB and to the frame. **This raises confidence that the figures are
+genuine and correctly decoded; it does not independently verify the hardware behaviour**, which
+would require the BIN files that were deliberately not supplied.
+
+**A20.10 What P4 establishes, and what it does not.**
+
+**Established, under the recorded bench configuration:** repeatable startup across seven boots;
+three-axis zero-setting confirmation, 21 of 21, including from displaced starts; a stable
+`HOLD -> RUN` transition; a continuous zero-position command stream with `Cmd` exactly 0.0 on all
+338,600 records; six repeated stationary holds; one continuous 1812.16 s hold; and **no recurrence of
+the growing oscillation** that failed on 2026-12-14.
+
+**Not established, and not to be implied:**
+
+| Gap | Where it lives |
+|---|---|
+| S3 and S12 | **still NOT RUN** - A19.9 |
+| Normal shutdown from RUN | not implemented, not verified; **all seven logs end in RUN** - `GIMBAL-010` |
+| Mechanical centre / absolute reference | `GIMBAL-007` |
+| Continuous torque limiting | `GIMBAL-006` |
+| Motor temperature, continuous-duty qualification | **the procedure asked for temperature; it was not in the supplied results** |
+| Yaw feedback timing | A20.8, A18.6 |
+| SAR `ATT_FRESH` | A18.7 |
+| Controlled position change, loaded stabilisation | C2-B, not started |
+| Absolute SAR pointing accuracy | no method, no external reference |
+
+> **C2-A success is not flight-readiness qualification.** It is a stationary, supported, unloaded
+> bench result for a mount that cannot yet be moved under command, cannot be stopped cleanly, and has
+> no established mechanical reference.
+
+**A20.11 Deviations from the written procedure.**
+
+| Procedure asked | What happened |
+|---|---|
+| 5 repetitions | **6** - exceeded |
+| 70 s RUN each | five met it; **test 3 was 58.66 s** |
+| P4.2 and P4.3 as separate runs | **consolidated into one 1812.16 s run** |
+| Record drive temperature | **not supplied** |
+| Record the uploaded `.apj` SHA-256 | **not supplied** - githash traceability achieved instead (A20.1) |
+| Read back and record the five gains per axis | configuration stated as retained; **a read-back record was not supplied** |
+
+None of these invalidates the holding result. **The temperature gap is the one that matters for
+future work**: a 30-minute continuous hold is exactly the run that would have characterised thermal
+behaviour, and that opportunity was used without capturing it.
+
+**A20.12 C2-A's protections do NOT carry over to C2-B. `GIMBAL-006` stays open.**
+
+It was suggested during review that the existing 2 deg movement abort plus `TMAX` would be adequate
+protection for small, slow C2-B movements. **That is withdrawn. It was wrong on three counts**, and
+it is recorded here because it is exactly the kind of reasoning that would authorise powered motion
+on protection that does not exist.
+
+| Claimed protection | What it actually is |
+|---|---|
+| **`TMAX` as a torque limiter** | **a feedback encoding range** in the current Pos-Vel path - it scales the 12-bit torque field. It has **never been verified to limit continuous output torque**. `GIMBAL-006` exists for precisely this |
+| **`PVEL` as a speed bound** | a commanded limit, **not a verified physical shaft-speed guarantee**. A20.6's 11.879 deg/s reported peak against `PVEL = 5.0` is unexplained |
+| **The 2 deg movement abort** | detects **displacement from a stationary zero reference**. It bounds **travel, not torque** - A17.5 - so a blocked shaft winding up effort without moving is invisible to it. That is the 2026-12-14 Roll and Pitch failure exactly |
+
+**And the abort does not transfer to C2-B even in principle.** C2-A's supervision assumes the
+commanded position is constant, so any displacement is unintended by definition. **C2-B intentionally
+commands a changing position.** Its supervision must therefore separate *intended* movement from
+*unintended* displacement and from *excessive tracking error* - three cases C2-A never had to tell
+apart, because it only ever had one.
+
+> **Small commanded angles do not make an unverified torque-protection configuration adequate.** The
+> magnitude of the command bounds the intended motion; it bounds nothing about what the drive does
+> when the shaft meets an obstruction, and nothing about sustained current into a stalled winding.
+
+**What follows from this, and what does not.** P5 design work, C2-B software design and offline SITL
+planning **can proceed in parallel** with the torque-protection investigation. **Authorisation of
+powered C2-B hardware movement is a separate decision** and does not follow from design progress.
+See `GIMBAL-006`, which **remains OPEN**.
 
 ## GIMBAL-002 - homing must be redesigned for Pos-Vel, and its values are unmeasured
 

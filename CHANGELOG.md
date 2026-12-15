@@ -21,6 +21,97 @@ A feature exercised only in SITL is **not** hardware-verified. Entries say so ex
 
 ---
 
+## Docs, 2026-12-15 - P4 hardware verification PASSED, seven runs, 2250 s of RUN
+
+`PNU_OFP V5.1.31` unchanged. **Documentation only.** No source, parameter, gain or version change.
+
+> **Provenance.** Hardware logs externally analyzed by ChatGPT; extracted results provided by the
+> operator. Original BIN files were not supplied to Claude for this review. **Nothing here is a
+> reprocessing of the logs**, and none was requested.
+
+**Seven runs, all passed**: six repeats of 78.27, 69.97, 58.66, 82.50, 72.33 and 76.28 s of RUN, plus
+one continuous **1812.16 s** hold. **Total 2250.17 s.** The long run is **one** run - its first 600 s
+represent P4.2 and its first 1800 s P4.3, and those intervals are not independent hardware runs.
+
+All seven completed startup verification, confirmed zero on all three axes, entered HOLD then RUN,
+held station, and **ended with their last valid records still in RUN**, with no unexpected FAULT and
+no movement abort. `GIMB.Cmd` was exactly 0.0 deg on all 338,600 HOLD/RUN records and `Stat` was
+`0x1` throughout. All three axes stayed **within 0.07 deg** of the local zero.
+
+**21 of 21 zero confirmations succeeded**, including runs deliberately started from displaced
+positions - up to **12.68 deg** on Roll - which zeroed and held exactly as the undisplaced runs did.
+That demonstrates reproducible establishment of a **local** zero from the positions actually tested.
+It validates **no** mechanical centre, absolute reference or travel envelope.
+
+**The A18.8 traceability defect is closed for P4.** All seven logs stamp githash `0b2dcbd8`, which
+resolves to a real commit whose **production source is identical to the hardware-tested baseline
+`4610d97110`** - ten files differ and none is production source. The 2026-12-15 16:59 run stamped
+`3f8a4422`, a commit containing **zero** occurrences of the feature it was testing. The P4 binary is
+reconstructible from its own hash; that one was not. **Still missing** is the uploaded `.apj`
+SHA-256, so the chain is githash-complete but not upload-complete.
+
+**The 2026-12-14 failure signature did not reappear.** No growing displacement envelope, no sustained
+torque ramp, and the divergent Yaw oscillation did not recur - Yaw RMS *fell* across the long run,
+0.011200 to 0.009674 deg.
+
+**`GHLD.MxD` earned its place.** Roll's 0.059805 deg peak was invisible to the ~50 Hz GIMB position
+record, whose Roll maximum was 0.040913 deg. Analysis using GIMB alone would have understated peak
+excursion by 46 %.
+
+**Yaw communication remains the outlier and is still unresolved.** Across all seven runs its RX rate
+was **90.17 Hz** against 100 Hz commanded, with a **110.009 ms** worst Gap and 100 ms worst Age,
+against roughly 99 Hz and 21 ms for Roll and Pitch. TxF was 0 on every axis. **SAR ICD 14.7
+`ATT_FRESH` <= 40 ms remains NOT VERIFIED.** Gap, sampled Age, wire latency and end-to-end SAR
+freshness stay four distinct quantities, and TX minus RX is not a proven packet-loss count.
+
+**`MNT1_TYPE` was 0 on every hardware run.** An earlier draft of this entry claimed the A18 run used
+`MNT1_TYPE 15` against P4's 0 and called the sessions configuration-different. **That was wrong** -
+the 15 was read off `Tools/pnu/sitl_can/run_all3.sh:215`, the SITL harness, and attributed to
+hardware, while the correct value sat in the preserved `fc_parameters.txt` already extracted from the
+16:59 log. One consequence survives: with no mount frontend on any hardware run, **the bench-mode
+target-refusal path has never been exercised on hardware** - SITL case S15 is its only evidence, and
+the two must not be conflated.
+
+**C2-A's protections do not carry over to C2-B.** A suggestion during review that the 2 deg movement
+abort plus `TMAX` would be adequate for small, slow C2-B movements is **withdrawn**. `TMAX` in the
+current Pos-Vel path is a **feedback encoding range**, never verified as a continuous torque limiter
+(`GIMBAL-006`, which stays **OPEN**); `PVEL` is not a verified physical shaft-speed guarantee; and
+the movement abort bounds **travel, not torque**, so a blocked shaft winding up effort without moving
+is invisible to it - the 2026-12-14 failure exactly. The abort also does not transfer in principle,
+because C2-B commands a *changing* position and its supervision must separate intended movement from
+unintended displacement and from excessive tracking error. **Small commanded angles do not make an
+unverified torque-protection configuration adequate.** P5 design, C2-B software design and SITL
+planning may proceed in parallel with the torque investigation; **authorising powered C2-B movement
+is a separate decision.**
+
+**One local check was performed on the supplied numbers, and it is arithmetic, not verification.**
+All 16 distinct physical values are exact half-integer multiples of their quantisation step; TX
+matches an exact 100 Hz to the frame; GIMB counts match an exact 50 Hz; the durations reconcile to
+0.01 s; and Yaw's unanswered count equals its RX shortfall exactly. This raises confidence that the
+figures are genuine and correctly decoded. **It does not independently verify hardware behaviour.**
+
+**Deviations from the written procedure** are recorded in A20.11: six repetitions rather than five,
+test 3 at 58.66 s rather than 70 s, P4.2 and P4.3 consolidated, and **drive temperature not
+captured** although section 8 required it. A 30-minute continuous hold was exactly the run that would
+have characterised thermal behaviour.
+
+**S3 and S12 remain NOT RUN.** So do normal shutdown from RUN (`GIMBAL-010` - all seven logs end in
+RUN), mechanical centre (`GIMBAL-007`), continuous torque limiting (`GIMBAL-006`), Yaw feedback
+timing, SAR `ATT_FRESH`, controlled position changes, loaded stabilisation and absolute pointing
+accuracy. **C2-A success is not flight-readiness qualification**: this is a stationary, supported,
+unloaded bench result for a mount that cannot yet be moved under command, cannot be stopped cleanly,
+and has no established mechanical reference.
+
+Files: `ISSUES.md` (**A20** added, `GIMBAL-001` status rewritten, A19 subsections reordered to
+numeric order), `Tools/pnu/test_procedures/P4_c2a_repeat_hold.md` (marked EXECUTED),
+`CHANGELOG.md`.
+
+**Verification: Hardware, externally analyzed.** Seven runs on CubeOrangePlus at githash `0b2dcbd8`.
+**Not verified here:** everything in A20.10, and the hardware behaviour itself, which would need the
+BIN files that were deliberately not supplied.
+
+---
+
 ## Docs, 2026-12-15 - P4 durations restated from RUN entry, not from power-on
 
 `PNU_OFP V5.1.31` unchanged. **Documentation only.** No source, parameter, gain or firmware change.
