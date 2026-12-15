@@ -161,6 +161,48 @@ involved, and its thresholds are explicitly unvalidated.
 
 ---
 
+## Docs, 2026-12-15 - the CubeMars inquiry deferred, and its questions classified
+
+`PNU_OFP V5.1.31` unchanged. **Documentation only. Nothing has been sent to the vendor and nothing
+will be.**
+
+A useful manufacturer response is not expected within the development timeframe, so **no answer is a
+prerequisite for offline software development or SITL.** The document is retained as the record of
+what remains unresolved, marked **NOT SENT, DEFERRED**.
+
+> **Deferring the inquiry does not license assuming the answers.** It remains the case that `TMAX` is
+> **not** a verified torque limit, `PVEL` does **not** guarantee shaft-speed limitation, overcurrent
+> protection is **not** known to be a continuous torque limiter, `SET_ZERO` persistence is
+> **unknown**, a small envelope does **not** prevent excessive torque, and a stationary displacement
+> abort does **not** provide stall protection. Nor is feedback availability after EXIT MOTOR CONTROL
+> MODE established. **`GIMBAL-006` stays OPEN.**
+
+Each question is classified: **two are unresolved protection limitations**, two are **avoidable
+through architecture**, one partly so, and five are answerable by our own future controlled
+verification.
+
+**The two that remain are question 2** - continuous torque limiting, stall and I2t, which is
+`GIMBAL-006` - **and question 7**, whether command and feedback share an origin in position-velocity
+mode, which is the common-mode assumption underneath every displacement check the FC has.
+
+**The P5 session-local design retired the zero-persistence questions outright**, which is the one
+place a design decision eliminated a vendor dependency instead of waiting on it. Those questions
+become unavoidable again for calibrated mechanical zero, under `GIMBAL-007`.
+
+Protection concepts that avoid needing question 2 answered are assessed in P5. **The most promising
+is effort-versus-motion supervision** - reported torque rising while measured position does not
+change - because it uses data already logged and targets the failure actually observed. **It is
+detection, not limitation, and would not close `GIMBAL-006` on its own.**
+
+> **A vendor response being unavailable is not a reason to authorise powered movement.**
+
+Files: `Tools/pnu/vendor_queries/cubemars_gl60ii_2026-12-15.md`, `CHANGELOG.md`.
+
+**Verification: None, and none applies.** A list of questions and their disposition. **Not sent**, no
+answer received or assumed.
+
+---
+
 ## Docs, 2026-12-15 - P5 proposed: a temporary externally measured mechanical centre
 
 `PNU_OFP V5.1.31` unchanged. **Design proposal only. Nothing is implemented and nothing is
