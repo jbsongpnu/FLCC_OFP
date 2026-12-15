@@ -3960,7 +3960,10 @@ tests continuing to pass is the evidence that `GZRO` did not disturb them:
 | `test_pmu_model.py`, `test_fake_pmu.py`, `test_fake_sar.py`, `test_mav_tap.py` | **17 / 47 / 29 / 15 passed** |
 | CubeOrangePlus build | passes, 211408 bytes flash free |
 
-**237 tests, all passing. No regression.**
+**243 tests, all passing. No regression.** C++ 97 (59 + 10 + 2 + 12 + 14), Python 146
+(38 + 17 + 47 + 29 + 15). **An earlier draft of this section said 237**, which was the correct total
+*before* the six `test_fake_gimbal.py` additions below; the component figures were updated and the
+total was not. Corrected 2026-12-15 after the counts were re-run.
 
 **A19.5 The SITL cases. EXECUTED 2026-12-15.**
 
@@ -3973,28 +3976,105 @@ frame-level capture of `vcan0`.
 |---|---|---|---|
 | S1 | `GZRO = 0` leaves the shipped path unchanged | **PASS** | **0** zero universals on the bus; `ALIGN -> HOLD (seeded from fresh measurement)` |
 | S2 | `GZRO = 1, GRUN = 0` refuses the backend | **PASS** | `PNU_GZRO needs PNU_GRUN = 1` |
-| S3 | No zeroing while armed | **NOT RUN** | C2-A reports unhealthy all session, so arming needs `ARMING_SKIPCHK` and a motor setup the gimbal harness does not build. Code-reviewed only: the check is at the `zero_diag_send()` call |
-| S4 | **No positive speed limit before all three confirm** | **PASS** | last `SET_ZERO` t=3.8750, first non-zero `v_des` t=3.9091. **All 17 Pos-Vel frames before the last zero carried `v_des = 0.0` exactly** |
+| S3 | No zeroing while armed | **NOT RUN** | **attempted 2026-12-15 and refused by the vehicle**: `MAV_CMD_COMPONENT_ARM_DISARM` returned result 4 (FAILED) and the GCS reported `PreArm: Mount: not healthy`, which `ARMING_CHECK = 0` did not suppress. **The condition under test blocks arming outright**, so the armed branch is unreachable from a C2-A session. See A19.9 |
+| S4 | **No positive speed limit before all three confirm** | **PASS, re-established in the strong form** | the first capture showed only that frames *before the zero* carried `v_des = 0.0`, which is the weaker claim. **Re-captured with per-axis feedback decoding**: the limit opens 596 us after the last of three post-zero answers and one command tick after a `v_des = 0.0` tick. Full ordering in A19.8 |
 | S5 | Baseline taken after transmission acceptance | **PASS** | `zero roll sent, base f132` then `post -0.001 deg f133` - confirmation came from a strictly later frame |
 | S6 | **A first out-of-tolerance sample is not an immediate failure** | **PASS** | first post-zero sample **`0.999 deg`**, outside the 0.5 deg tolerance. **No abort** |
 | S7 | The window accepts a later valid sample | **PASS** | same run: `confirmed -0.001 deg`, then `all 3 axes zero-confirmed`, `ALIGN -> HOLD`. **Before the correction this run would have faulted at the first sample** |
 | S8 | Confirmation timeout produces FAULT | **PASS** | held at `0.999 deg` throughout; `zero roll FAILED at 0.999 deg`, `ALIGN -> FAULT (zero confirmation timeout)`. **HOLD was never entered, so no speed limit ever opened** |
 | S9 | A confirmed axis tolerates a small later offset | **PASS** | confirmed at `-0.001`, then a persistent `+0.19 deg`. No abort, no re-zero, no FAULT across three RUN windows |
-| S10 | Movement abort active in HOLD **and** in RUN | **PASS, both** | RUN: `C2 roll moved 4.92 deg, aborting`, `RUN -> FAULT`. HOLD: `C2 pitch moved 3.98 deg, aborting`, `HOLD -> FAULT` |
+| S10 | Movement abort active in HOLD **and** in RUN | **PASS, both** | RUN: `C2 roll moved 4.92 deg`, `RUN -> FAULT`. HOLD: `C2 pitch moved 3.98 deg`, `HOLD -> FAULT`. **Both stimuli were instantaneous teleports, so neither value measures the threshold** - they are the size of the injected step. A staircase ramp measured it properly: see A19.8 |
 | S11 | The movement reference is not reset at window boundaries | **PASS** | S9's `GHLD.MxD` for Roll reads **0.1983 in the HOLD window and in all three RUN windows**. A re-seeded reference would have dropped it to about 0 |
-| S12 | A pending zero is dropped by an all-axis disable | **NOT RUN** | the queue-to-transmit window is about one 10 ms tick and SITL offers no hook to force a fault inside it. **Weak supporting evidence only**: no `SET_ZERO` follows a `DISABLE` in any run, including S8 and S10 |
+| S12 | A pending zero is dropped by an all-axis disable | **NOT RUN** | the queue-to-transmit window measured **6 ms** (`zero req` 997.000, `zero sent` 997.006) and SITL offers no hook inside it. **Weak supporting evidence only**: no `SET_ZERO` follows a `DISABLE` in any run, including S8 and S10. Feasibility of closing it assessed in A19.9 |
 | S13 | No automatic retry within one boot | **PASS** | exactly **one** `SET_ZERO` per axis id across the whole capture: `0x101`, `0x102`, `0x103` - one each |
 | S14 | HOLD target is 0.0 rad, HOLD -> RUN has no discontinuity | **PASS** | `p_des` was **exactly 0.000000000 on all 6077 Pos-Vel frames**, min equal to max, across the transition |
 | S15 | Mount commands refused for the whole session | **PASS** | `C2 bench mode, roll target refused` at tick 1 and still at tick 1501 |
 | S16 | C1 and `GRUN = 0` paths unaffected | **PASS** | C1 commissioning runs normally, **0** zero universals sent |
 
-**14 PASS, 0 FAIL, 2 NOT RUN.** Neither NOT RUN is a firmware limitation: S3 needs an arming setup
-this harness does not build, S12 needs a hook into a 10 ms window.
+**14 PASS, 0 FAIL, 2 NOT RUN. The matrix is NOT fully verified** and must not be described as such.
+S3 and S12 are assessed in A19.9; **S3's status changed on re-examination** - it is not merely
+unattempted, it is unreachable, because C2-A's own unhealthy report blocks arming.
 
 > **S6, S7 and S8 are the ones that matter most**, because they are regression tests for the
 > confirmation-window correction made on 2026-12-14 before the hardware run. In the pre-correction
 > code S6's `0.999 deg` first sample would have aborted the session immediately. **No defect was
 > found in the production code, and none of it was changed.**
+
+**A19.8 S4 and S10 re-examined. Two results were weaker than first reported.**
+
+**S4 as first captured proved the wrong thing.** "Every Pos-Vel frame *before* the last `SET_ZERO`
+carried `v_des = 0.0`" is nearly tautological - the limit had no reason to be open yet. The
+requirement is stronger: **no positive speed limit until all three axes have confirmed using
+post-zero feedback.** The first capture could not establish it, because all three drives answer on
+one arbitration id (`_master_id`) with the axis in **D0's low nibble**, and the capture discarded the
+payload. Every answer logged as an anonymous `id=0x000`.
+
+Re-captured with the nibble decoded, on one epoch clock:
+
+| Epoch | Event |
+|---|---|
+| `...996.995273 / .995295 / .995300` | `SET_ZERO` to roll, then pitch, then yaw |
+| `...997.001573 / .001596 / .001601` | Pos-Vel to all three, **`v_des = +0.000000`** - limit still shut |
+| `...997.014457 / .014483 / .014489` | **feedback from roll, pitch and yaw**, status `0x1` - the post-zero answers |
+| `...997.015085 / .015099 / .015105` | Pos-Vel to all three, **`v_des = +0.087266`** - the limit opens |
+
+**The limit opened 596 us after the last of the three post-zero answers**, 19.8 ms after the last
+`SET_ZERO`, and on the command tick immediately following a tick that still carried zero. Exactly one
+round of feedback from all three axes sits between the zero and the open. The frame counters agree
+and are clock-independent: `base f133` at transmission acceptance, `post f134` at confirmation.
+
+> **The statustext timestamps cannot be used for sub-tick ordering.** They are stamped when the GCS
+> relay receives them: the `zero confirmed` lines read `...997.019`, *after* the `...997.015` frame
+> they logically precede. The bus capture is the authority for frame order; statustext is not.
+
+**S10's two headline numbers measure the stimulus, not the threshold.** `pos AXIS DEG` teleports -
+`axis.pos_rad = radians(...)`, `vel_rads = 0`. The axis never passed through 2 deg; it appeared
+beyond it. So `4.92` and `3.98` are the size of the injected step as first seen, short of the
+commanded 5.00 and 4.00 only because the model had begun driving back at PVEL 5 deg/s - 0.08 deg is
+16 ms of return, 0.02 deg is 4 ms, both about one 20 ms feedback interval.
+
+A staircase ramp measures the threshold properly. Roll frozen, then stepped:
+
+| Step | Held | Result |
+|---|---|---|
+| 0.5, 1.0, 1.5, 1.8 deg | ~600 ms each | no abort |
+| **1.95 deg** | **606 ms** | **no abort** - below 2.0, correctly tolerated |
+| **2.05 deg** | **15 ms** | **`C2 roll moved 2.05 deg, aborting`, `RUN -> FAULT`** |
+
+**The threshold is sharp at 2.0 deg and detection costs under one feedback interval.** The reported
+figure is the true displacement, with no accumulated overshoot.
+
+Disable timing, from the bus rather than from statustext: in the HOLD case the fake received all
+three `DISABLE` universals in the **same millisecond** as the abort; in the RUN case it received them
+**6 ms before** the abort statustext was even relayed.
+
+**A19.9 S3 and S12 cannot be closed by test infrastructure alone.**
+
+**S3 is unreachable, not merely unattempted.** Arming was attempted on 2026-12-15 against a live C2-A
+session: `MAV_CMD_COMPONENT_ARM_DISARM` returned **result 4, FAILED**, with `PreArm: Mount: not
+healthy`, and `ARMING_CHECK = 0` did not suppress it. **C2-A reports the mount unhealthy for its
+whole life, so the vehicle cannot be armed while the condition under test holds.** That is a stronger
+protection than the check itself, and it is why the check is unreachable: the armed branch of
+`zero_diag_send()` is defence in depth behind a gate that already refuses. Reaching it would need the
+mount made to report healthy, which is a production change and would remove the outer protection to
+test the inner one.
+
+**S12's observable is private.** `queue_zero()` and `queue_enable()` are **protected** and touch no
+GCS, so a test subclass can call them - the harness limit that blocks most of A19.3 does not apply
+here. But `_pending` is **private**, and `axis_pending()`, though protected, returns only "something
+is queued on this axis"; it cannot tell a surviving `PENDING_ZERO` from the `PENDING_DISABLE` that
+replaced it. Distinguishing them needs the transmit path, which needs a CAN driver. **Closing S12
+would require either a production accessor or friend declaration, or a CAN-level harness** - and a
+production change to prove a production fix is the wrong trade for a one-line defensive mask.
+
+A SITL route exists but is probabilistic: the fake would need a `--fault-at-ms` option, and because
+the zero is queued at a repeatable moment after boot, roughly 20 to 30 boots with jittered injection
+would be expected to land one fault inside the measured **6 ms** window. That is honest test
+infrastructure with no production change, and it is **proposed, not done**.
+
+> **Both remain open, and the matrix must not be called fully verified.** The `PENDING_ZERO` mask in
+> `queue_enable()` is to this day supported only by code review and by the negative observation that
+> no `SET_ZERO` follows a `DISABLE` in any run.
 
 **A19.7 The fake-gimbal enhancement. OPT-IN, DEFAULT OFF.**
 

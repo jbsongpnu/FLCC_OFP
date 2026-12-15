@@ -21,6 +21,63 @@ A feature exercised only in SITL is **not** hardware-verified. Entries say so ex
 
 ---
 
+## Docs, 2026-12-15 - the P3 test count corrected, and S4 and S10 re-established
+
+`PNU_OFP V5.1.31` unchanged. **Documentation only** - no source change. Prompted by review of the
+committed P3 results, which found one arithmetic error and two results that proved less than claimed.
+
+**The regression total was wrong: 243, not 237.** 237 was correct *before* the six
+`test_fake_gimbal.py` additions. The component figures were updated to post-enhancement values and
+the total was not. Every suite was re-run: C++ 97 (59 + 10 + 2 + 12 + 14), Python 146
+(38 + 17 + 47 + 29 + 15). The error is recorded in A19.4 rather than quietly overwritten.
+
+**S4 proved the weaker claim.** "Every Pos-Vel frame *before* the last `SET_ZERO` carried
+`v_des = 0.0`" is nearly tautological; the requirement is that no positive speed limit goes out until
+all three axes confirm **using post-zero feedback**. The original capture could not establish it,
+because all three drives answer on one arbitration id with the axis in **D0's low nibble**, and the
+capture discarded the payload - every answer logged as an anonymous `id=0x000`. Re-captured with the
+nibble decoded, the limit opens **596 us after the last of three post-zero answers**, 19.8 ms after
+the last `SET_ZERO`, and on the command tick immediately after one that still carried zero. Exactly
+one round of feedback from all three axes sits in between.
+
+**Statustext timestamps are relay-stamped** and cannot order events at sub-tick resolution: the
+`zero confirmed` lines read 997.019, *after* the 997.015 frame they logically precede. The bus
+capture is the authority for frame order. Noted so the hardware analysis does not repeat the mistake.
+
+**S10's headline numbers measure the stimulus, not the threshold.** `pos AXIS DEG` teleports, so the
+axis never passed through 2 deg - 4.92 and 3.98 are the injected step as first seen, short of the
+commanded 5.00 and 4.00 only because the model had begun driving back at PVEL 5 deg/s. A staircase
+ramp measures it properly: **1.95 deg held 606 ms with no abort, 2.05 deg aborted within 15 ms**
+reporting the true displacement. The threshold is sharp at 2.0 deg and detection costs under one
+feedback interval.
+
+**S3's status changed on re-examination: it is unreachable, not merely unattempted.** Arming was
+attempted against a live C2-A session and refused - result 4, `PreArm: Mount: not healthy`, which
+`ARMING_CHECK = 0` did not suppress. C2-A reports the mount unhealthy for its whole life, so the
+armed branch is defence in depth behind a gate that already refuses, and reaching it would mean
+making the mount report healthy: a production change that removes the outer protection to test the
+inner one.
+
+**S12 cannot be closed by test infrastructure alone.** `queue_zero()` and `queue_enable()` are
+protected and touch no GCS, so a test subclass can call them - but `_pending` is private, and
+`axis_pending()` cannot tell a surviving `PENDING_ZERO` from the `PENDING_DISABLE` that replaced it.
+A SITL route exists and is probabilistic, needing a `--fault-at-ms` option and roughly 20 to 30
+jittered boots against the measured **6 ms** queue-to-transmit window. **Proposed, not done.**
+
+> **The 16-case matrix must not be described as fully verified.** Two cases remain NOT RUN, and the
+> `PENDING_ZERO` mask is still supported only by code review and by the negative observation that no
+> `SET_ZERO` follows a `DISABLE` in any run.
+
+Files: `ISSUES.md` (**A19.4** and **A19.5** corrected, **A19.8** and **A19.9** added), `CHANGELOG.md`.
+
+**Verification: SITL.** Three targeted re-runs on `vcan0` against the unmodified baseline
+`4610d97110`: a frame capture with per-axis feedback decoding, a staircase displacement ramp, and an
+arming attempt. All five test suites re-run for the count. **No production code was changed**, and no
+new case passed that had not passed before - two existing passes were re-established on better
+evidence and one NOT RUN was explained.
+
+---
+
 ## Tools, 2026-12-15 - GZRO validated in SITL, 14 of 16 cases, and the test infrastructure for it
 
 `PNU_OFP V5.1.31` unchanged. **No production code was changed.** The firmware under test is the
@@ -73,8 +130,9 @@ Files: `libraries/AP_PNUGimbal/tests/test_pnugimbal_backend.cpp`,
 `Tools/pnu/sitl_can/test_fake_gimbal.py`, `Tools/pnu/sitl_can/run_all3.sh`,
 `ISSUES.md` (**A19** rewritten, **GIMBAL-010** added), `CHANGELOG.md`.
 
-**Verification: SITL and Unit test.** 237 tests pass with no regression - 97 C++ across five binaries
-and 146 Python across five suites, `test_fake_gimbal.py` up from 32 to 38. flake8 clean.
+**Verification: SITL and Unit test.** 243 tests pass with no regression - 97 C++ across five binaries
+(59 + 10 + 2 + 12 + 14) and 146 Python across five suites (38 + 17 + 47 + 29 + 15),
+`test_fake_gimbal.py` up from 32 to 38. The pre-enhancement total was 237. flake8 clean.
 CubeOrangePlus builds.
 
 **Not verified:** the two NOT RUN cases above. SITL is not hardware: the fake gimbal's timing,
