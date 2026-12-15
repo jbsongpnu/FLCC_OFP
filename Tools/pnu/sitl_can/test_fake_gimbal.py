@@ -572,21 +572,6 @@ def test_the_mechanical_limits_match_appendix_1():
         assert near(math.degrees(axis.stop_low), -want, 1e-9), axis.name
 
 
-if __name__ == '__main__':
-    failures = 0
-    for name, fn in sorted(globals().items()):
-        if not name.startswith('test_') or not callable(fn):
-            continue
-        try:
-            fn()
-            print('PASS  %s' % name)
-        except AssertionError as err:
-            failures += 1
-            print('FAIL  %s  %s' % (name, err))
-    print('%s' % ('all passed' if failures == 0 else '%u FAILED' % failures))
-    sys.exit(1 if failures else 0)
-
-
 # ---------------------------------------------------------------------------
 # GIMBAL-001 A19 : the opt-in post-zero reporting bias, for the GZRO confirmation
 # window.  The point of every test here is that the DEFAULT is a no-op - the bias
@@ -672,3 +657,18 @@ def test_unzeroed_axis_is_never_biased():
     for _ in range(5):
         axis.fb_count += 1
         assert _near(axis.reported_tx_rad(), axis.reported_rad())
+
+
+if __name__ == '__main__':
+    failures = 0
+    for name, fn in sorted(globals().items()):
+        if not name.startswith('test_') or not callable(fn):
+            continue
+        try:
+            fn()
+            print('PASS  %s' % name)
+        except AssertionError as err:
+            failures += 1
+            print('FAIL  %s  %s' % (name, err))
+    print('%s' % ('all passed' if failures == 0 else '%u FAILED' % failures))
+    sys.exit(1 if failures else 0)
