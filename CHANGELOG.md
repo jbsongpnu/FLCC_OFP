@@ -21,6 +21,47 @@ A feature exercised only in SITL is **not** hardware-verified. Entries say so ex
 
 ---
 
+## Docs, 2026-12-15 - P4 durations restated from RUN entry, not from power-on
+
+`PNU_OFP V5.1.31` unchanged. **Documentation only.** No source, parameter, gain or firmware change.
+
+The P4 procedure stated phase P4.1 as "~70 s, matching 2026-12-15" without saying which clock, and
+that was ambiguous in the worst direction. **The 67.6 s figure quoted for the successful run is the
+log span, not holding time.** Read from the log itself:
+
+| Log time | Event |
+|---|---|
+| `12.426 s` | `STANDBY -> INIT`, the `GDLY = 12000` delay elapses |
+| `13.044 s` | `INIT -> ALIGN` |
+| `13.184 s` | all three axes zero-confirmed, `ALIGN -> HOLD`, speed limit opens |
+| `14.194 s` | **`HOLD -> RUN`** |
+| `67.604 s` | last `GIMB` sample |
+
+**Pre-RUN overhead is about 14.2 s and actual RUN duration was 53.410 s.** Run as 70 s of *log* time,
+P4.1 would have yielded about 56 s of RUN - barely past the 53.41 s already achieved - and the
+reproducibility phase would have re-measured what is already known instead of extending it.
+
+**Every P4 duration is now RUN duration, measured from `HOLD -> RUN`:** P4.1 70 s per repetition,
+P4.2 10 minutes, P4.3 30 minutes subject to the preceding results and to applicable thermal and
+continuous-operation limits. The approximate log span is given beside each so the bench knows how
+long to stay energised, and the procedure now requires the `HOLD -> RUN` timestamp to be recorded for
+every repetition.
+
+**The 0.049314 deg figure is relabelled.** Its measurement window was **about 54.42 s of HOLD and RUN
+combined** - 2722 samples at 50 Hz from `ALIGN -> HOLD` at 13.184 s to the last sample at 67.604 s -
+**of which 53.41 s was RUN**. It was never derived from the 67.604 s log span, which includes 14.194 s
+before the axes were commanded to hold. It remains **one observation from one short supported-bench
+run**, not an acceptance requirement and not a verified SAR pointing accuracy.
+
+**S3 and S12 remain NOT RUN** and the 16-case matrix is still not fully verified.
+
+Files: `Tools/pnu/test_procedures/P4_c2a_repeat_hold.md`, `CHANGELOG.md`.
+
+**Verification: None required.** Durations and transition timestamps read directly from
+`2026-12-15 16-59-05.bin`. The procedure has still not been executed.
+
+---
+
 ## Tools, 2026-12-15 - a bench procedure for the C2-A repeat and endurance test
 
 `PNU_OFP V5.1.31` unchanged. **Documentation only.** No source, parameter or motor change. **Not yet

@@ -1,7 +1,7 @@
 # P4 - C2-A repeat and endurance hold, bench procedure
 
 **Purpose.** Establish whether the 2026-12-15 C2-A stationary-hold result **reproduces across power
-cycles** and **holds for longer than 67 s**. Nothing here tunes anything.
+cycles** and **holds for longer than the 53.41 s of RUN it achieved**. Nothing here tunes anything.
 
 **Status.** DRAFT, awaiting approval. Not yet executed.
 **Prerequisite reading:** `ISSUES.md` A18 (hardware history), A19 (SITL matrix), `GIMBAL-010`.
@@ -131,16 +131,36 @@ or felt that was not present on 2026-12-15.
 
 ## 7. Duration and repetitions
 
-| Phase | Duration | Repetitions | Purpose |
-|---|---|---|---|
-| **P4.1 reproducibility** | ~70 s, matching 2026-12-15 | **5**, each a full power cycle | does the result repeat? |
-| **P4.2 endurance** | **10 min** | 1 | does it hold past 67 s? |
-| **P4.3 extended** | **30 min** | 1, **only if P4.1 and P4.2 are clean** | thermal and slow drift |
+> **Every duration below is RUN duration, measured from the `HOLD -> RUN` transition**, not from
+> power-on and not from the start of the log. The two differ by the pre-RUN overhead in the table
+> that follows, and conflating them is how a repeat test ends up re-measuring what is already known.
+
+| Phase | **RUN duration** | Approx. log span | Repetitions | Purpose |
+|---|---|---|---|---|
+| **P4.1 reproducibility** | **70 s** | ~84 s | **5**, each a full power cycle | does the result repeat, and does it beat 53.41 s? |
+| **P4.2 endurance** | **10 min** | ~10 min 14 s | 1 | does it hold far past 53.41 s? |
+| **P4.3 extended** | **30 min** | ~30 min 14 s | 1, **only if P4.1 and P4.2 are clean, and subject to thermal and continuous-operation limits** | thermal and slow drift |
+
+**Pre-RUN overhead, measured on the 2026-12-15 run at `GDLY = 12000`:**
+
+| Log time | Event |
+|---|---|
+| `12.426 s` | `STANDBY -> INIT` - the `GDLY` startup delay elapses |
+| `13.044 s` | `INIT -> ALIGN` - probe and verify complete |
+| `13.184 s` | all three axes zero-confirmed; `ALIGN -> HOLD`; speed limit opens |
+| `14.194 s` | **`HOLD -> RUN`** - the 1000 ms initial hold completes |
+
+**Overhead is about 14.2 s**, of which 12 s is `GDLY` alone. Add it to each RUN duration above to get
+the wall-clock the bench must stay energised. **Start the holding clock at `HOLD -> RUN`**, and
+record that timestamp explicitly for every repetition.
+
+> **P4.1 at 70 s of RUN is deliberately longer than the 53.41 s already achieved.** Run as 70 s of
+> *log* time it would yield only about 56 s of RUN and would establish almost nothing new.
 
 **Full power cycle between repetitions** - both FC and motors - so each run re-zeroes from cold.
 **Stop the campaign on the first failure** and preserve the log; do not retry to get a clean set.
 
-**Watch temperature in P4.2 and P4.3.** The 2026-12-15 run was 67 s and says nothing about thermal
+**Watch temperature in P4.2 and P4.3.** The 2026-12-15 run held for 53.41 s of RUN and says nothing about thermal
 behaviour. Rising drive temperature with a stationary payload is a finding.
 
 ## 8. Required data
@@ -213,14 +233,19 @@ support. Remove motor power anyway before approaching, then download the log.
 **P4 has no formal acceptance threshold, and this procedure does not create one.**
 
 The 2026-12-15 worst error of **0.049314 deg** (Pitch, 2722 samples/axis) is **an observed
-measurement from a single 67 s run on a supported bench**. It is **not** an acceptance requirement,
+measurement from a single short run on a supported bench**. Its measurement window was **about
+54.42 s of HOLD and RUN combined** - 2722 samples at 50 Hz, counted from `ALIGN -> HOLD` at 13.184 s
+to the last sample at 67.604 s - **of which 53.41 s was RUN**. It is **not** derived from the
+67.604 s log span, which includes 14.194 s before the axes were ever commanded to hold.
+It is **not** an acceptance requirement,
 **not** a verified SAR pointing accuracy, and **not** a specification to test against. Quoting it as
 a pass criterion would convert one observation into a requirement nothing has justified.
 
 What P4 can establish:
 
 1. **Reproducibility** - 5 power cycles behave alike.
-2. **Endurance** - the hold survives well past 67 s without drift, oscillation or thermal trouble.
+2. **Endurance** - the hold survives well past 53.41 s of RUN without drift, oscillation or thermal
+   trouble.
 3. **Zero-setting reliability** - confirmation succeeds on the first attempt every time.
 4. **A verified flashed binary** - closing the P1 gap.
 
