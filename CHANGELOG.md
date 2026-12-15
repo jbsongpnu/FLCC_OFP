@@ -21,6 +21,43 @@ A feature exercised only in SITL is **not** hardware-verified. Entries say so ex
 
 ---
 
+## Tools, 2026-12-15 - a bench procedure for the C2-A repeat and endurance test
+
+`PNU_OFP V5.1.31` unchanged. **Documentation only.** No source, parameter or motor change. **Not yet
+executed** - the procedure is a draft awaiting approval, and nothing in it is a test result.
+
+`Tools/pnu/test_procedures/P4_c2a_repeat_hold.md` asks two questions the single successful run could
+not answer: does the result **reproduce across power cycles**, and does it hold **past 67 s**. Five
+full power cycles at about 70 s, then 10 minutes, then 30 minutes only if the first two phases are
+clean, stopping the campaign on the first failure rather than retrying for a clean set.
+
+**No gain tuning is requested.** The five values per axis are listed to be read back and recorded, and
+a difference is to be reported rather than corrected. Nothing is written to any drive and the spare
+fourth motor appears nowhere in the procedure.
+
+**Termination is the part with no good option.** `GIMBAL-010` says there is no operator-accessible
+normal DISABLE from a healthy RUN, so a successful run ends by confirming the mechanical support,
+standing clear, and removing motor power at the independent disconnect with the FC still in RUN. The
+procedure forbids provoking a FAULT to stop: it removes holding torque just the same, and it writes a
+failure into the record of a success. **No shutdown path is assumed to exist and none is proposed.**
+
+Three gaps the earlier run left open are made explicit requirements: **capture the upload record**,
+since the 2026-12-15 flashed binary was never independently verified; **record drive temperature**,
+about which 67 s says nothing; and **check whether Yaw's startup clustering repeats**, since 73 of its
+101 worst answers fell in the initial HOLD window and that is still unexplained.
+
+> **The procedure deliberately defines no acceptance threshold.** The 0.049314 deg worst error is
+> recorded as one observation from one 67 s supported-bench run - not a requirement, not a verified
+> SAR pointing accuracy, and not a criterion to test against. A pointing-accuracy figure would need a
+> defined measurement method and an external reference, and this bench has neither.
+
+Files: `Tools/pnu/test_procedures/P4_c2a_repeat_hold.md` (new), `CHANGELOG.md`.
+
+**Verification: None, and none is possible.** A written procedure. It has not been executed, and its
+expected messages are quoted from the 2026-12-15 log and the SITL runs rather than predicted.
+
+---
+
 ## Docs, 2026-12-15 - the P3 test count corrected, and S4 and S10 re-established
 
 `PNU_OFP V5.1.31` unchanged. **Documentation only** - no source change. Prompted by review of the
