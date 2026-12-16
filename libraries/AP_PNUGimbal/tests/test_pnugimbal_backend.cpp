@@ -1387,10 +1387,10 @@ TEST(PNUGimbalBench, B2_PeakCommandRateMatchesSlewAtEveryRequestedValue)
         for (uint32_t t = step; t < (uint32_t)(2.5f * b.period() * 1000.0f); t += step) {
             float cmd[AP_PNUGIMBAL_NUM_AXES];
             if (b.update(t, cmd, true) != Bench::Phase::MOVING) { break; }
-            const float rate = fabsf(cmd[AP_PNUGIMBAL_AXIS_ROLL] - prev) /
+            const float rate = fabsf(cmd[Bench::order(0)] - prev) /
                                ((float)step * 1.0e-3f);
             if (rate > worst) { worst = rate; }
-            prev = cmd[AP_PNUGIMBAL_AXIS_ROLL];
+            prev = cmd[Bench::order(0)];
         }
         // the discrete difference slightly under-reads the true peak; a few percent
         EXPECT_NEAR(slew, worst, slew * 0.05f) << "peak command rate at SLEW " << slew;
@@ -1440,9 +1440,12 @@ TEST(PNUGimbalBench, B5_RollThenYawThenPitchOneAtATime)
     for (uint8_t i = 0; i < Bench::SLOTS; i++) {
         EXPECT_EQ(Bench::order(i), tr.order[i]) << "slot " << (unsigned)i;
     }
-    // ROLL IS ALWAYS FIRST, in both profiles - the Roll-only variant is this same table
-    // stopped after one slot rather than a second ordering.
-    EXPECT_EQ(AP_PNUGIMBAL_AXIS_ROLL, tr.order[0]);
+    // THE FIRST SLOT IS WHAT THE BUILT PROFILE SAYS IT IS.  In the three-axis and
+    // Roll-only builds that is Roll - the Roll-only variant being this same table stopped
+    // after one slot rather than a second ordering - and in a Yaw-only or Pitch-only
+    // build it is that axis.  Asserting against order(0) is what makes this one test
+    // cover every profile instead of only the two that start with Roll.
+    EXPECT_EQ(Bench::order(0), tr.order[0]);
     EXPECT_EQ(0, tr.simultaneous) << "no tick may command two axes away from zero";
 }
 
@@ -1488,7 +1491,7 @@ TEST(PNUGimbalBench, B7_SchedulerJitterDoesNotDistortTheWaveform)
         if (t < (uint32_t)(2.0f * even.period() * 1000.0f)) {
             const float want = Bench::AMPLITUDE_DEG *
                 sinf((float)M_2PI * ((float)t * 1.0e-3f) / even.period());
-            ASSERT_NEAR(want, a[AP_PNUGIMBAL_AXIS_ROLL], 1e-4f) << "at " << t << " ms";
+            ASSERT_NEAR(want, a[Bench::order(0)], 1e-4f) << "at " << t << " ms";
         }
     }
 }
@@ -1722,15 +1725,28 @@ TEST(PNUGimbalBench, B25_TheBuiltProfileIsTheOneItClaimsToBe)
     EXPECT_EQ(1, (int)Bench::SLOTS);
     EXPECT_EQ(1, (int)Bench::CYCLES);
     EXPECT_STREQ("roll only, PRELIMINARY", Bench::order_str());
+    EXPECT_EQ(AP_PNUGIMBAL_AXIS_ROLL, Bench::order(0));
+#elif PNU_GIMBAL_BENCH_YAW_ONLY
+    EXPECT_EQ(1, (int)Bench::SLOTS);
+    EXPECT_EQ(1, (int)Bench::CYCLES);
+    EXPECT_STREQ("yaw only, TUNING", Bench::order_str());
+    EXPECT_EQ(AP_PNUGIMBAL_AXIS_YAW, Bench::order(0));
+#elif PNU_GIMBAL_BENCH_PITCH_ONLY
+    EXPECT_EQ(1, (int)Bench::SLOTS);
+    EXPECT_EQ(1, (int)Bench::CYCLES);
+    EXPECT_STREQ("pitch only, TUNING", Bench::order_str());
+    EXPECT_EQ(AP_PNUGIMBAL_AXIS_PITCH, Bench::order(0));
 #else
     EXPECT_EQ((int)AP_PNUGIMBAL_NUM_AXES, (int)Bench::SLOTS);
     EXPECT_EQ(2, (int)Bench::CYCLES);
     EXPECT_STREQ("roll-yaw-pitch", Bench::order_str());
-#endif
-    // INVARIANT ACROSS BOTH: slot 0 is Roll, the amplitude is 10 deg, and the settle
-    // interval is 2 s.  The variant changes how many slots run and how many cycles each
-    // runs, and nothing else about the trajectory.
     EXPECT_EQ(AP_PNUGIMBAL_AXIS_ROLL, Bench::order(0));
+    EXPECT_EQ(AP_PNUGIMBAL_AXIS_YAW,   Bench::order(1));
+    EXPECT_EQ(AP_PNUGIMBAL_AXIS_PITCH, Bench::order(2));
+#endif
+    // INVARIANT ACROSS ALL FOUR: the amplitude is 10 deg and the settle interval is 2 s.
+    // A selector changes WHICH axis runs and how many slots and cycles; it changes
+    // nothing about the trajectory arithmetic.
     EXPECT_FLOAT_EQ(10.0f, Bench::AMPLITUDE_DEG);
     EXPECT_EQ(2000U, Bench::SETTLE_MS);
     // and the period arithmetic is untouched by the selection
@@ -1773,6 +1789,80 @@ TEST(PNUGimbalBench, B26_OnlyTheBuiltSlotsAreEverCommanded)
             EXPECT_FLOAT_EQ(0.0f, tr.trough[a]);
         }
     }
+}
+
+// WHAT THIS EXECUTABLE WAS ACTUALLY COMPILED AS, printed.
+//
+// A test executable cannot be identified by its strings the way a firmware can: it
+// contains EVERY profile label as a literal, because B25 compares against all of them.
+// So the only honest way to tell a fresh executable from a stale one left behind by a
+// profile change is to make it SAY what it was compiled as and check that against what
+// was asked for.  Tools/pnu/bench_build.sh greps this line.
+TEST(PNUGimbalBench, B30_ReportTheCompiledProfile)
+{
+    printf("COMPILED_PROFILE=%s|MOVE=%d|HW=%d|OUT=%d\n",
+           Bench::order_str(),
+           (int)PNU_GIMBAL_BENCH_MOVE,
+           (int)PNU_GIMBAL_BENCH_HW_MOVE,
+           (int)PNU_GIMBAL_BENCH_OUTPUT);
+    SUCCEED();
+}
+
+// THE SELECTOR AND THE AXIS AGREE.  A single-axis build that moved the wrong axis would
+// still pass every test above, because they all assert against order(0) - which is the
+// same function the profile uses.  This is the one test that checks order(0) against the
+// MACRO rather than against itself, so a mis-wired selector cannot hide behind it.
+TEST(PNUGimbalBench, B28_TheSelectorMacroPicksTheAxisItNames)
+{
+#if PNU_GIMBAL_BENCH_ROLL_ONLY
+    EXPECT_EQ(AP_PNUGIMBAL_AXIS_ROLL,  Bench::order(0));
+#elif PNU_GIMBAL_BENCH_YAW_ONLY
+    EXPECT_EQ(AP_PNUGIMBAL_AXIS_YAW,   Bench::order(0));
+#elif PNU_GIMBAL_BENCH_PITCH_ONLY
+    EXPECT_EQ(AP_PNUGIMBAL_AXIS_PITCH, Bench::order(0));
+#else
+    EXPECT_EQ(3, (int)Bench::SLOTS);
+#endif
+    // at most one selector is ever set - the build stops otherwise, so this can only
+    // ever be 0 or 1 and the single-axis shape follows from it
+    EXPECT_GE(1, PNU_GIMBAL_BENCH_SINGLE);
+    EXPECT_EQ(PNU_GIMBAL_BENCH_SINGLE ? 1 : (int)AP_PNUGIMBAL_NUM_AXES, (int)Bench::SLOTS);
+    EXPECT_EQ(PNU_GIMBAL_BENCH_SINGLE ? 1 : 2, (int)Bench::CYCLES);
+}
+
+// THE SUPERVISION MASK AND THE SETTLING AXIS FOLLOW THE SELECTOR.  The backend reads
+// active_axis() in three places - the moving mask, the settling verdict and the start
+// message - so what this pins is that active_axis() names the moving axis throughout
+// BOTH phases, MOVING and SETTLING, and never names an axis that is being held.
+TEST(PNUGimbalBench, B29_ActiveAxisTracksTheMovingAxisThroughMovingAndSettling)
+{
+    Bench b;
+    const char *why = nullptr;
+    ASSERT_TRUE(b.start(0, 30.0f, 12.0f, why));
+    bool saw_moving = false, saw_settling = false;
+    for (uint32_t t = 0; t < 300000; t += 10) {
+        float cmd[AP_PNUGIMBAL_NUM_AXES];
+        const Bench::Phase p = b.update(t, cmd, true);
+        const uint8_t active = b.active_axis();
+        ASSERT_EQ(Bench::order(b.slot()), active) << "at " << t << " ms";
+        if (p == Bench::Phase::MOVING) {
+            saw_moving = true;
+            // the axis the mask names is the only one that may be away from zero
+            for (uint8_t a = 0; a < AP_PNUGIMBAL_NUM_AXES; a++) {
+                if (a != active) { ASSERT_FLOAT_EQ(0.0f, cmd[a]); }
+            }
+        } else if (p == Bench::Phase::SETTLING) {
+            saw_settling = true;
+            // SETTLING still names the axis that just moved, which is what makes the
+            // settling verdict judge the right axis, and every axis is commanded zero
+            for (uint8_t a = 0; a < AP_PNUGIMBAL_NUM_AXES; a++) {
+                ASSERT_FLOAT_EQ(0.0f, cmd[a]);
+            }
+        }
+        if (p == Bench::Phase::DONE) { break; }
+    }
+    EXPECT_TRUE(saw_moving);
+    EXPECT_TRUE(saw_settling);
 }
 
 // (b) a persistent offset does not advance - the sequence stops instead

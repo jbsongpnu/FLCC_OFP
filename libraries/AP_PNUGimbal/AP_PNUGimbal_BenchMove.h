@@ -19,7 +19,15 @@
 //     ./waf configure --board sitl --define PNU_GIMBAL_BENCH_MOVE=1
 //     ./waf copter
 //
-// HOW TO REMOVE IT, when the bench test is over:
+// STATUS, 2026-12-16: THIS IS A RETAINED ENGINEERING FACILITY, not a temporary fixture.
+// It stays in the tree, off by default, on the SAR BenchDebug precedent - per-axis gain
+// tuning needs it again whenever a drive is replaced, gains are revised or the structure
+// is changed, and rebuilding a deleted fixture from a changelog entry is how a tuning
+// campaign loses its baseline.  Tools/pnu/test_procedures/C2B_bench_builds.md documents
+// the six supported configurations.  The removal procedure below stays accurate, and is
+// no longer the plan.
+//
+// HOW TO REMOVE IT, if that ever changes:
 //
 //   1. delete this file and AP_PNUGimbal_BenchMove.cpp if one has been added,
 //   2. delete the four #if PNU_GIMBAL_BENCH_MOVE blocks in AP_PNUGimbal_Backend.cpp -
@@ -48,6 +56,22 @@
 // and nothing about whether it reaches a motor.
 #ifndef PNU_GIMBAL_BENCH_ROLL_ONLY
 #define PNU_GIMBAL_BENCH_ROLL_ONLY 0
+#endif
+#ifndef PNU_GIMBAL_BENCH_YAW_ONLY
+#define PNU_GIMBAL_BENCH_YAW_ONLY 0
+#endif
+#ifndef PNU_GIMBAL_BENCH_PITCH_ONLY
+#define PNU_GIMBAL_BENCH_PITCH_ONLY 0
+#endif
+
+// EXACTLY ONE AXIS, OR ALL THREE.  The selectors pick WHICH axis the single-axis profile
+// moves; they are not additive and asking for two is a configuration mistake, not a
+// two-axis profile, so it stops the build rather than silently running one of them.
+#define PNU_GIMBAL_BENCH_SINGLE (PNU_GIMBAL_BENCH_ROLL_ONLY + \
+                                 PNU_GIMBAL_BENCH_YAW_ONLY + \
+                                 PNU_GIMBAL_BENCH_PITCH_ONLY)
+#if PNU_GIMBAL_BENCH_SINGLE > 1
+#error "choose at most one of PNU_GIMBAL_BENCH_ROLL_ONLY, _YAW_ONLY, _PITCH_ONLY"
 #endif
 
 // HARDWARE MOVEMENT AUTHORISATION - the reviewed change of 2026-12-16.
@@ -151,9 +175,9 @@ public:
     //
     // Amplitude, SLEW, PVEL, the settle interval, supervision and the trajectory
     // arithmetic are all UNCHANGED - only the cycle count and the number of slots differ.
-#if PNU_GIMBAL_BENCH_ROLL_ONLY
+#if PNU_GIMBAL_BENCH_SINGLE
     static constexpr uint8_t  CYCLES        = 1;
-    static constexpr uint8_t  SLOTS         = 1;                        // Roll alone
+    static constexpr uint8_t  SLOTS         = 1;                        // the chosen axis alone
 #else
     static constexpr uint8_t  CYCLES        = 2;
     static constexpr uint8_t  SLOTS         = AP_PNUGIMBAL_NUM_AXES;    // Roll, Yaw, Pitch
@@ -185,7 +209,14 @@ public:
     static const char *order_str(void)
     {
 #if PNU_GIMBAL_BENCH_ROLL_ONLY
+        // UNCHANGED WORDING ON PURPOSE.  This exact string is in the hardware-tested
+        // Roll-only firmware of 2026-12-16; rebuilding that build must still produce
+        // that binary, so the label is not retitled now that Roll is complete.
         return "roll only, PRELIMINARY";
+#elif PNU_GIMBAL_BENCH_YAW_ONLY
+        return "yaw only, TUNING";
+#elif PNU_GIMBAL_BENCH_PITCH_ONLY
+        return "pitch only, TUNING";
 #else
         return "roll-yaw-pitch";
 #endif
@@ -196,11 +227,21 @@ public:
     // this same table stopped after one slot - no reordering and no second code path.
     static uint8_t order(uint8_t slot)
     {
+#if PNU_GIMBAL_BENCH_YAW_ONLY
+        (void)slot;
+        return AP_PNUGIMBAL_AXIS_YAW;
+#elif PNU_GIMBAL_BENCH_PITCH_ONLY
+        (void)slot;
+        return AP_PNUGIMBAL_AXIS_PITCH;
+#else
+        // Roll-only needs no case of its own: slot 0 is already Roll, so it is this
+        // same table stopped after one slot.
         switch (slot) {
         case 0:  return AP_PNUGIMBAL_AXIS_ROLL;
         case 1:  return AP_PNUGIMBAL_AXIS_YAW;
         default: return AP_PNUGIMBAL_AXIS_PITCH;
         }
+#endif
     }
 
     // T = 2*pi*A/SLEW, so the PEAK rate of the sinusoid is exactly SLEW.
