@@ -184,6 +184,55 @@ TEST(PNUGimbalCubeMars, DecodeFeedback)
     EXPECT_EQ(-5, (int)feedback.motor_temp_c);
 }
 
+// SIGNED, CONFIRMED BY THE MANUAL.  D6 and D7 are int8_t degrees Celsius, so the whole
+// 0x80-0xFF half of each byte is BELOW zero and not a hot reading.  The boundaries are
+// checked explicitly because getting this wrong is silent: an unsigned read would report a
+// winding at -1 degC as +255 and one at 0x80 as +128, which is exactly the range where OT
+// (configured at 100) and the 0xB/0xC fault codes live.
+TEST(PNUGimbalCubeMars, DecodeFeedbackTemperaturesAreSigned)
+{
+    const AP_PNUGimbal_CubeMars::Limits limits = preset_limits();
+
+    struct { uint8_t raw; int want; } cases[] = {
+        { 0x19,   25 },     // ordinary warm
+        { 0x64,  100 },     // the configured OT value
+        { 0x7F,  127 },     // the largest reportable temperature
+        { 0x80, -128 },     // one past it, and NEGATIVE - not +128
+        { 0xFF,   -1 },     // just below freezing - not +255
+    };
+
+    for (const auto &c : cases) {
+        uint8_t frame[8] = { 0x13, 0x7F, 0xFF, 0x7F, 0xF7, 0xFF, 0x00, 0x00 };
+        frame[6] = c.raw;
+        frame[7] = c.raw;
+
+        AP_PNUGimbal_Feedback feedback;
+        uint8_t status = 0;
+        uint8_t motor_id_low4 = 0;
+        AP_PNUGimbal_CubeMars::decode_feedback(frame, limits, status, motor_id_low4, feedback);
+
+        EXPECT_EQ(c.want, (int)feedback.driver_temp_c);
+        EXPECT_EQ(c.want, (int)feedback.motor_temp_c);
+    }
+}
+
+// the two bytes are independent: a swap would pass every symmetric case above
+TEST(PNUGimbalCubeMars, DecodeFeedbackTemperatureBytesAreDistinct)
+{
+    const AP_PNUGimbal_CubeMars::Limits limits = preset_limits();
+
+    // D6 = T_MOS = 0x64 (100), D7 = T_Rotor = 0xFF (-1)
+    const uint8_t frame[8] = { 0x13, 0x7F, 0xFF, 0x7F, 0xF7, 0xFF, 0x64, 0xFF };
+
+    AP_PNUGimbal_Feedback feedback;
+    uint8_t status = 0;
+    uint8_t motor_id_low4 = 0;
+    AP_PNUGimbal_CubeMars::decode_feedback(frame, limits, status, motor_id_low4, feedback);
+
+    EXPECT_EQ(100, (int)feedback.driver_temp_c);
+    EXPECT_EQ(-1,  (int)feedback.motor_temp_c);
+}
+
 // the manual's own int16_t example misreads every position at or above 0x8000; the
 // unsigned intermediate must put that in the upper half of travel, not the lower
 TEST(PNUGimbalCubeMars, DecodeFeedbackPositionIsUnsigned)

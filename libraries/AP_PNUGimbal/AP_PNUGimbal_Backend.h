@@ -253,6 +253,10 @@
 // transmit, which is what makes Cmd meaningful - see note_position_sent().
 #define AP_PNUGIMBAL_LOG_DIVISOR     (AP_PNU_CAN_LOOP_HZ / 50U)
 
+// GTMP is a SLOW record and deliberately not part of GIMB.  Drive temperature changes on a
+// thermal time constant, so 1 Hz says everything 50 Hz would and costs a fiftieth of it.
+#define AP_PNUGIMBAL_TEMP_LOG_DIVISOR (AP_PNU_CAN_LOOP_HZ / 1U)
+
 // Rate limit for this layer's warnings.  Deliberately one limiter per cause: a 2026-10-14
 // lesson from the camera path is that several permanent warnings sharing one limiter crowd
 // out genuine faults.
@@ -1092,6 +1096,10 @@ private:
     void check_feedback_timeout(void);
 #if HAL_LOGGING_ENABLED
     void log_feedback(uint32_t tick);
+
+    // GTMP : reported drive temperatures, 1 Hz per axis.  Observation only - nothing reads
+    // these values and no threshold exists.
+    void log_temps(uint32_t tick);
 #endif
     bool all_axes_enabled(void) const;
     void report_rejected_target(uint8_t axis);

@@ -344,6 +344,7 @@ void AP_PNUGimbal_Backend::update(uint32_t tick)
     // LAST, so that Cmd reflects whatever transmit() just put on the wire rather than
     // the tick before it.  Logging only - nothing above this line reads anything it writes.
     log_feedback(tick);
+    log_temps(tick);
     // GCMI carries the detection and verification evidence, and C2-A runs exactly the same
     // sequence in INIT and keeps probing through ALIGN - so the same record describes it.
     if ((_state == State::COMMISSION) ||
@@ -3318,6 +3319,55 @@ void AP_PNUGimbal_Backend::log_feedback(uint32_t tick)
 // the wire, which is @SYS/can0_stats.txt's tx_success and nothing this driver can see.
 // Vld counts answers that passed every check INCLUDING the ENABLED status nibble, so
 // Prb > 0 with Vld == 0 is a drive that is talking but not in control mode.
+// ---------------------------------------------------------------------------
+// GTMP : the two temperatures the drive already reports, once a second per axis.
+//
+// A SEPARATE RECORD RATHER THAN MORE GIMB COLUMNS, for the same reason GCMI is one: GIMB's
+// fifteen fields are a stated verification property of this driver and every existing
+// analysis of an existing log assumes them.  Temperature is also a far slower quantity than
+// anything in GIMB, so sharing its 50 Hz rate would cost fifty times the rows to say the
+// same thing.
+//
+// OBSERVATION ONLY.  Nothing reads TMos or TRot - not the state machine, not any protection,
+// not any threshold - and nothing here creates one.  The drive has its own OT setting and its
+// own 0xB/0xC fault codes; this record exists so that a bench run produces the thermal history
+// those codes would otherwise be the only evidence of.
+//
+// THE SIGN CONVENTION IS THE MANUAL'S.  decode_feedback() reads both bytes as int8_t, which
+// the CubeMars manual confirms, so sub-zero ambient reads correctly and the reportable range
+// is -128 to +127 C.  A drive whose winding passed +127 C would wrap - but OT is configured
+// at 100 C and 0xC is a fault code, so that is a condition the drive is meant to act on well
+// before this record could misreport it.  Rows are what the drive said, not a measurement
+// this project has validated: no sensor location, response or accuracy is established.
+// ---------------------------------------------------------------------------
+void AP_PNUGimbal_Backend::log_temps(uint32_t tick)
+{
+    if ((tick % AP_PNUGIMBAL_TEMP_LOG_DIVISOR) != 0) {
+        return;
+    }
+
+    const uint64_t now_us = AP_HAL::micros64();
+
+    for (uint8_t axis = 0; axis < AP_PNUGIMBAL_NUM_AXES; axis++) {
+        const AP_PNUGimbal_Feedback &fb = _axis[axis].feedback;
+        if (!fb.valid) {
+            // nothing has ever been reported for this axis, so there is no temperature to
+            // record.  A disabled or absent axis never becomes valid, so this is also what
+            // keeps rows to the axes that exist.
+            continue;
+        }
+        AP::logger().Write("GTMP",
+                           "TimeUS,I,TMos,TRot",
+                           "s#OO",
+                           "F---",
+                           "QBbb",
+                           now_us,
+                           axis,
+                           fb.driver_temp_c,
+                           fb.motor_temp_c);
+    }
+}
+
 void AP_PNUGimbal_Backend::log_commission(uint32_t tick)
 {
     if ((tick % AP_PNUGIMBAL_LOG_DIVISOR) != 0) {

@@ -4,6 +4,36 @@ Version history and verification record for the PNU-KAL FLCC OFP development bra
 newest first. The active status and plan are in `README.md`; the issue register is in
 `ISSUES.md`.
 
+## AP_PNUGimbal, 2026-12-16 - GTMP records the drive temperatures the driver was discarding
+
+`decode_feedback()` has always read `Data[6]` and `Data[7]` into `driver_temp_c` and
+`motor_temp_c`. The 2026-12-16 utility readback confirms both byte positions and the official
+manual confirms the values are signed, so the existing `int8_t` cast is correct. **Nothing read
+either value** - no protection, no status handling, no log - so the data arrived at 100 Hz and
+was dropped.
+
+`GTMP : TimeUS, I, TMos, TRot`, **1 Hz per axis**, a separate record rather than more `GIMB`
+columns: `GIMB`'s fifteen fields are a stated verification property and every existing analysis
+assumes them, and `GCMI` already set the precedent for exactly this situation. Temperature is a
+far slower quantity than anything in `GIMB`, so sharing 50 Hz would cost fifty times the rows to
+say the same thing.
+
+**Observation only.** No parameter, no threshold, nothing reads `TMos` or `TRot`, and
+`GIMBAL-006` is untouched - the drive has its own `OT` setting and its own `0xB`/`0xC` fault
+codes. This records what they would otherwise be the only evidence of. Sensor location, response
+and accuracy are unestablished: the rows are what the drive said, not a validated measurement.
+
+Rows are gated on the driver's existing `fb.valid`, so an axis that stops reporting stops
+producing rows rather than repeating a stale reading once a second. Verified in SITL: `GT1` 1 Hz
+on three axes; `GT2` last row 0.7 s before `feedback lost` and none after; `GT3` signed values
+100/-1 then 127/-128 recorded exactly. Two unit tests cover the signed boundaries 0x19, 0x64,
+0x7F, 0x80, 0xFF and that the two bytes are not swapped.
+
+CubeOrangePlus 1 757 680 B, +160 B. No gains, no parameters, no `GIMB` change, movement gate
+still closed, `PNU_OFP V5.1.31` unchanged.
+
+---
+
 ## Docs, 2026-12-16 - drive readback, and three corrections to the readiness checklist
 
 All three installed drives read with the vendor utility, read-only, spare fourth excluded.
