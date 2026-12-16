@@ -4,6 +4,37 @@ Version history and verification record for the PNU-KAL FLCC OFP development bra
 newest first. The active status and plan are in `README.md`; the issue register is in
 `ISSUES.md`.
 
+## Docs, 2026-12-16 - drive readback, and three corrections to the readiness checklist
+
+All three installed drives read with the vendor utility, read-only, spare fourth excluded.
+`Tools/pnu/motor_config/2026-12-16_readback.md`. **The P4 gains are confirmed to be in the
+drives**, `PMAX`/`VMAX`/`TMAX`/IDs match the FC, the seven fault codes match `status_str()`
+exactly, and the temperature byte positions match what the decoder already assumed. Motor model
+parameters are newly on file. **`SpeedLimit` is not common across the three** - 53.4674 /
+52.23703 / 53.63339 - so the single value previously recorded was never true of all of them.
+**Firmware revision was not displayed and remains unread.**
+
+`Overcurrent`, `CAN Timeout`, `Acc`/`Dec`, `SpeedLimit` and `OT` are confirmed as numbers and
+remain unresolved as quantities. **`GIMBAL-006` stays OPEN**: the existence of `0xA` Overcurrent
+and `0xE` Overload codes establishes that the drive reports those categories, not any trigger
+criterion or protection performance. A fault code is a report, not a bound.
+
+Three corrections to claims the checklist made. **`PVEL` below `SLEW` is not invisible to the
+FC** - the resulting lag shows up directly in `GIMB.Pos - GIMB.Cmd`; what is unobservable is
+that `PVEL` rather than the gains or an obstruction caused it. **Preserving the status nibble is
+not coverage of transitions** - `GIMB` samples at 50 Hz against ~100 Hz feedback, so a transient
+can leave no trace there; the coverage comes from `report_status_change()`, which runs in the
+frame handler on every accepted frame, making `MSG` the authoritative record. And **`SpeedLimit`
+"will not bind"** is withdrawn, because it assumed a unit.
+
+Also records a finding: **a NOT-settled axis does not stop the bench sequence.** The slot
+advance is purely time-based and never consults the settle result, which itself only latches
+whether the axis was ever within tolerance at any instant. It is caught one tick later by the
+stationary rule, but only because both happen to use the same 0.5 deg constant - an accident,
+not an interlock. Correction proposed, not made.
+
+---
+
 ## How to read the verification entries
 
 Verification is labelled by the strongest evidence that actually exists. These are not

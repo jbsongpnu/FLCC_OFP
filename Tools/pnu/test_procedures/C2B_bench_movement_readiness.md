@@ -1,7 +1,9 @@
 # C2-B first powered bench movement - readiness checklist
 
-**2026-12-16, revised.** The `VMAX` analysis in the first draft was **wrong and is withdrawn** -
-see section 3. Roll's missing start message is **fixed**.
+**2026-12-16, revised twice.** The `VMAX` analysis in the first draft was **wrong and is
+withdrawn** - see section 3. Roll's missing start message is **fixed**. **The drive readback is
+done** - section 12 - and with it the `SpeedLimit` claim in an earlier draft is withdrawn too.
+Section 13 reviews the newly confirmed fault codes and temperature bytes against the source.
 
 **NOT AN AUTHORISATION.** Everything below is what the test would need. The
 hardware output gate is closed, `GIMBAL-006` is open, and the decisions in section 9 have
@@ -29,7 +31,7 @@ envelope violation.** That is a simulated drive and says nothing about this hard
 | `SLEW` | **2 deg/s** -> `T = 2*pi*A/SLEW` = **31.4159 s**, per axis **62.83 s** |
 | `PVEL` | **5 deg/s** candidate - see section 3, it is not free of constraints |
 | Inter-axis | **2000 ms** stationary settle, fixed, not a parameter |
-| Sequence | 3 x (62.83 + 2.00) = **194.50 s** of C2-B, plus **~14.2 s** pre-RUN at `GDLY 12000` |
+| Sequence | 3 x (62.83 + 2.00) = **194.50 s** of C2-B, plus **~16.1 s** pre-RUN at `GDLY 14000` |
 | End state | all three axes stationary at the session-local zero, `C2B_READY`, no restart |
 
 Peak commanded rate is `SLEW` itself, by construction of `T`. Mean absolute rate is
@@ -80,10 +82,10 @@ Carried unchanged from the P4 configuration except the four marked **TEST**.
 | `CAN_D1_PNU_GCMI` | 0 | |
 | `CAN_D1_PNU_GRUN` | 1 | |
 | `CAN_D1_PNU_GZRO` | 1 | establishes the session-local zero |
-| `CAN_D1_PNU_GDLY` | 12000 | ~14.2 s to RUN |
+| `CAN_D1_PNU_GDLY` | **14000** | **~16.1 s to RUN** - raised from the P4 value of 12000 |
 | `CAN_D1_PNU_GPRB` | 1 | |
 | `CAN_D1_PNU_MRLL` / `MPIT` / `MYAW` | 30 / 30 / 20 | mechanical limits - **they only warn** |
-| `CAN_D1_PNU_SLEW` | **2.0** | **TEST** |
+| `CAN_D1_PNU_SLEW` | **2.0** | **TEST** - confirmed set, was 5 in P4 |
 | `CAN_D1_PNU_PVEL` | **5.0** | **TEST** |
 | `CAN_D1_PNU_GMOV` | **1** | **TEST** - authorises C2-B entry, does not start movement by itself |
 | `CAN_D1_PNU_MVENV` | **12.0** | **TEST** - see below |
@@ -149,9 +151,21 @@ not mechanical-stop protection** - `GIMBAL-007` is open.
 
 ### `PVEL` against `SLEW`
 
-`PVEL` must stay **above** `SLEW`, or the motor becomes the binding limit and lags the command
-with no symptom the FC can see. At `SLEW = 2` the candidate `PVEL = 5` gives 2.5x headroom.
-**Neither is a verified physical shaft-speed bound.**
+`PVEL` must stay **above** `SLEW`, or the motor becomes the binding limit and lags the command.
+At `SLEW = 2` the candidate `PVEL = 5` gives 2.5x headroom. **Neither is a verified physical
+shaft-speed bound.**
+
+> **The FC is not blind to this, and an earlier draft said it was.** What the FC cannot observe
+> is **the cause** - nothing in the feedback says whether the drive's internal velocity limiter
+> is active. What it **can** observe is **the consequence**: a speed-limited axis falls behind
+> its commanded angle, and that shows up directly in **`GIMB.Pos - GIMB.Cmd`**, the same
+> tracking error section 8 faults on.
+>
+> So the failure is **visible but not self-identifying.** A sustained lag could be `PVEL` below
+> `SLEW`, gains too soft for a moving command, or a genuine mechanical obstruction, and the
+> tracking error alone does not separate them. **Checking `PVEL` against `SLEW` before the run
+> is what removes one of those explanations in advance** - which is worth more than diagnosing
+> it afterwards from a lag that has already faulted the session.
 
 ---
 
@@ -183,44 +197,44 @@ simulated drive.
 ```
   0.0   PNU_CAN: CAN_D1 Gimbal ready, no PMU
   0.0   roll / pitch / yaw enabled (0x1)
- 12.4   STANDBY -> INIT (startup delay elapsed)
- 12.4   C2 startup probe, 5 answers over 500 ms per axis
- 12.4   C2 holds the measured angle 1000 ms, no mount targets
- 12.4   C2 <axis>: CLEAR+ENABLE requested          x3
- 12.4   C2 <axis> detected st 0x1 pos ... verifying x3
- 13.0   C2 <axis> VERIFIED nn answers in nnn ms     x3
- 13.0   C2 all axes verified in nnn ms
- 13.0   PNU_HOME=0, zero not found - limits are relative      (WARN)
- 13.0   position UNCALIBRATED, stops not protected            (WARN)
- 13.0   INIT -> ALIGN (all axes enabled, homing skipped)
- 13.0   C2 GZRO set - ZEROING ALL 3 DRIVES NOW                (WARN)
- 13.0   C2 set GZRO 0 or every boot re-zeroes                 (WARN)
- 13.0   C2 tol 0.5 deg, window 1000 ms
- 13.0   C2 zero <axis> req / sent / post / confirmed          x3 each
- 13.1   C2 all 3 axes zero-confirmed
- 13.1   C2B session reference set, envelope 12.0 deg
- 13.1   C2B BENCH BUILD - nonzero commands are authorised     (WARN)
- 13.1   ALIGN -> HOLD (zero-confirmed, holding 0.0 deg)
- 13.1   C2 speed limit opening to 5.0 deg/s, target 0.0 deg
- 13.1   C2 hold 1000 ms at r0.0 p0.0 y0.0 deg, PVEL 5.0 deg/s
- 14.2   C2 hold <axis> tx/rx, gap, age, final, max            x3
- 14.2   HOLD -> RUN (initial hold complete)
- 14.2   RUN -> C2B_READY (C2B reference valid)
- 14.2   C2B bench sine A=10 deg x2, SLEW 2, T 31.42 s
- 14.2   C2B bench PVEL 5, MVENV 12, order roll-yaw-pitch
- 14.2   C2B bench roll start
- 14.2   C2B_READY -> C2B_MOVING (C2B trajectory start)
- 77.0   C2B_MOVING -> C2B_READY (C2B trajectory complete)
- 79.0   C2B bench roll profile complete, settled|NOT settled at zero
- 79.0   C2B bench yaw start
- 79.0   C2B_READY -> C2B_MOVING (C2B trajectory start)
-141.9   C2B_MOVING -> C2B_READY (C2B trajectory complete)
-143.9   C2B bench yaw profile complete, ... at zero
-143.9   C2B bench pitch start
-143.9   C2B_READY -> C2B_MOVING (C2B trajectory start)
-206.7   C2B_MOVING -> C2B_READY (C2B trajectory complete)
-208.7   C2B bench pitch profile complete, ... at zero
-208.7   C2B bench sequence complete, all axes holding zero
+  14.4   STANDBY -> INIT (startup delay elapsed)
+  14.4   C2 startup probe, 5 answers over 500 ms per axis
+  14.4   C2 holds the measured angle 1000 ms, no mount targets
+  14.4   C2 <axis>: CLEAR+ENABLE requested          x3
+  14.4   C2 <axis> detected st 0x1 pos ... verifying x3
+  15.0   C2 <axis> VERIFIED nn answers in nnn ms     x3
+  15.0   C2 all axes verified in nnn ms
+  15.0   PNU_HOME=0, zero not found - limits are relative      (WARN)
+  15.0   position UNCALIBRATED, stops not protected            (WARN)
+  15.0   INIT -> ALIGN (all axes enabled, homing skipped)
+  15.0   C2 GZRO set - ZEROING ALL 3 DRIVES NOW                (WARN)
+  15.0   C2 set GZRO 0 or every boot re-zeroes                 (WARN)
+  15.0   C2 tol 0.5 deg, window 1000 ms
+  15.0   C2 zero <axis> req / sent / post / confirmed          x3 each
+  15.1   C2 all 3 axes zero-confirmed
+  15.1   C2B session reference set, envelope 12.0 deg
+  15.1   C2B BENCH BUILD - nonzero commands are authorised     (WARN)
+  15.1   ALIGN -> HOLD (zero-confirmed, holding 0.0 deg)
+  15.1   C2 speed limit opening to 5.0 deg/s, target 0.0 deg
+  15.1   C2 hold 1000 ms at r0.0 p0.0 y0.0 deg, PVEL 5.0 deg/s
+  16.2   C2 hold <axis> tx/rx, gap, age, final, max            x3
+  16.2   HOLD -> RUN (initial hold complete)
+  16.2   RUN -> C2B_READY (C2B reference valid)
+  16.2   C2B bench sine A=10 deg x2, SLEW 2, T 31.42 s
+  16.2   C2B bench PVEL 5, MVENV 12, order roll-yaw-pitch
+  16.2   C2B bench roll start
+  16.2   C2B_READY -> C2B_MOVING (C2B trajectory start)
+  79.0   C2B_MOVING -> C2B_READY (C2B trajectory complete)
+  81.0   C2B bench roll profile complete, settled|NOT settled at zero
+  81.0   C2B bench yaw start               <- STARTS EITHER WAY, see 13.5
+  81.0   C2B_READY -> C2B_MOVING (C2B trajectory start)
+ 143.9   C2B_MOVING -> C2B_READY (C2B trajectory complete)
+ 145.9   C2B bench yaw profile complete, ... at zero
+ 145.9   C2B bench pitch start
+ 145.9   C2B_READY -> C2B_MOVING (C2B trajectory start)
+ 208.7   C2B_MOVING -> C2B_READY (C2B trajectory complete)
+ 210.7   C2B bench pitch profile complete, ... at zero
+ 210.7   C2B bench sequence complete, all axes holding zero
 ```
 
 Throughout, `C2 run 5005 ms, worst <axis> gap nn ms, unans n, txfail n` every 5 s.
@@ -311,7 +325,9 @@ is known, **not so they can be worked through on the day.**
 | 5 | 30 | 40 | 2.094 s | 4.19 s | 18.6 s | step 4 as above |
 
 **`PVEL` must stay above `SLEW`.** Below it the motor becomes the binding limit and lags the
-command with no symptom the FC can see.
+command. **The lag is observable** as `GIMB.Pos - GIMB.Cmd`; what is not observable is that
+`PVEL` rather than the gains or an obstruction caused it. Each step's `PVEL` above is set with
+headroom so that this explanation is excluded in advance - see section 3.
 
 > **In SITL the simulated plant failed steps 3, 4 and 5** on the 1.0 deg tracking rule, at
 > -1.03, -1.78 and -2.48 deg. That is one proportional velocity loop meeting a provisional
@@ -474,10 +490,9 @@ offset can approach a stop with little to spare.
 
 **Do not open the gate for the full profile first.**
 
-1. **Confirm `VMAX = 3.0` on the FC and the matching range in each drive.** Not for the
-   commanded speed limit - that is float32 and `VMAX` does not touch it - but because reported
-   velocity is decoded against it, and `GIMB.Vel` is one of the few windows into what the drive
-   thinks it is doing.
+1. ~~Confirm `VMAX = 3.0` on the FC and the matching range in each drive.~~ **DONE** - the
+   2026-12-16 readback confirms `VMAX 3.0` in all three drives, matching the FC. `PMAX`, `TMAX`,
+   `Master ID` and the CAN IDs match as well, so feedback decodes against the right ranges.
 2. ~~Fix the Roll start line.~~ **Done** - see section 5.
 3. **Decide 9.2 explicitly** - which rules fault and which warn for a supervised, supported,
    bench-only movement with a human at the disconnect. Record the decision and the reasoning.
@@ -545,162 +560,87 @@ the thing that decides whether the softer Pitch and Yaw should be commanded to m
 
 ---
 
-## 12. Advancing the requirements without moving anything
+## 12. The drive readback - DONE, 2026-12-16
 
-Four of the five open items in section 9 need a decision or a measurement from the operator.
-**One of them can be advanced right now by reading the drives**, and that same session would
-settle a question nobody has been asking.
+**Completed read-only on all three installed drives**, spare fourth excluded. Full record:
+`Tools/pnu/motor_config/2026-12-16_readback.md`. No parameter changed, no movement commanded,
+no zero-setting performed.
 
-### 12.1 The configuration record says it is not valid for the current build
+### 12.1 What it confirmed
 
-`Tools/pnu/motor_config/2026-12-15_c2a_hold_pass.md` holds the drive settings, and it says of
-itself:
+- **The P4 gains are in the drives.** Section 4 is now confirmed against utility screenshots,
+  not assumed from what was entered.
+- **`PMAX 1.2`, `VMAX 3.0`, `TMAX 10.0`, `Master ID 0`, CAN IDs 3/2/1 match section 3**, so
+  feedback decodes against the right ranges and commands reach the right drives.
+- **The seven fault codes `0x8`-`0xE` match `status_str()` exactly** - the driver's table is
+  confirmed from the utility rather than inferred.
+- **`Data[6]` = T_MOS and `Data[7]` = T_Rotor**, confirming the byte assignment the decoder
+  already uses.
+- **Motor model parameters are newly available**: phase resistance, inductance, flux linkage,
+  friction coefficient, inertia.
 
-> **These values are NOT confirmed for the 2026-12-15 configuration.** The tuning session
-> between the two dates is only reported to have changed the four gains above, but the drives
-> were not re-read afterwards.
+### 12.2 What it changed
 
-and
+**`SpeedLimit` is not common across the drives.** Roll 53.4674, Pitch 52.23703, Yaw 53.63339.
+The single `53.46648` on file was never true of all three.
 
-> **Utility export files** - none collected. Everything here is transcription.
+> An earlier draft of this document said `SpeedLimit` was *"far above any `PVEL` in use, so it
+> will not bind"*. **That assumed a unit and is withdrawn.** The units are not established, so
+> whether it binds cannot be stated at all.
 
-So **the drive-side configuration that P4 actually ran under has never been read back**, the
-drive firmware revision has never been read on any of the three, and the three have never been
-compared with each other. The gains in section 4 of this document are what the operator
-**entered**, not what has been **confirmed to be in the drives.**
+**`GDLY` is 14000**, not the P4 value of 12000, so boot to RUN is **~16.1 s** and the full
+sequence ends near **210.6 s**. `SLEW` is already 2, `GMOV` 1 and `MVENV` 12 - the parameter
+file is set for the candidate configuration.
 
-### 12.2 `CAN Timeout = 0` - already recorded, and recorded more carefully
+### 12.3 What it did not supply
 
-**This is not a new finding.** `ISSUES.md` A13 covers it, and refuses an assumption an earlier
-draft of this section made:
+**Firmware revision was not displayed by the utility** on any of the three. It was the first
+item on the list; it is still never read, and the three still cannot be compared on it. Whether
+the utility can export rather than be screenshotted is also unresolved - **a transcription
+cannot be flashed.**
 
-> A value of 0 conventionally disables a timeout, **but that is a convention and not this
-> vendor's documented behaviour**, and this project does not invent it [...] The log cannot
-> settle it either: `TxF = 0` on every row means the FC never left a gap.
+### 12.4 Confirmed as numbers, unresolved as quantities
 
-So **"set a nonzero CAN timeout" is not an available fix** - it assumes the setting means what
-the convention says, which is the thing that is unestablished. What the readback can do is
-collect the **utility's own label, units and documented behaviour** for it. That is evidence;
-the convention is not.
-
-**What holds regardless of the watchdog**, and A13 states it: a Pos-Vel frame is a **latched
-setpoint, not a continuously refreshed rate.** The drive holds `p_des` after the frames stop.
-An FC that has crashed, reset or lost the bus sends nothing, `queue_enable(false)` never runs,
-and the axis is left at a latched target **anywhere in +/-10 deg during a C2-B sweep**, with
-nothing watching. No FC-side protection covers it, because every FC-side protection needs the
-FC.
-
-**This bears on `GIMBAL-006` without closing any part of it**, and it is the reason section 9.2
-option 3 matters: an arrest that retains torque and an abort that drops it behave differently
-here, and neither is confirmed on these drives.
-
-### 12.3 What the drives already have, and what it is worth
-
-From the same record, read 2026-12-14 and **not re-confirmed**:
-
-| Setting | Value | What it is, and is not |
+| Setting | Value | Unresolved |
 |---|---|---|
-| `Overcurrent` | **0.8** | **semantics unexplained** - trip or continuous limit, and in what units, is unknown. **Not usable as a torque bound until that is established** |
-| `OT` | **100** | an over-temperature protection setting. **A recorded number, not a characterised behaviour** |
-| `UV` / `OV` | 15 / 32 | under/over voltage |
-| `SpeedLimit` | 53.46648 | the drive's own limiter, far above any `PVEL` in use, so it will not bind |
-| `Acc` / `Dec` | 2 / -2 | the drive has acceleration limits; units unknown |
-| `CurrentBW` | 1000 | |
+| `Overcurrent` | 0.8 | units, trip-versus-continuous, peak-versus-RMS, per-phase-versus-bus |
+| `CAN Timeout` | 0 | the convention that 0 disables is **not evidence** (A13) |
+| `Acc` / `Dec` | 2 / -2 | **not rad/s2** - A12 measured 300-400 ms to travel speed, 7-10x too slow for that. Units undetermined |
+| `SpeedLimit` | per-drive | units, and therefore whether it binds |
+| `OT` | 100 | thermal response, sensor location, trip behaviour, rise rate |
 
-**`OT = 100` does not establish a maximum stall duration, and an earlier draft of this section
-said it did.** It is a recorded setting, and that is all that is known about it:
+**`GIMBAL-006` remains OPEN.** The existence of `0xA` Overcurrent and `0xE` Overload codes
+establishes that the drive **reports** those categories. It establishes **no trigger criterion,
+no continuous current or torque limitation, and no stall protection performance.** A fault code
+is a report, not a bound.
 
-- **the thermal response is unverified** - how fast temperature rises under a stall, at what
-  current, from what starting point;
-- **the measurement location is unknown** - winding, case, board or estimate, and a sensor far
-  from the heat reaches 100 long after the winding does, if it reaches it at all;
-- **the protection behaviour is unverified** - trip, fold back, warn or latch, and whether it
-  recovers;
-- **the rise rate is unmeasured**, so the time from stall to protection is not bounded in
-  either direction.
+> **One hypothesis, recorded as a hypothesis and not used here.** `Kt = 1.5 * NPP * lambda`
+> gives about 0.347 N.m/A from the new flux linkage, so `Overcurrent = 0.8` **if it were amps
+> in the matching convention** would imply roughly 0.28 N.m against a `TMAX` encoding range of
+> 10 N.m. **Every link is unverified** and `KT_OUT = 0` raises a further question about the
+> drive's torque scale. It is the first numerical path to a torque estimate this project has
+> had, and nothing contradicts it - P4's peak reported torque was 0.0122 N.m. **It authorises
+> nothing.** See the readback record for the full qualification.
 
-So it bounds neither the **force** during a stall nor the **time** one can continue. **It does
-not close any part of `GIMBAL-006`.**
-
-`Overcurrent = 0.8` might be a continuous current limit, which **would** bear directly on
-`GIMBAL-006`. Nobody knows. **The utility's own label and units are evidence that costs one
-readback session to collect**, and the vendor inquiry is deferred unanswered.
-
-### 12.4 The readback session
-
-**No movement, no gate change, no new parameter, no new interface.** The mechanism already
-exists: `CAN_D1_PNU_MAINT = 1` takes the FC completely off the bus so a PC can be connected to
-a motor's UART. Leaving it **requires a reboot** by design, because the utility can change the
-CAN ID, the control mode and the encoding ranges.
-
-**What a mismatch does, stated precisely for Pos-Vel, consistent with the `VMAX` correction in
-section 3.** `PMAX`, `VMAX` and `TMAX` **do not rescale the commanded fields** - position and
-speed limit go out as float32 and are unaffected. A mismatch corrupts **feedback decoding**,
-and therefore every supervision rule that reads decoded position, velocity or torque:
-
-| Mismatched | Effect in Pos-Vel |
-|---|---|
-| `PMAX` | **decoded position** wrong - so tracking error, envelope and displacement rules all read a wrong angle |
-| `VMAX` | **decoded velocity** wrong - `GIMB.Vel` only |
-| `TMAX` | **decoded torque** wrong - `GIMB.Trq` only |
-| `ControlMode` | **worse than rescaling** - the drive listens on a different command id, so the commands may not be acted on at all |
-| CAN ID / `Master ID` | **worse than rescaling** - commands reach the wrong drive, or feedback is not matched to the axis |
-
-### READ ONLY
-
-**Change nothing. Command no movement. Do no zero-setting.** The session's entire purpose is to
-record what is in the drives; a value altered during it destroys the baseline it was convened
-to establish, and the C2-A origin on all three drives is the session-local zero the whole
-architecture rests on.
-
-> **Maintenance mode does not guarantee a mechanically safe or torque-free motor.** It takes
-> the **FC** off the bus; it says nothing about what the drive does next, nor about what the
-> vendor utility may energise once it is connected. **Roll and Pitch are gravity-loaded and
-> only approximately counterweighted**, so an axis that loses torque moves. Keep the gimbal
-> mechanically supported and motor power under the operator's independent control throughout,
-> exactly as during a movement test.
-
-**Per drive, all three, the spare fourth motor excluded:**
-
-| # | Item | Why |
-|---|---|---|
-| 1 | **Firmware revision** | never read on any of the three; if they differ, nothing else transfers between them |
-| 2 | **Complete exported configuration**, or screenshots if the utility cannot export | the record's own weakest point: *"none collected. Everything here is transcription"* |
-| 3 | **Speed KP, Speed KI** | confirm what is actually in the drive against section 4 |
-| 4 | **Position KP, Position KI** | as above - these are what P4 is believed to have run |
-| 5 | **Damping Factor** | as above |
-| 6 | **`Overcurrent`** - label, value, **units** and the utility's own description | the one unknown that could bear on `GIMBAL-006` |
-| 7 | **`CAN Timeout`** - label, value, **units** and description | the convention that 0 disables it is **not** evidence (A13) |
-| 8 | **`OT`, `UV`, `OV`** | recorded but uncharacterised; capture how the utility describes them |
-| 9 | **`SpeedLimit`, `Acc`, `Dec`** - with units | `SpeedLimit` is the drive's own limiter; `Acc`/`Dec` units are unknown |
-| 10 | **`CurrentBW`** | recorded without interpretation |
-| 11 | **`PMAX`, `VMAX`, `TMAX`** | must match section 3, or **feedback decoding** and every supervision rule reading it are wrong |
-| 12 | **`ControlMode`, `Master ID`, CAN ID** | must match section 3, or commands do not reliably reach the intended drive |
-
-**Record per drive, not once.** The 2026-12-14 reading was reported as identical across all
-three except the CAN ID; that is the claim being checked, not an assumption to carry forward.
-
-### 12.5 What this would and would not resolve
+### 12.5 What it resolved, and what it left
 
 | Item | After the readback |
 |---|---|
-| Drive configuration baseline | **Resolved** - the current build's actual settings, exported |
-| FC/drive encoding agreement | **Resolved** - section 3 checked against the drives |
-| `CAN Timeout` semantics | **Evidence collectable** - the utility's own label and units. **The convention that 0 disables it is not evidence** (A13) |
-| **`GIMBAL-006`** | **STILL OPEN** unless `Overcurrent` turns out to be a documented continuous limit **and** is demonstrated. A label is not a demonstration |
+| Drive configuration baseline | **RESOLVED** - per drive, dated, with the gains confirmed |
+| FC/drive encoding agreement | **RESOLVED** - `PMAX`/`VMAX`/`TMAX`/IDs all match section 3 |
+| Fault-code table | **RESOLVED** - matches `status_str()` exactly |
+| Temperature byte positions | **RESOLVED** - `Data[6]`/`Data[7]` as the decoder assumes |
+| Firmware revision | **STILL UNCONFIRMED** - not displayed |
+| `Overcurrent` semantics | **STILL UNRESOLVED** - number confirmed, meaning not |
+| **`GIMBAL-006`** | **STILL OPEN** |
 | 9.2 fault-versus-warn | **Still an operator decision** |
 | 9.3 gravity after disable | **Unchanged** - mechanical |
-| 9.4 normal termination | **Unchanged** - no software path exists |
+| 9.4 normal termination | **Unchanged** - no software path |
 | 9.5 clearance | **Unchanged** - needs the measurement |
 
-**This is the only one of the five that moves without hardware movement, an operator decision,
-or a vendor reply.** It is cheap, it is **read-only**, and the configuration record asks for it
-in its own words.
-
-**It does not advance the powered test by itself.** Even with every value exported and every
-label captured, `GIMBAL-006` can still be open, 9.2 is still an operator decision, and 9.3,
-9.4 and 9.5 are untouched. What it removes is the state of not knowing what the drives contain
-- which is a precondition for the rest, not a substitute for any of it.
+**The readback removed the state of not knowing what the drives contain.** That was a
+precondition for the rest and is not a substitute for any of it: four of the five section 9
+requirements are exactly where they were.
 
 ### 12.6 One number for the 9.2 decision, and what it is not
 
@@ -727,3 +667,214 @@ What the 0.4 deg does say is narrower: **the command's own motion cannot by itse
 error through the dwell** - a fault needs the axis to be genuinely failing to follow, not
 merely the setpoint moving. **It says nothing about whether this hardware will stay inside
 1.0 deg.** Only Roll, run first, says that.
+
+---
+
+## 13. Source review of the newly confirmed feedback, 2026-12-16
+
+Read-only. **No production change is proposed in this section except where marked, and none is
+implemented.**
+
+### 13.1 The error nibble is decoded correctly and logged completely
+
+```cpp
+status        = data[0] >> 4;
+motor_id_low4 = data[0] & 0x0F;
+```
+
+**Correct.** `GIMB.Stat` writes `fb.status` as a `uint8_t`, so the full code survives into
+DataFlash: `0x0` disabled, `0x1` enabled, and `0x8`-`0xE` each distinct. **No code is lost to
+encoding.**
+
+> **That is not the same as every transition appearing in `GIMB`, and an earlier draft ran the
+> two together.** Feedback arrives at roughly 100 Hz and `GIMB` logs at 50, so **`GIMB` samples
+> every second frame.** A status that appears and clears between two logged rows leaves no trace
+> in `GIMB` at all. Preserving the nibble guarantees fidelity **per row**, not **coverage of
+> transitions**.
+
+**The coverage exists, through a different path.** `report_status_change()` is called from
+`handle_frame()` - the frame handler, not the logging tick - on **every accepted feedback
+frame**, guarded only by `status != prev_status`:
+
+```cpp
+if (status != prev_status) {
+    report_status_change(axis, status);
+}
+```
+
+So **every transition the drive reports produces a statustext**, at the full feedback rate, and
+statustexts are written to DataFlash as `MSG` records. `prev_status` is forced to `0xFF` - an
+unreachable nibble value - whenever feedback is invalid, so **the first frame after boot or
+after a gap always reports whatever it found** rather than silently matching a stale value.
+
+**No coverage gap, so no new fault-logging mechanism is proposed.** The limit that remains is
+the drive's own: a condition that arises and clears **between two feedback frames** is never
+reported by the drive and is therefore invisible to both paths. That is a property of a ~100 Hz
+reporting link, not of this logging.
+
+> **Reading a log correctly follows from this.** `GIMB.Stat` is a **sampled** status - good for
+> "what state was this axis in around now". **The `MSG` lines are the authoritative record of
+> transitions.** A fault that appears in `MSG` and in no `GIMB` row is not an inconsistency.
+
+### 13.2 All seven faults are reported distinguishably and handled identically
+
+**Reported distinguishably.** `report_status_change()` is edge-triggered - deliberately, since
+*"a motor flapping between two states is itself the thing worth seeing"* - and prints the name
+and the hex:
+
+```
+PNUGimbal: yaw comms loss (0xd)
+PNUGimbal: yaw overload (0xe)
+```
+
+So **communication loss and overload are distinguishable in GCS messages and in the log.**
+
+**Handled identically.** `status_is_fault()` returns true for all seven, and every one reaches
+`report_axis_fault()` -> FAULT -> **all three drives disabled**. There is no per-code response.
+
+> Whether that should change is a real question and **not one to answer from a fault-code list.**
+> `0xD` communication loss and `0xB`/`0xC` overtemperature plausibly warrant different responses
+> - but each would need its trigger criterion established first, and the utility supplied names,
+> not criteria. **No change proposed.**
+
+### 13.3 Both temperatures are decoded and then discarded
+
+```cpp
+feedback.driver_temp_c = int8_t(data[6]);   // T_MOS
+feedback.motor_temp_c  = int8_t(data[7]);   // T_Rotor
+```
+
+The byte positions are **confirmed correct** by the utility diagram. The values are stored in
+`AP_PNUGimbal_Feedback` and **read by nothing**: no protection, no status handling, no GCS
+message, no log record. `GIMB`'s fifteen fields contain neither, and no other record carries
+them. **They are decoded and dropped.**
+
+> **The sign convention is RESOLVED: signed, confirmed by the official manual.** The cast is
+> `int8_t` and that is correct, so sub-zero ambient reads properly and the reportable range is
+> -128 to +127 C. A winding above +127 C would still wrap, but `OT` is configured at 100 C and
+> `0xC` is a fault code, so that is a condition the drive is meant to act on well before this
+> could misreport it. **An earlier draft left this open; it is now closed.**
+
+### 13.4 `GTMP` - IMPLEMENTED
+
+**Not new `GIMB` columns.** That record's fifteen fields are a stated verification property of
+this driver, every existing analysis assumes them, and the codebase already set the precedent
+for this exact situation by adding `GCMI` as a separate record rather than widening `GIMB`.
+
+**A separate low-rate record**, following that precedent:
+
+```
+GTMP : TimeUS, I, TMos, TRot
+```
+
+- **1 Hz per axis**, not 50 - temperatures are a slow quantity and 50 Hz buys nothing.
+- **Three int8 fields beyond the timestamp.** Negligible flash and log bandwidth.
+- **No new parameter.** No threshold, no comparison, no protection behaviour.
+- **Records what the drive reports**, with the sign convention of 13.3 unresolved and noted in
+  the record's own comment, so an analyst is not misled by a negative reading.
+
+**Implemented and verified.** `log_temps()` writes `GTMP` at `AP_PNUGIMBAL_TEMP_LOG_DIVISOR`,
+which is `AP_PNU_CAN_LOOP_HZ / 1` = **every 100th tick of the 100 Hz CAN loop, so exactly 1 Hz**.
+Measured in SITL run `GT1`: **66 rows, 22 per axis over 22 s, interval 0.995-1.090 s** - the
+spread is host scheduling jitter, not the divisor.
+
+**A stale temperature is not logged as if it were fresh.** The row is gated on `fb.valid`, which
+is the driver's existing freshness semantics and nothing new: `check_feedback_timeout()` clears
+it once a sample is older than `AP_PNUGIMBAL_FB_TIMEOUT_MS` (**500 ms**), and that runs **before**
+logging in the same tick. So an axis that stops reporting stops producing rows, rather than
+repeating its last reading once a second indefinitely.
+
+> **Verified in SITL run `GT2`**, feedback cut mid-run: the last `GTMP` row is at **14.79 s**,
+> `roll/pitch/yaw feedback lost` at **15.50 s**, and **no row of any axis after that**.
+> **The bound is the existing one**: a logged row is at most `FB_TIMEOUT_MS` = 500 ms old. For a
+> thermal quantity sampled at 1 Hz that is immaterial, and no new threshold was introduced to
+> achieve it.
+
+**Signed decoding verified end to end**, not only in unit tests. SITL run `GT3` scripted the
+drive to report 100 / -1 and then 127 / -128; `GTMP` recorded exactly those values through the
+fake's encoder, `decode_feedback()`, and DataFlash.
+
+Rows are skipped for an axis whose feedback has never been valid, so an absent axis produces
+none.
+
+**Nothing else changed.** `GIMB` keeps its fifteen fields, no parameter was added, no threshold
+exists, and nothing reads `TMos` or `TRot`. **It observes; it does not protect.**
+
+> **This was worth having before the rate progression, not after.** Step 4 of section 7 is
+> gated on thermal behaviour that nothing measured, while the data sat on the wire being
+> decoded and discarded. **No temperature threshold is proposed and none should be added
+> without evidence.**
+
+### 13.5 A NOT-settled axis does not stop the sequence - FINDING
+
+**It does not.** The slot advance in `AP_PNUGimbal_BenchProfile::update()` is **purely
+time-based** and never consults the settle result:
+
+```cpp
+case Phase::SETTLING:
+    if ((now_ms - _phase_ms) >= SETTLE_MS) {
+        _slot++;
+        ...
+```
+
+`_bench_settled` lives in the **backend**, is computed in `bench_tick()`, and changes only the
+**severity and wording of one statustext** - `INFO ... settled at zero` versus
+`WARNING ... NOT settled at zero`. **The next axis starts either way.**
+
+**What the flag actually means** is also narrower than its name: it latches true if the axis was
+**ever** within `C2B_HOLD_TOL_DEG` (0.5 deg) at **any instant** during the 2000 ms window. It is
+*reached zero at some point*, not *is at zero now*. Both directions are possible - an axis that
+touches zero early and drifts out reports "settled"; one that arrives at 2001 ms reports "NOT
+settled".
+
+### Why this has not caused a failure yet, and why that is not reassurance
+
+**The settle check and the C2-B stationary rule use the same 0.5 deg constant.** The moment the
+settle window closes, the finished axis leaves `axis_under_trajectory()` coverage and the
+stationary rule applies to it - with **no dwell**. So an axis that genuinely failed to return
+faults on the next supervision tick anyway.
+
+> **That is an accident of two thresholds happening to be equal, not a designed interlock.**
+> The sequence's own completion check does not gate anything; a separate rule catches the
+> consequence one tick later. If either constant were ever changed independently, the gap would
+> open silently - and the failure mode it opens is **starting a new axis moving while a previous
+> one is parked away from its target.**
+
+### Recommendation - NOT IMPLEMENTED
+
+**The settle verdict should gate the advance.** A NOT-settled axis should hold the sequence
+rather than hand off, so that a failed completion check is never read as a successful one. The
+minimal form needs no new parameter and no trajectory change: `update()` would take the settle
+result as an argument and enter a terminal refused/held phase instead of incrementing `_slot`.
+
+**Not done here**, because it changes sequencing behaviour and belongs in a reviewed change of
+its own rather than arriving inside a documentation correction. **The existing behaviour is
+recorded above so that nobody reads the message order in section 5 as implying the sequence
+stops on a NOT settled line. It does not.**
+
+### 13.6 `Acc` / `Dec` and the commanded accelerations
+
+For the fixed profile, peak commanded acceleration has a clean closed form. With
+`theta = A sin(2 pi t / T)` and `T = 2 pi A / SLEW`:
+
+```
+theta_ddot_max = A (2 pi / T)^2 = SLEW^2 / A
+```
+
+| `SLEW` | peak commanded acceleration |
+|---|---|
+| 2 | 0.4 deg/s2 |
+| 5 | 2.5 deg/s2 |
+| 10 | 10 deg/s2 |
+| 20 | 40 deg/s2 |
+| 30 | 90 deg/s2 |
+
+**Whether the drive's `Acc = 2` binds against any of these cannot be stated.** `ISSUES.md` A13
+already established that `Acc` is **not in rad/s2**: during A12 both axes took 300-400 ms to
+reach travel speed, 7-10x longer than 2 rad/s2 would allow, so it is in other units, is not
+applied to this path, or something slower dominates. **Not determined, and not determinable
+from the displayed value.**
+
+> The comparison is therefore **unavailable, not favourable.** It must not be read as "90 deg/s2
+> is below 2 rad/s2 = 114.6 deg/s2, so we are safe" - that arithmetic assumes exactly the unit
+> A13 refuted.
