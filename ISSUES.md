@@ -4557,7 +4557,7 @@ with `GMOV = 0`**, and compared against the results A19.5 recorded for baseline 
 | S5 | Baseline taken after transmission acceptance | **PASS** | `sent, base f10` then `post f11` - strictly later frame, all three axes |
 | S6 | A first out-of-tolerance sample is not an immediate failure | **PASS** | first post-zero sample **0.994 deg**, outside the 0.5 deg tolerance, **no abort** |
 | S7 | The window accepts a later valid sample | **PASS** | same run: `confirmed -0.010 deg`, `all 3 axes zero-confirmed`, `ALIGN -> HOLD` |
-| S8 | Confirmation timeout produces FAULT | **PASS** | `C2 zero roll FAILED at 0.994 deg`, `ALIGN -> FAULT (zero confirmation timeout)`. **HOLD never entered, no speed limit ever opened** |
+| S8 | Confirmation timeout produces FAULT | **PASS, under periodic feedback only** | `C2 zero roll FAILED at 0.994 deg`, `ALIGN -> FAULT (zero confirmation timeout)`. **HOLD never entered, no speed limit ever opened.** Reproducing this needed `--fb-mode periodic`: **under per-command feedback, which is what the installed drives do, the same stimulus faults as `stale seed` instead and the per-axis diagnostic never prints** - `GIMBAL-001a` |
 | S9 | A confirmed axis tolerates a small later offset | **PASS** | confirmed, then a persistent **+0.18 deg** through HOLD and **four** RUN windows. No abort, no re-zero, no FAULT |
 | S10 | Movement abort active in HOLD **and** in RUN | **PASS, both** | HOLD: `C2 pitch moved 4.99 deg`, `HOLD -> FAULT` at FC 3.995 inside the 3.598-4.598 window. RUN: same message, `RUN -> FAULT` |
 | S11 | The movement reference is not reset at window boundaries | **PASS** | `GHLD.MxD` reads **0.1858 in all 15 records** - the HOLD window and every RUN window. A re-seeded reference would have dropped it to about 0 |
@@ -4620,6 +4620,245 @@ reference alongside a nonzero C2-A hold target is not a reachable state.**
 fixture can drive them. **Access level only; no behaviour, no logic and no value changed.** The
 alternative was leaving the mount-target refusal in a C2-B state untestable, which is the property
 most worth having a test for.
+
+---
+
+### A23 - C2-B stage 2: supervision implemented, movement still impossible
+
+**2026-12-16. Implemented, built and tested. NOT hardware verified. The gate is still false.**
+
+**A23.1 The shape of stage 2.** Every supervision rule is a **pure static function** taking its
+thresholds as arguments and carrying no hidden state beyond an accumulator passed by reference.
+
+> **That is what makes stage 2 testable at all.** A rule buried in a state transition could only be
+> exercised by producing the movement it supervises, and stage 2 is not allowed to produce any. The
+> thresholds are arguments rather than constants for the same reason: **a test that asserted the
+> production numbers would be pinning values nobody has justified.**
+
+**A23.2 Algorithms, and why each.**
+
+| | Algorithm | Why not the obvious alternative |
+|---|---|---|
+| **2A tracking error** | accumulate **real time between consecutive fresh violating samples**; any in-tolerance sample clears it | A sample count changes meaning when the rate changes. A plain "error > tol for N ticks" would also let a feedback gap complete the dwell |
+| **2B unexpected movement** | stationary command: distance from the **approved stationary target**. Moving command: travel **against** the commanded direction, and travel **past** the requested target | Lag is not a direction error, and collapsing them makes every slow axis look like a runaway. 2A owns lag, with a dwell |
+| **2C freshness** | `valid && enabled && age <= bound` | `fb.valid` alone says the link is up, not that the datum is recent enough to supervise a moving axis with |
+| **2D envelope** | `fabsf(requested - session_zero) <= env`, non-finite rejected first | Rejecting after comparing lets NaN through, since every comparison with NaN is false |
+| **2E oscillation** | **counted reversals of the tracking error outside a deadband**, keeping each half cycle's peak so growth is distinguishable from decay | A peak-error threshold answers "no" until the amplitude is already a problem - and the 2026-12-14 Yaw event **grew out of a period that looked settled**. A filter or an FFT needs per-axis state and per-sample arithmetic this driver has no budget for |
+| **2F effort against motion** | reported torque sustained while measured position stops changing | Needs **no absolute torque threshold** to be meaningful, which is the only reason it is expressible at all |
+
+**A23.3 Evidence levels of every threshold. All level B at best.**
+
+| Level | Meaning | What stage 2 has |
+|---|---|---|
+| A. Model | analytical or simulated prediction | **none** |
+| B. Provisional SITL | chosen so the structure can be exercised | **all of them** |
+| C. Candidate hardware | proposed for a powered test | **none** |
+| D. Hardware-validated | justified by measured moving-axis behaviour | **none** |
+
+> **P4 cannot supply a level C or D number for any of these.** It was stationary, so no tracking lag
+> was ever exercised, and its RMS is a noise floor rather than a tracking bound. **No value below is
+> an acceptance criterion and none may be quoted as a protection limit.**
+
+| Constant | Value | Where it came from |
+|---|---|---|
+| `C2B_TRACK_TOL_DEG` | 1.0 | provisional |
+| `C2B_TRACK_DWELL_MS` | 200 | provisional |
+| `C2B_HOLD_TOL_DEG` | 0.5 | provisional. **Not C2-A's 2 deg, which is untouched** |
+| `C2B_DIR_TOL_DEG` | 0.25 | provisional |
+| `C2B_OVERRUN_DEG` | 0.5 | provisional |
+| `C2B_FB_MAX_AGE_MS` | 50 | provisional. **Explicitly not ATT_FRESH's 40 ms** |
+| `C2B_OSC_DEADBAND_DEG` | 0.05 | **the one number with a measurement behind it**: above P4's worst-axis RMS of 0.012713 deg and far above the 0.0020983 deg position LSB, so quantisation cannot manufacture a reversal |
+| `C2B_OSC_REVERSALS` / `_WINDOW_MS` / `_GROWTH` / `_GROW_CYCLES` | 4 / 2000 / 1.2 / 3 | provisional |
+
+**A23.4 No parameter was added.** `MVTERR`, `MVTDWL`, `MVUNEX`, `MVOSC` and `MVAGE` are still not
+present. Each would fail the same test: **its value is unjustified, so presenting it to an operator
+as a setting would dress a guess up as a configuration choice.** They are compile-time constants,
+and every helper takes thresholds as arguments so a test need not touch them. Parameter indices and
+state enum values are unchanged.
+
+**A23.5 Integration, and exactly how much of it is integrated. Read this before quoting A23.9.**
+
+| | |
+|---|---|
+| **Integration paths exercised** | 2A, 2B, 2C and 2E, **stationary command only**, by M20, M21, M22 and S17 |
+| **Helper-only, no integration path** | **the moving branches of `move_judge()`** (`WRONG_WAY`, `OVERRUN`), **the dwell under a changing command**, **2D the envelope**, **2F effort** |
+| **NOT RUN** | **S3**, **S12** |
+
+**The moving-axis integration path is NOT verified.** Only its pure helpers are tested.
+
+
+
+`c2b_supervise()` runs 2A, 2B, 2C and 2E on every `C2B_READY` tick. **2D is reached only through the
+advance rule, which stage 2 cannot satisfy. 2F is not wired in at all.**
+
+> **The command in `C2B_READY` is always stationary**, because `c2b_movement_permitted()` is false.
+> So the production path exercises the stationary branches only. **The moving branches of
+> `move_judge()`, and the dwell under a changing command, are covered by unit tests and NOT by any
+> integration path.** That is a real limit on what the SITL runs prove, and it is stated rather than
+> glossed: helper-level tests passing is not the same as the integration path being exercised.
+
+Faults disable: tracking error and unexpected movement call `report_axis_fault()`. **Staleness and
+oscillation only report** - a verdict assembled from provisional constants is not a basis for
+disabling three drives, but it is a basis for telling the operator what the axis is doing, which is
+what was missing on 2026-12-14.
+
+**A23.6 2F is written, tested and deliberately not called.**
+
+`arm-none-eabi-nm` on the CubeOrangePlus binary finds **no `effort_stall` symbol**: it is tested, it
+costs zero flash, and nothing invokes it.
+
+> **Choosing a torque floor would mean inventing one.** `TMAX` is a feedback encoding range,
+> reported torque is not an independently verified quantity, and no bench measurement of either
+> exists. **Detecting a stall is not limiting the torque that produced it**, so this does not close
+> `GIMBAL-006` and does not reduce the powered-movement prerequisites by one item.
+
+**A23.7 A defect found in stage 2's own code, by its own tests.** `TrackState` and `EffortState`
+originally used `last_ms == 0` to mean "no previous sample". **`AP_HAL::millis()` really is 0 for the
+first millisecond after boot**, and a test whose clock starts at 0 loses its first interval - which
+is how it was found. Replaced with an explicit `armed` flag.
+
+**A23.8 A reporting defect found in SITL, by case M21.** The staleness warning originally required
+**continuously** stale feedback. At 10 Hz the age cycles fresh-stale-fresh every 100 ms, so the run
+never reached the warning interval and **half the supervision ticks were being skipped in silence**.
+Now reported at the first stale tick and rate limited, with a count of unsupervised ticks.
+
+**A23.9 Results.**
+
+| | |
+|---|---|
+| `test_pnugimbal_backend` | **111 passed** (75 before, **+36** for stage 2) |
+| All C++ PNU suites | **149 passed**, 0 failed |
+| All Python suites | **146 passed**, flake8 clean |
+| **Grand total** | **295** |
+| SITL **M20** integration | **PASS.** 0.79 deg displacement in `C2B_READY` gave `C2B pitch moved 0.79 deg from its approved target`, `C2B_READY -> FAULT`. **Well under C2-A's 2 deg**, so C2-A would not have caught it - the two checks are demonstrably distinct |
+| SITL **M21** freshness | **PASS** after the A23.8 fix. `feedback 51 ms old, 1 ticks unsupervised`, then `76 ms old, 432 ticks` at the rate limit |
+| SITL **M22** clean 30 s | **PASS.** 0 faults. **8576 Pos-Vel commands, every `p_des` exactly 0.0** |
+| A19 with `GMOV = 0` | **All 14 executable cases PASS.** S4 and S15 were missing from the first stage 2 report and have since been run: **S4 strong form, +109.3 ms** between the last axis answering after `SET_ZERO` and the first positive `v_des`; **S15** refused at tick 1 and tick 1501. `GMOV = 0` emits **zero** `C2B` lines. S10 still produces the **C2-A** message in both HOLD and RUN, so the hardware-verified watchdog is untouched and still takes precedence |
+| CubeOrangePlus | **1 757 076 used, 209 000 free**. **+1 564 B** on stage 1, **+2 412 B** on the P3 baseline |
+
+**A23.10 Feedback gap, stale duration and age at a supervision tick are three different numbers.**
+An earlier draft of this entry ran them together and inferred from the gap count that the bound
+"would warn constantly on hardware". **That inference is withdrawn.** Measured exactly from M22's
+capture over 35.0 s and 10 297 intervals:
+
+| Axis | gaps > 50 ms | worst gap | **accumulated** stale | **longest continuous** stale | **age > 50 ms at a tick** |
+|---|---|---|---|---|---|
+| Roll | 6 | 75.4 ms | 90.0 ms | 25.4 ms | **1** |
+| Pitch | 6 | 75.4 ms | 95.2 ms | 25.4 ms | **1** |
+| Yaw | 6 | 88.2 ms | 124.5 ms | 38.2 ms | **1** |
+
+**18 gap exceedances produced 3 stale supervision ticks**, one per axis, and **1 actual warning** -
+the warning is rate limited globally, so the other two were suppressed. Accumulated staleness is
+**about 0.3 % of the run**. A gap of G ms leaves age above the bound for only `G - 50` ms, and a tick
+has to fall inside that remainder to see it.
+
+> **The operator's own P4 analysis shows the same separation on hardware**: 180 of 362 `GHLD` windows
+> had `Gap > 40 ms`, but only **9 of 362** had `Age > 40 ms`, and only **5 of 90 659** RUN `GIMB`
+> samples did. **Gap exceedances outnumber age exceedances by more than an order of magnitude**, so
+> no warning rate can be inferred from Yaw's 110.009 ms worst gap, and none is claimed here.
+
+The 50 ms bound stays **provisional**, and it is **not** `ATT_FRESH` - different quantity, different
+interface, and test F2 pins them apart so a future edit cannot quietly unify them.
+
+**A23.12 Offline replay of the oscillation detector against recorded hardware.**
+
+Two hardware logs are on disk and were replayed against the implemented algorithm. **The seven P4
+logs were never supplied and were not requested**; this is not a replay of P4.
+
+| Log | Role | Result |
+|---|---|---|
+| `2026-12-15 16-59-05.bin`, the successful C2-A hold | **negative control** | **QUIET on all three axes**, 2722 rows each. **Zero false positives** |
+| `2026-12-14 14-29-05.bin`, the oscillation incident | **positive control** | Yaw **OSCILLATING on 187 of 462 rows**. Roll and Pitch QUIET at peak errors of 33.6 and 30.2 deg - **correctly**, that was one-signed runaway, which is 2A and 2B's business, not this one's |
+
+**Two findings, one comfortable and one not.**
+
+**The deadband has almost no margin.** The negative control passed partly because every peak error
+stayed *under* 0.05 deg: Roll 0.0409, Yaw 0.0451, **Pitch 0.0493 - inside the deadband by 1.4 %**.
+The detector was never actually exercised on that log. And P4 reported excursions to
+**0.066096 deg**, which is *above* the deadband, so on P4 data reversals would have been counted.
+**Whether that produces false positives is exactly what this replay cannot answer** - deferred.
+
+**The GROWING branch could not fire on the only real growing oscillation we have.** Measured on the
+2026-12-14 Yaw event: **~3.1 Hz, 43 half cycles over 9.2 s**, envelope growing from 0.040 to
+0.623 deg. But the median consecutive half-cycle peak ratio is **1.109**, only 16 of 42 ratios reach
+the required 1.2, and **the longest consecutive run is 2 where `GROW_CYCLES` demands 3.** Real
+divergence grows *on average* and not *monotonically*, so the consecutive-run test never completes.
+
+> **The verdict was still OSCILLATING, so the operator would still have been told** - the reporting
+> worked, and only the growth classification failed. **No change is made here.** Retuning `GROWTH`
+> or `GROW_CYCLES` against a single 9.2 s sample would be inventing a threshold from one event,
+> which is the trap this whole stage is built to avoid. The shape of a fix - compare each peak
+> against the envelope *several* half cycles back rather than the one immediately before - is
+> recorded as a proposal for the next stage, not applied.
+
+**Caveats that limit all of the above.** `GIMB` logs at **50 Hz**; the firmware supervises every
+feedback sample at roughly **100 Hz**, so **half the evidence the real detector sees is absent from
+this replay**. At 3.1 Hz the incident is still well sampled, so aliasing is not the issue here, but
+a faster oscillation would be. **This is not full-rate hardware validation and is not offered as a
+substitute for it.**
+
+**A23.13 Why two rules fault and two only warn, and the inconsistency in it.**
+
+Five things are worth keeping apart, because they carry very different confidence:
+
+| | Confidence |
+|---|---|
+| **Detection algorithm** | High. Structural, reviewable, unit tested |
+| **Detection threshold** | **Low. Level B provisional, every one of them** |
+| **Detection result** | Inherits the threshold's confidence, not the algorithm's |
+| **Warning policy** | Costs nothing when wrong |
+| **FAULT / DISABLE policy** | **Does not cost nothing when wrong** |
+
+Tracking error and unexpected movement call `report_axis_fault()`; staleness and oscillation only
+report. **The thresholds behind all four are equally provisional, so the split is not justified by
+threshold confidence.** It rests on consequence: a spurious warning costs a line of text, and a
+spurious FAULT disables three drives - which on a gimbal whose Roll and Pitch are only approximately
+balanced means the payload **moves under gravity**. That is `GIMBAL-010`'s observation, and it means
+**a false FAULT is not a free failure direction.**
+
+> **The explicit inconsistency.** Faulting on an unvalidated threshold is defensible in stage 2 only
+> because **movement is impossible**: the command is always the approved stationary target, so there
+> is no legitimate reason for an axis to sit 1.0 deg off it for 200 ms, and no lag that could
+> innocently trip it. **It is defensible because of the gate, not because the number is right.**
+> The moment movement is authorised, the same threshold would be applied to a moving axis where
+> legitimate tracking lag exists - and then it would need a validated value and a re-decided
+> response policy. **This must be revisited before stage 3; it is not settled by stage 2 passing.**
+
+**The current FAULT behaviour is a provisional software-verification policy, not an approved
+hardware protection criterion.** M20 shows the supervision can detect a displacement and drive the
+intended transition **in SITL**. It establishes nothing about whether 0.5 deg is the right number
+for a physical gimbal. C2-A's own 2 deg threshold is left exactly as it was, and unlike C2-B's it
+has hardware behind it - 2250 s of P4 without a single trip.
+
+**A23.14 Why effort-against-motion cannot simply be switched on.**
+
+The confound is not only the missing torque floor. **Normal stationary holding of an imperfectly
+balanced Roll or Pitch axis is, to this helper, indistinguishable from a stall**: sustained torque,
+no position change. Those are the same two observations.
+
+| | Torque | Position changing | Command |
+|---|---|---|---|
+| Normal hold, balanced | ~0 | no | stationary |
+| **Normal hold, gravity offset** | **sustained** | **no** | stationary |
+| **Stalled against a constraint** | **sustained** | **no** | **moving** |
+| Failing to follow a movement | sustained | little | moving |
+
+> **The discriminator is the command, not the torque.** Sustained effort with no motion is
+> unremarkable while the command is stationary and anomalous only while the command is *changing*.
+> So the helper would need to be evaluated **only during commanded movement** - a state stage 2
+> cannot enter. That, more than the absent threshold, is why it is not wired in: **with a stationary
+> command there is no torque floor that separates holding from stalling**, because for Roll and
+> Pitch they are the same physical situation.
+
+Detecting a stall is still not limiting the torque that produced it. **`GIMBAL-006` remains OPEN**
+and the powered-movement prerequisites are unchanged.
+
+
+
+**A23.11 What stage 2 did NOT do.** No parameter added. No threshold validated. `GIMBAL-006`,
+`GIMBAL-007`, `GIMBAL-010`, `GIMBAL-011` and `GIMBAL-001a` all remain open. **S3 and S12 remain NOT
+RUN.** No hardware ran. **`c2b_movement_permitted()` is still a false constant and stage 2 did not
+open it.**
 
 ---
 
@@ -7475,6 +7714,66 @@ No mechanism is designed in this entry. Doing it properly needs decisions that a
 to make: whether a shutdown must first move the payload (which is C2-B work and therefore gated on
 `GIMBAL-007`), whether it must refuse while a payload is unsupported, and what it does about the
 origin, which `GIMBAL-007` says is lost at every disable regardless. **Those decisions come first.**
+
+## GIMBAL-001a - the ALIGN stale-seed deadline hides the zero-confirmation diagnostic
+
+| | |
+|---|---|
+| **Status** | OPEN, **pre-existing**. A clearly identified sub-issue of `GIMBAL-001`, because it is a property of the C2-A initialisation this project added, not of C2-B |
+| **Found** | 2026-12-16, while reproducing A19 case S8 for the C2-B stage 2 work |
+| **Component** | `AP_PNUGimbal_Backend::run_state_machine()` ALIGN branch, `.cpp:590-597`; `zero_diag_run()` `.cpp:1512` |
+| **Not caused by** | stage 1 or stage 2. **All four constants are untouched by both** - `git diff` confirms |
+
+### The interaction
+
+| Constant | Value | Measured from |
+|---|---|---|
+| `AP_PNUGIMBAL_ALIGN_FRESH_MS` | 1000 ms | **ALIGN entry** |
+| `AP_PNUGIMBAL_ZERODIAG_WAIT_MS` | 1000 ms | **zero start**, which is the first ALIGN tick with a fresh sample |
+| `AP_PNUGIMBAL_PROBE_PERIOD_MS` | 100 ms | - |
+| `AP_PNUGIMBAL_SEED_MAX_AGE_MS` | 20 ms | - |
+
+The stale-seed check runs on ticks where `align_fresh()` is **false**. The zero timeout is inside
+the block that only runs when it is **true**. With **per-command feedback** - what the installed
+drives have demonstrated - a probe goes out every 100 ms and its answer is fresh for 20 ms, so
+`align_fresh()` is false on roughly **80 % of ticks**. The stale deadline also expires first,
+because zero start is later than ALIGN entry by the time it took to get the first fresh sample.
+
+**So when a zero never confirms, the stale-seed fault wins almost every time.**
+
+### Measured, both conditions, 2026-12-16
+
+**These are different test conditions and the results are not interchangeable.**
+
+| Condition | ALIGN | zero req | Fault | Reason reported |
+|---|---|---|---|---|
+| **Per-command** (what the hardware does) | 3.562 | 3.582 | 4.585 = **ALIGN + 1023 ms** | `no fresh measurement to seed - measurement stale` |
+| **Periodic 100 Hz** | 3.598 | 3.604 | 4.606 = **zero start + 1002 ms** | `C2 zero roll FAILED at 0.994 deg` + `zero confirmation timeout` |
+
+> **A19.5's S8 PASS was obtained under periodic feedback and is NOT evidence about per-command
+> behaviour.** The installed motors answer commands; they do not stream. A19.5 is annotated
+> accordingly.
+
+### Consequence, against the four possibilities
+
+| | Verdict |
+|---|---|
+| **A. Ambiguity in the reported fault reason** | **YES - and this is the real harm.** Under per-command feedback the operator is told the measurement is stale. **The per-axis diagnostic never prints**: not which axis failed, not at what angle, and not whether any post-zero data arrived at all. That message is the one piece of evidence a zero failure produces, and it is lost in exactly the configuration the hardware runs |
+| **B. Reduction of the zero-confirmation window** | **YES, and measured rather than bounded.** The effective budget is `1000 - delta`, where delta is ALIGN entry to zero start: **20 ms measured per-command, 6 ms periodic, in these two runs.** Delta is however long the first fresh sample takes to arrive, so **these are measurements under the tested conditions and NOT a proven universal upper bound** - a slower or busier bus would make it larger |
+| **C. Rejection of otherwise valid initialisation** | **NOT OBSERVED. Not shown to be impossible, and not claimed to be.** P4 confirmed in about 118 ms against a budget of roughly 980 ms. Rejection needs confirmation to take longer than that budget, which nothing recorded has come close to - but the margin is an observation from the runs performed, not a guarantee |
+| **D. Other state-machine consequence** | **NONE.** Both routes call `set_state(FAULT)`, which disables all three axes and invalidates the origin. **The safety outcome is identical** - only the message differs |
+
+### Not fixed here, deliberately
+
+This is C2-A initialisation timing, and it is **hardware-verified code**. No correction is made as
+part of stage 2.
+
+**If a correction is wanted**, the smallest one is to suspend the stale-seed deadline while the zero
+sequence is in progress, so the zero timeout owns that window and reports its own diagnostic. That
+is a change to the path P4 exercised, so it would need: the A19 matrix rerun, a fresh look at what
+happens when feedback genuinely dies *during* zeroing - the case the stale deadline exists for - and
+**a hardware repeat before it could be trusted**, because no SITL result substitutes for the timing
+of real drives. **Proposed as a separate reviewable change, not taken.**
 
 ## GIMBAL-011 - nothing checks whether the reference currently in use is still valid
 
