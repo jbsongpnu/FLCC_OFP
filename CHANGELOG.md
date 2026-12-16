@@ -54,6 +54,54 @@ still folds to a compile-time false on every non-SITL board. `PNU_OFP V5.1.31` u
 
 ---
 
+## Docs, 2026-12-16 - the C2-B stopping transient, measured where it could be
+
+The profile ends at zero position with its commanded velocity at maximum, so the switch to a
+stationary command steps the commanded rate from `SLEW` to zero. The operator asked how the
+1 deg tracking rule meets that. Section 14 of the readiness checklist answers it and keeps
+four routinely-conflated quantities apart: the command velocity DISCONTINUITY at start and
+stop, the tracking LAG at interior crossings, the stopping TRANSIENT itself, and completion
+of the settling DWELL.
+
+**The answer is that at 10, 20 and 30 deg/s it never meets it.** `|theta_dot|` reaches `SLEW`
+at every zero crossing - `t = 0, T/2, T, 3T/2, 2T` - so the stop is the fifth of five equally
+fast crossings, not a worse one. What is unique to `t = 0` and `t = 2T` is the discontinuity,
+which makes the START the same event mirrored, and it comes first. Measured: at SLEW 20 and
+30 the run faults on the STARTING discontinuity after 0.302 s and 0.240 s; at SLEW 10 at the
+first full-cycle crossing, 6.405 s in. **The stopping transient at those three rates is
+therefore UNMEASURED** - not small, not bounded: unmeasured.
+
+Where the run survives, the stop is measured and is not the worst moment: peak error over the
+sweep is at or above the error at the stop in all six completed axes (SLEW 2: 0.21-0.26 deg;
+SLEW 5: 0.46-0.85 deg), and the settle dwell completes 0.216-0.240 s into a 2.000 s window.
+
+**Overshoot is NOT measured and the SITL zero means nothing.** All six axes decay
+monotonically and never cross the target - but the simulator commands velocity proportional
+to position error with no inertia term, so it CANNOT overshoot. A zero there is structural,
+not an observation. The real axis has rotor inertia 0.000133 kg*m2 plus payload and a
+drive-side loop with Damping Factor 4 or 10.
+
+Two operator-facing findings. **`GHLD.MxD` is useless for this and will look alarming**:
+measured 9.9996 deg on all three axes during a SLEW 2 run, which is the commanded amplitude,
+not an error - `MxD` is displacement from the hold reference frozen at HOLD entry. Tracking
+error is `GIMB.Pos - GIMB.Cmd` at 50 Hz, max 0.2643/0.3347/0.2770 deg over 9266 MOVING
+samples per axis. If the hardware transient is faster than the simulator's 100 ms, 50 Hz may
+undersample its peak; nothing is proposed, the first run will show it.
+
+Also recorded: SITL used `PMAX = 12.5` on both sides - the firmware default, which the fake
+drive shares - while the hardware uses 1.2. Commands are unaffected (Pos-Vel carries float32
+and no `PMAX` scaling); feedback quantisation differs, 0.0219 deg per LSB in SITL against
+0.0021 on hardware. SITL is thus the HARSHER environment for the 0.05 deg oscillation
+deadband, and no SITL case is invalidated or being rerun for the difference.
+
+An earlier pass of this analysis decoded the capture at `PMAX = 1.2`; the figures above use
+12.5. Nothing previously reported depended on the wrong value.
+
+No trajectory, threshold, parameter, gain or gate change. The 2 s settling window stays
+provisional. `PNU_OFP V5.1.31` unchanged.
+
+---
+
 ## AP_PNUGimbal, 2026-12-16 - GTMP records the drive temperatures the driver was discarding
 
 `decode_feedback()` has always read `Data[6]` and `Data[7]` into `driver_temp_c` and

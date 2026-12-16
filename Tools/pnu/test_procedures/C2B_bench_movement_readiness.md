@@ -878,3 +878,240 @@ from the displayed value.**
 > The comparison is therefore **unavailable, not favourable.** It must not be read as "90 deg/s2
 > is below 2 rad/s2 = 114.6 deg/s2, so we are safe" - that arithmetic assumes exactly the unit
 > A13 refuted.
+
+---
+
+## 14. The stopping transient and the 1 deg tracking rule, 2026-12-16
+
+Raised by the operator: the profile ends at zero position while its commanded
+velocity is at its maximum, so switching to a stationary zero command steps the
+commanded velocity from SLEW to zero.  The trajectory is NOT changed - no ramp,
+no taper.  The transient is data worth having.  This section records what is
+measured, what is not, and which rule is in force when it happens.
+
+### 14.0 Four quantities, kept apart
+
+They are produced by the same profile and are routinely conflated.  Nothing below
+mixes them:
+
+| | Quantity | What it is |
+|---|---|---|
+| A | Command velocity discontinuity | A STEP in the commanded rate, at `t = 0` (0 -> SLEW) and `t = 2T` (SLEW -> 0). A property of the trajectory alone, present whatever the drive does. |
+| B | Tracking lag at interior crossings | The error while following the fastest part of the sine at `t = T/2, T, 3T/2`. Continuous command, no step. A property of the plant. |
+| C | The stopping transient | What the AXIS does after discontinuity A at `t = 2T` - the response, including any overshoot. A property of the plant and its inertia. |
+| D | Completion of the settling dwell | When the axis is observed within 0.5 deg of its target continuously for 200 ms. A property of the supervision reading the axis. |
+
+A is arithmetic and is known exactly.  B is measured in SITL at every rate the
+run survives.  **C is measured only at SLEW 2 and 5, and the SITL value carries
+no overshoot information at all.**  D is measured wherever C is.
+
+### 14.1 The stop is the fifth of five equally fast crossings, not a unique one
+
+For `theta = A sin(2*pi*t/T)` the speed `|theta_dot|` reaches its maximum, SLEW,
+at EVERY zero crossing: `t = 0, T/2, T, 3T/2, 2T`.  Five instants per axis.  The
+stop is the last of them, not a worse one.
+
+What is unique to `t = 0` and `t = 2T` is the DISCONTINUITY.  At the three
+interior crossings the commanded velocity is continuous and merely at its peak;
+at the start it steps 0 -> SLEW and at the stop SLEW -> 0.  The start and the
+stop are therefore the same event mirrored, and the start comes first.
+
+That matters for the question asked, because a rate whose lag exceeds the
+tracking tolerance fails at the FIRST crossing it cannot follow, which is never
+the stop.
+
+### 14.2 At 10, 20 and 30 deg/s the stopping transient is never reached
+
+Measured, SITL, bench build, fresh runs `R10`, `R20`, `R30`:
+
+| SLEW | T (s) | fault at, after roll start | which crossing | reported error |
+|---|---|---|---|---|
+| 10 | 6.283 | 6.405 s | `t ~ T`, the third | -1.02 deg for 205 ms |
+| 20 | 3.142 | 0.302 s | `t = 0`, the START | -2.19 deg for 238 ms |
+| 30 | 2.094 | 0.240 s | `t = 0`, the START | -2.52 deg for 210 ms |
+
+**The 1 deg tracking rule never meets the stopping transient at any of these
+three rates.**  At 20 and 30 it stops the run on the STARTING discontinuity
+within a third of a second; at 10 it stops it at the first full-cycle crossing.
+The interaction the question asks about is, in this simulator, unobservable at
+these rates - the run has already ended.
+
+**Quantity C is therefore UNMEASURED at 10, 20 and 30 deg/s** - not small, not
+acceptable, not bounded: unmeasured.  Every one of those runs ended on quantity
+A at the start or quantity B at an interior crossing, before the axis was ever
+asked to stop.  Nothing in this section says anything about what those rates do
+at `t = 2T`, and no later section may treat them as characterised.
+
+This is plant behaviour meeting a provisional threshold.  It is NOT an
+algorithmic defect and NOT a reason to change either one.  The SITL plant is a
+first-order velocity loop, `vel = clamp((cmd - meas) * 10, +/-PVEL)`, whose
+steady lag following a ramp at rate SLEW is `SLEW/10` deg:
+
+| SLEW | predicted lag | measured at fault | tolerance |
+|---|---|---|---|
+| 10 | 1.00 | 1.02 | 1.0 |
+| 20 | 2.00 | 2.19 | 1.0 |
+| 30 | 3.00 | 2.52 (faulted before the peak) | 1.0 |
+
+The agreement is the simulator reproducing its own model.  It says nothing
+about the drive, whose position loop runs KP 53.6 on Roll and 8.04 on the other
+two and is not a 100 ms first-order lag.  **Hardware may complete rates that
+SITL refuses, or refuse rates SITL completes.  Simulation cannot decide it.**
+
+### 14.3 At the rates that complete, the stop is measured and is not the worst moment
+
+Measured, runs `R2` (SLEW 2, PVEL 5) and `S02` (SLEW 5, PVEL 10), decoded from
+the CAN capture at the SITL full scale `PMAX = 12.5`:
+
+| SLEW | axis | peak err over the sweep | err at the stop | settle dwell completes |
+|---|---|---|---|---|
+| 2 | roll | 0.2274 | 0.2095 | +0.216 s |
+| 2 | yaw | 0.2551 | 0.1877 | +0.216 s |
+| 2 | pitch | 0.2478 | 0.1957 | +0.218 s |
+| 5 | roll | 0.5261 | 0.4618 | +0.219 s |
+| 5 | yaw | 0.8489 | 0.5037 | +0.233 s |
+| 5 | pitch | 0.5395 | 0.4842 | +0.240 s |
+
+Degrees; the settle window is 2.000 s.  In every case the peak over the sweep
+is at or ABOVE the error at the stop, so in this plant the stop is not the
+worst moment of the profile.  The dwell completes about 0.22 s after the stop,
+leaving roughly 1.78 s of the window unused - **a margin belonging to a
+simulated plant with a 100 ms time constant, not a hardware settling time.**
+
+### 14.4 Overshoot is NOT measured, and the SITL zero means nothing
+
+In all six completed axes the measurement decays monotonically to the target
+and never crosses it.  **This is a property of the simulator, not evidence
+about the drive.**  The SITL plant commands velocity proportional to position
+error with no inertia term, so it cannot overshoot - a zero here is structural,
+not an observation.
+
+The real axis has rotor inertia 0.000133 kg*m2 plus payload, a drive-side
+position and speed loop, and Damping Factor 4 (Roll) or 10 (Pitch, Yaw).  It
+can overshoot at the stop and the amount is unknown.  Evaluation 3 below is
+therefore open, and the first powered run is the first evidence about it.
+
+### 14.5 Which rule is in force at the stop
+
+`axis_under_trajectory()` is true for `MOVING` AND `SETTLING`, so across the
+stop the axis stays under the moving rules: tracking error at 1.0 deg with a
+200 ms dwell, plus envelope and freshness.  The dwell-free 0.5 deg hold rule
+takes over only once the settle window ends and the verdict has been taken.
+
+This is not incidental.  Measured above, the error at the stop reaches
+0.50 deg at SLEW 5 - at the hold rule's threshold, with no dwell to absorb it.
+Were the hold rule in force at the stop it would fault an axis for being where
+the trajectory had just told it to be.
+
+A consequence to carry into the hardware run: the stop transient is judged
+against 1.0 deg, but SETTLING requires the axis within **0.5 deg** of zero
+continuously for 200 ms before the next axis starts.  An axis whose stop
+transient sits between 0.5 and 1.0 deg for the whole window does not fault -
+it fails to settle, and the sequence stops and says so.
+
+### 14.6 Failing to settle is not a new fault
+
+Confirmed by source and by run `S04`: `Phase::FAILED` is terminal and commands
+exactly what `DONE` commands - every axis at its approved stationary target.
+It stops sequence progression and reports; it raises no fault of its own.  Any
+fault that follows comes from the existing supervision, unchanged.  The 2 s
+window is provisional and is not a hardware-validated settling requirement.
+
+### 14.7 What the operator can and cannot measure from the logs
+
+**`GHLD.MxD` is useless for the transient and will look alarming.**  Measured
+over run `R2`: max `MxD` 9.9996 deg on all three axes.  That is the commanded
+amplitude, not an error - `MxD` is displacement from the hold reference frozen
+at HOLD entry, and the profile deliberately moves 10 deg from it.  **A 10 deg
+`MxD` during a bench sweep is the profile working.**
+
+Tracking error is `GIMB.Pos - GIMB.Cmd`, logged at 50 Hz.  Measured over `R2`:
+max 0.2643 (Roll), 0.3347 (Pitch), 0.2770 (Yaw) deg, 9266 MOVING samples per
+axis at a median interval of 20.0 ms.  In SITL that resolves a 100 ms transient
+to about five samples per time constant.  **If the hardware transient is
+faster, 50 Hz may undersample its peak, and no existing record captures
+tracking error at the 100 Hz feedback rate.**  Nothing is proposed here: the
+first run will show whether the sampling is adequate.
+
+### 14.8 The five evaluations, kept separate
+
+| | Evaluation | Status |
+|---|---|---|
+| 1 | Sinusoidal tracking performance | SITL only, plant-dependent; hardware unmeasured |
+| 2 | Stopping transient after the final zero crossing | measured at SLEW 2 and 5; **not reachable at 10, 20, 30 in SITL** |
+| 3 | Overshoot after commanding stationary zero | **NOT MEASURED** - the simulator cannot produce it |
+| 4 | Actual settling time | 0.216-0.240 s in SITL; hardware unknown |
+| 5 | Final stationary stability | the existing hold rule, after the window |
+
+None of this changes the trajectory, a threshold, a parameter or the movement
+gate.
+
+### 14.9 SITL and the hardware use different PMAX, deliberately noted
+
+The SITL runs used `PMAX = 12.5` on BOTH sides - the firmware default, which
+`Tools/pnu/sitl_can/fake_gimbal.py` also defaults to - so the FC and the fake
+drive agree and the runs are internally consistent.  The hardware configuration
+uses `PMAX = 1.2`, confirmed on all three drives by the 2026-12-16 readback and
+set as `CAN_D1_PNU_PMAX` on the FC.
+
+Commands are unaffected either way: Pos-Vel carries two float32 fields and no
+`PMAX` scaling, as section 12.4 records.  What differs is FEEDBACK
+QUANTISATION, since the 16-bit position field spans `+/-PMAX`:
+
+| | PMAX | one LSB |
+|---|---|---|
+| SITL runs | 12.5 rad | 0.0219 deg |
+| Hardware | 1.2 rad | 0.0021 deg |
+
+**The SITL position feedback is about 10x coarser than the hardware's.**  Two
+consequences worth carrying, neither requiring the matrix to be rerun:
+
+- The oscillation deadband is 0.05 deg, only about 2.3 SITL LSBs but about 24
+  hardware LSBs.  SITL is the HARSHER quantisation environment for that
+  detector, so its quiet result there is not a weaker finding than hardware
+  would give.
+- Small measured displacements resolve ten times more finely on hardware.  A
+  settling or tracking figure reported from SITL is quantised at 0.022 deg and
+  should not be quoted to more precision than that.
+
+No SITL case is invalidated by the difference and none is being repeated for it.
+
+### 14.10 Settling requires CONTINUOUS observed stillness
+
+Operator decision, 2026-12-16, implemented: the settling dwell now CLEARS when
+feedback continuity is lost under the existing 50 ms freshness criterion,
+rather than pausing and retaining what it had accumulated.  A claim of
+continuous settling cannot be assembled from fragments separated by intervals
+in which the axis was not observed.
+
+This differs deliberately from the tracking-error dwell, which still pauses.
+The two ask opposite questions: tracking error asks whether a FAULT has been
+proven, and must not convict an axis over an interval nobody watched; settling
+asks whether STABILITY has been proven, and an unobserved gap is not evidence
+of stillness.
+
+**The two failures are now reported separately, because they are not the same
+finding:**
+
+| Condition | Message | Fault? |
+|---|---|---|
+| Measured off target at the end of the window | `... NOT settled at zero` / `SEQUENCE STOPPED, <axis> settling failed` | the existing stationary supervision faults it |
+| Feedback too broken to judge | `... settling NOT VERIFIED, feedback broken` / `SEQUENCE STOPPED, <axis> settling unverified` | **no** - nothing was measured, so nothing is convicted |
+
+Both stop the sequence.  Neither starts the next axis.  Verified in SITL runs
+`N3` (0.75 deg offset injected into Roll's settle window) and `N4` (feedback
+degraded to 18 Hz against the 50 ms bound): `N3` reported `settling failed` and
+then faulted on the existing hold rule; `N4` reported `settling unverified` and
+raised **no fault at all**; both emitted zero non-zero `p_des` on Yaw and Pitch
+for the entire run.
+
+**A prediction, recorded before the hardware run:** P4 measured a worst Yaw gap
+of 110 ms against this 50 ms bound, and 180 of 362 Yaw windows had a gap over
+40 ms.  **Yaw may therefore report `settling unverified` on hardware while
+sitting mechanically still.**  That is the honest outcome - the link was too
+broken to judge the axis - and it is exactly why the two reasons are reported
+apart.  If it happens, the finding is about the link, not the mechanism, and
+the response is to fix the link, not to loosen the criterion.
+
+The tolerance (0.5 deg), dwell (200 ms), freshness bound (50 ms) and window
+(2000 ms) are all pre-existing constants.  No parameter was added.
