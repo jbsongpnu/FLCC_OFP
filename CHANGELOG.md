@@ -4,6 +4,56 @@ Version history and verification record for the PNU-KAL FLCC OFP development bra
 newest first. The active status and plan are in `README.md`; the issue register is in
 `ISSUES.md`.
 
+## AP_PNUGimbal, 2026-12-16 - the C2-B bench sequence requires VERIFIED continuous settling
+
+Before this, the bench profile advanced from one axis to the next when `SETTLE_MS` elapsed,
+full stop. `_bench_settled` existed but only chose a word in a status message - a Roll that
+ended its sweep parked off target still started Yaw moving. It was caught one tick later by
+the stationary rule only because that rule and the settle tolerance happen to share the
+0.5 deg constant: an accident of two equal numbers, not an interlock.
+
+The slot now advances only on a verdict taken from current feedback. `settle_judge()` is the
+dual of `track_error_fault()` and reuses its `TrackState`: the axis must be within
+`C2B_HOLD_TOL_DEG` (0.5) of its approved stationary target CONTINUOUSLY for
+`C2B_TRACK_DWELL_MS` (200), over DISTINCT samples no older than `C2B_FB_MAX_AGE_MS` (50).
+No new constant, no new parameter. Because the accumulator clears on any out-of-tolerance
+sample, a non-zero accumulator is always an unbroken run ending at the latest sample, so
+testing it at the end of the window asks the right question with no latch.
+
+**Stale feedback CLEARS the accumulator** - operator decision, and the opposite of what the
+tracking dwell does. The two ask opposite questions: tracking error asks whether a fault has
+been PROVEN and must not convict an axis over an interval nobody watched, so it pauses;
+settling asks whether stability has been proven, and an unobserved gap is not evidence of
+stillness. The two failures are reported apart, because an axis measured off target and an
+axis whose link was too broken to judge are not the same finding - and only the first is a
+statement about the mechanism.
+
+On failure the profile enters a terminal `FAILED` phase that commands exactly what `DONE`
+commands: every axis at its approved stationary target, nothing moving, no restart. It adds
+a reason to stop and no new hold behaviour, and raises no fault of its own - any fault that
+follows comes from the existing supervision, unchanged.
+
+**Verified.** 139 backend tests, up from 125; the nine `PNUGimbalSettle` cases pin the dwell
+and the twenty before them the gate. SITL, bench build: `N1` normal - three axes settle,
+sequence completes in 86.1 s, unchanged; `N3` 0.75 deg injected into Roll's settle window
+(above the 0.5 settling band, below the 1.0 tracking tolerance - exactly the gap that used to
+advance silently) - `settling failed`, then the existing hold rule faulted it; `N4` feedback
+degraded to 18 Hz against the 50 ms bound - `settling unverified`, and **no fault at all**,
+which is correct because nothing was measured. In both, Yaw and Pitch carried zero non-zero
+`p_des` for the entire run and no next-axis start line was emitted.
+
+**A prediction recorded before the hardware run:** P4 measured a worst Yaw gap of 110 ms
+against this 50 ms bound, so Yaw may report `settling unverified` on hardware while sitting
+mechanically still. That is the honest outcome, and the reason the two reasons are separate.
+
+Regression: C++ 179 (backend 139, cubemars 12, pnusar 28), Python 146. A19 `S1` and `S10`
+with `GMOV = 0` unchanged - zero `C2B` lines, 3 `SET_ZERO`, the C2-A abort message identical.
+CubeOrangePlus production **1 757 680 / 208 392, byte-identical** - the change lives inside
+`PNU_GIMBAL_BENCH_MOVE`. Bench-on-hardware 1 759 516. The movement gate is untouched and
+still folds to a compile-time false on every non-SITL board. `PNU_OFP V5.1.31` unchanged.
+
+---
+
 ## AP_PNUGimbal, 2026-12-16 - GTMP records the drive temperatures the driver was discarding
 
 `decode_feedback()` has always read `Data[6]` and `Data[7]` into `driver_temp_c` and

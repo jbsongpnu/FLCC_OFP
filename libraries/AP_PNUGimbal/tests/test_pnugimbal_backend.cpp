@@ -105,6 +105,8 @@ public:
     // thresholds rather than inherit the provisional constants - which is the point of
     // taking them as arguments.
     using AP_PNUGimbal_Backend::track_error_fault;
+    using AP_PNUGimbal_Backend::settle_judge;
+    using AP_PNUGimbal_Backend::Settle;
     using AP_PNUGimbal_Backend::move_judge;
     using AP_PNUGimbal_Backend::fb_fresh_enough;
     using AP_PNUGimbal_Backend::envelope_ok;
@@ -1323,7 +1325,7 @@ Trace run_profile(float slew_degs, float env_deg, uint32_t step_ms = 10,
     float prev[AP_PNUGIMBAL_NUM_AXES] = {};
     for (uint32_t t = 0; t < limit_ms; t += step_ms) {
         float cmd[AP_PNUGIMBAL_NUM_AXES];
-        const Bench::Phase p = b.update(t, cmd);
+        const Bench::Phase p = b.update(t, cmd, true);
         uint8_t nonzero = 0;
         for (uint8_t a = 0; a < AP_PNUGIMBAL_NUM_AXES; a++) {
             tr.last[a] = cmd[a];
@@ -1384,7 +1386,7 @@ TEST(PNUGimbalBench, B2_PeakCommandRateMatchesSlewAtEveryRequestedValue)
         float worst = 0.0f;
         for (uint32_t t = step; t < (uint32_t)(2.5f * b.period() * 1000.0f); t += step) {
             float cmd[AP_PNUGIMBAL_NUM_AXES];
-            if (b.update(t, cmd) != Bench::Phase::MOVING) { break; }
+            if (b.update(t, cmd, true) != Bench::Phase::MOVING) { break; }
             const float rate = fabsf(cmd[AP_PNUGIMBAL_AXIS_ROLL] - prev) /
                                ((float)step * 1.0e-3f);
             if (rate > worst) { worst = rate; }
@@ -1442,7 +1444,7 @@ TEST(PNUGimbalBench, B6_InactiveAxesAreHeldAtExactlyZeroThroughout)
     ASSERT_TRUE(b.start(0, 10.0f, 12.0f, why));
     for (uint32_t t = 0; t < 60000; t += 10) {
         float cmd[AP_PNUGIMBAL_NUM_AXES];
-        const Bench::Phase p = b.update(t, cmd);
+        const Bench::Phase p = b.update(t, cmd, true);
         const uint8_t active = b.active_axis();
         for (uint8_t a = 0; a < AP_PNUGIMBAL_NUM_AXES; a++) {
             if ((a != active) || (p != Bench::Phase::MOVING)) {
@@ -1468,8 +1470,8 @@ TEST(PNUGimbalBench, B7_SchedulerJitterDoesNotDistortTheWaveform)
         seed = seed * 1103515245u + 12345u;
         t += 2 + (seed >> 24) % 40;         // 2 to 41 ms, wildly uneven
         float a[AP_PNUGIMBAL_NUM_AXES], b[AP_PNUGIMBAL_NUM_AXES];
-        even.update(t, a);
-        jittery.update(t, b);
+        even.update(t, a, true);
+        jittery.update(t, b, true);
         for (uint8_t ax = 0; ax < AP_PNUGIMBAL_NUM_AXES; ax++) {
             ASSERT_FLOAT_EQ(a[ax], b[ax]);
         }
@@ -1501,14 +1503,14 @@ TEST(PNUGimbalBench, B9_CompletionIsFinalAndNothingRestartsIt)
     uint32_t t = 0;
     for (; t < 200000; t += 10) {
         float cmd[AP_PNUGIMBAL_NUM_AXES];
-        if (b.update(t, cmd) == Bench::Phase::DONE) { break; }
+        if (b.update(t, cmd, true) == Bench::Phase::DONE) { break; }
     }
     ASSERT_EQ(Bench::Phase::DONE, b.phase());
 
     // a long time later, still done and still commanding exactly zero
     for (uint32_t u = t; u < t + 600000; u += 1000) {
         float cmd[AP_PNUGIMBAL_NUM_AXES];
-        ASSERT_EQ(Bench::Phase::DONE, b.update(u, cmd));
+        ASSERT_EQ(Bench::Phase::DONE, b.update(u, cmd, true));
         for (uint8_t a = 0; a < AP_PNUGIMBAL_NUM_AXES; a++) {
             ASSERT_FLOAT_EQ(0.0f, cmd[a]);
         }
@@ -1518,13 +1520,268 @@ TEST(PNUGimbalBench, B9_CompletionIsFinalAndNothingRestartsIt)
     EXPECT_STREQ("already run this session", why);
 }
 
+// ---------------------------------------------------------------------------
+// settle_dwell_ok() - the verdict the gate reads.  Continuous, fresh, distinct samples.
+// ---------------------------------------------------------------------------
+
+using TS = TestBackend::TrackState;
+using Settle = TestBackend::Settle;
+
+static const float  SETTLE_TOL  = radians(AP_PNUGIMBAL_C2B_HOLD_TOL_DEG);
+static const uint32_t SETTLE_DW = AP_PNUGIMBAL_C2B_TRACK_DWELL_MS;
+static const uint32_t SETTLE_WIN = 2000U;      // AP_PNUGimbal_BenchProfile::SETTLE_MS
+
+// in the band, fresh, distinct samples: settled once the dwell has elapsed and not before
+TEST(PNUGimbalSettle, S1_ContinuousInBandSettlesAfterTheDwell)
+{
+    TS st;
+    uint32_t cnt = 0;
+    Settle v = Settle::WAITING;
+    for (uint32_t t = 1000; t <= 1000 + SETTLE_DW + 50; t += 10) {
+        v = TestBackend::settle_judge(0.0f, 0.0f, true, ++cnt, SETTLE_TOL, SETTLE_DW, t, st);
+        if (t < 1000 + SETTLE_DW) {
+            EXPECT_EQ(Settle::WAITING, v) << "settled early at t=" << t;
+        }
+    }
+    EXPECT_EQ(Settle::SETTLED, v);
+}
+
+// (c) A TRANSIENT CROSSING IS NOT SETTLING.  A sine returning to zero passes through its
+// target at speed, so a momentary in-band reading is what an UNSETTLED axis looks like.
+TEST(PNUGimbalSettle, S2_ATransientCrossingNeverSettles)
+{
+    TS st;
+    uint32_t cnt = 0;
+    const float out = radians(2.0f);     // well outside the band
+    for (uint32_t t = 1000; t < 5000; t += 10) {
+        // 50 ms inside the band, then 50 ms outside, repeatedly - never a continuous run
+        const bool inside = (((t - 1000) / 50) % 2) == 0;
+        const Settle v = TestBackend::settle_judge(inside ? 0.0f : out, 0.0f, true, ++cnt,
+                                                   SETTLE_TOL, SETTLE_DW, t, st);
+        ASSERT_NE(Settle::SETTLED, v) << "an interrupted run settled at t=" << t;
+    }
+}
+
+// and one single in-band sample among violations certainly does not
+TEST(PNUGimbalSettle, S3_OneInBandSampleDoesNotSettle)
+{
+    TS st;
+    uint32_t cnt = 0;
+    const float out = radians(2.0f);
+    for (uint32_t t = 1000; t < 3000; t += 10) {
+        const bool inside = (t == 2000);
+        EXPECT_NE(Settle::SETTLED,
+                  TestBackend::settle_judge(inside ? 0.0f : out, 0.0f, true, ++cnt,
+                                            SETTLE_TOL, SETTLE_DW, t, st));
+    }
+}
+
+// (d) A FEEDBACK BREAK CLEARS THE DWELL.  Continuous settling cannot be assembled from
+// fragments separated by intervals in which the axis was not observed, so an almost
+// complete run that is interrupted must start again - it does not resume.
+TEST(PNUGimbalSettle, S4_AStaleGapClearsTheDwellRatherThanPausingIt)
+{
+    TS st;
+    uint32_t cnt = 0;
+    // run the dwell to one sample short of complete
+    for (uint32_t t = 1000; t < 1000 + SETTLE_DW; t += 10) {
+        ASSERT_EQ(Settle::WAITING,
+                  TestBackend::settle_judge(0.0f, 0.0f, true, ++cnt, SETTLE_TOL,
+                                            SETTLE_DW, t, st));
+    }
+    ASSERT_GT(st.accum_ms, 0U);
+    // ONE stale sample is enough to discard it
+    EXPECT_EQ(Settle::NOT_FRESH,
+              TestBackend::settle_judge(0.0f, 0.0f, false, cnt, SETTLE_TOL, SETTLE_DW,
+                                        1200, st));
+    EXPECT_EQ(0U, st.accum_ms) << "the interrupted run survived the gap";
+    // and the axis must now earn a FULL dwell again, perfectly in the band throughout
+    for (uint32_t t = 1210; t < 1210 + SETTLE_DW; t += 10) {
+        EXPECT_EQ(Settle::WAITING,
+                  TestBackend::settle_judge(0.0f, 0.0f, true, ++cnt, SETTLE_TOL,
+                                            SETTLE_DW, t, st))
+            << "the dwell resumed instead of restarting, at t=" << t;
+    }
+    EXPECT_EQ(Settle::SETTLED,
+              TestBackend::settle_judge(0.0f, 0.0f, true, ++cnt, SETTLE_TOL, SETTLE_DW,
+                                        1210 + SETTLE_DW, st));
+}
+
+// a gap no shorter than the window itself can never settle, however still the axis is
+TEST(PNUGimbalSettle, S5_SustainedStalenessNeverSettles)
+{
+    TS st;
+    uint32_t cnt = 0;
+    for (uint32_t t = 1000; t < 1000 + SETTLE_WIN; t += 10) {
+        ASSERT_EQ(Settle::NOT_FRESH,
+                  TestBackend::settle_judge(0.0f, 0.0f, false, cnt, SETTLE_TOL,
+                                            SETTLE_DW, t, st));
+    }
+    EXPECT_EQ(0U, st.accum_ms);
+}
+
+// the two failures are DISTINCT: off target is a measurement, stale is the lack of one
+TEST(PNUGimbalSettle, S6_TheTwoFailuresAreReportedSeparately)
+{
+    TS st;
+    EXPECT_EQ(Settle::OUT_OF_BAND,
+              TestBackend::settle_judge(radians(2.0f), 0.0f, true, 1, SETTLE_TOL,
+                                        SETTLE_DW, 1000, st));
+    EXPECT_EQ(Settle::NOT_FRESH,
+              TestBackend::settle_judge(radians(2.0f), 0.0f, false, 2, SETTLE_TOL,
+                                        SETTLE_DW, 1010, st));
+    // a stale sample is NOT_FRESH whatever the measurement says - it has not been judged
+    EXPECT_EQ(Settle::NOT_FRESH,
+              TestBackend::settle_judge(0.0f, 0.0f, false, 3, SETTLE_TOL, SETTLE_DW,
+                                        1020, st));
+}
+
+// a single measurement re-read on many ticks cannot complete the dwell by itself
+TEST(PNUGimbalSettle, S7_OneSampleReadRepeatedlyDoesNotSettle)
+{
+    TS st;
+    for (uint32_t t = 1000; t < 3000; t += 10) {
+        EXPECT_NE(Settle::SETTLED,
+                  TestBackend::settle_judge(0.0f, 0.0f, true, 7U, SETTLE_TOL, SETTLE_DW,
+                                            t, st))
+            << "one sample settled at t=" << t;
+    }
+}
+
+// a non-finite measurement is not evidence of settling, and clears what came before
+TEST(PNUGimbalSettle, S8_NonFiniteClearsTheDwell)
+{
+    TS st;
+    uint32_t cnt = 0;
+    for (uint32_t t = 1000; t < 1000 + SETTLE_DW; t += 10) {
+        TestBackend::settle_judge(0.0f, 0.0f, true, ++cnt, SETTLE_TOL, SETTLE_DW, t, st);
+    }
+    EXPECT_EQ(Settle::NOT_FRESH,
+              TestBackend::settle_judge(nanf(""), 0.0f, true, ++cnt, SETTLE_TOL,
+                                        SETTLE_DW, 1300, st));
+    EXPECT_EQ(0U, st.accum_ms);
+}
+
+// the band is the existing stationary tolerance, and it is a BAND - just outside fails
+TEST(PNUGimbalSettle, S9_JustOutsideTheToleranceDoesNotSettle)
+{
+    TS st;
+    uint32_t cnt = 0;
+    const float just_out = radians(AP_PNUGIMBAL_C2B_HOLD_TOL_DEG + 0.01f);
+    for (uint32_t t = 1000; t < 3000; t += 10) {
+        EXPECT_EQ(Settle::OUT_OF_BAND,
+                  TestBackend::settle_judge(just_out, 0.0f, true, ++cnt, SETTLE_TOL,
+                                            SETTLE_DW, t, st));
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// The settling gate.  Before this, the slot advanced on SETTLE_MS alone and the settling
+// result only changed the wording of a message, so a NOT-settled axis started the next
+// one anyway.  B20-B24 pin the gate; S1-S5 pin the dwell that produces the verdict.
+// ---------------------------------------------------------------------------
+
+// (a) normal settling advances, and the sequence still completes unchanged
+TEST(PNUGimbalBench, B20_SettledAdvancesAndCompletesAsBefore)
+{
+    Bench b;
+    const char *why = nullptr;
+    ASSERT_TRUE(b.start(0, 30.0f, 12.0f, why));
+    uint32_t t = 0;
+    uint8_t starts = 0;
+    Bench::Phase prev = Bench::Phase::IDLE;
+    for (; t < 200000; t += 10) {
+        float cmd[AP_PNUGIMBAL_NUM_AXES];
+        const Bench::Phase p = b.update(t, cmd, true);
+        if ((p == Bench::Phase::MOVING) && (prev != Bench::Phase::MOVING)) { starts++; }
+        prev = p;
+        if (p == Bench::Phase::DONE) { break; }
+    }
+    EXPECT_EQ(Bench::Phase::DONE, b.phase());
+    EXPECT_EQ(3, (int)starts) << "all three axes ran";
+}
+
+// (b) a persistent offset does not advance - the sequence stops instead
+TEST(PNUGimbalBench, B21_NotSettledStopsTheSequence)
+{
+    Bench b;
+    const char *why = nullptr;
+    ASSERT_TRUE(b.start(0, 30.0f, 12.0f, why));
+    uint32_t t = 0;
+    for (; t < 200000; t += 10) {
+        float cmd[AP_PNUGIMBAL_NUM_AXES];
+        if (b.update(t, cmd, false) == Bench::Phase::FAILED) { break; }
+    }
+    ASSERT_EQ(Bench::Phase::FAILED, b.phase());
+    EXPECT_EQ(0, (int)b.slot()) << "it stopped on the FIRST axis, roll";
+}
+
+// (e) after a settling failure NO further axis is commanded to move, ever
+TEST(PNUGimbalBench, B22_NothingMovesAfterASettlingFailure)
+{
+    Bench b;
+    const char *why = nullptr;
+    ASSERT_TRUE(b.start(0, 30.0f, 12.0f, why));
+    uint32_t t = 0;
+    for (; t < 200000; t += 10) {
+        float cmd[AP_PNUGIMBAL_NUM_AXES];
+        if (b.update(t, cmd, false) == Bench::Phase::FAILED) { break; }
+    }
+    ASSERT_EQ(Bench::Phase::FAILED, b.phase());
+
+    // a long time afterwards: still FAILED, still exactly zero on every axis, and
+    // axis_under_trajectory() false so supervision treats them all as stationary
+    for (uint32_t u = t; u < t + 600000; u += 100) {
+        float cmd[AP_PNUGIMBAL_NUM_AXES];
+        ASSERT_EQ(Bench::Phase::FAILED, b.update(u, cmd, true))
+            << "a later true verdict must not revive the sequence";
+        for (uint8_t a = 0; a < AP_PNUGIMBAL_NUM_AXES; a++) {
+            ASSERT_FLOAT_EQ(0.0f, cmd[a]);
+        }
+        ASSERT_FALSE(b.axis_under_trajectory());
+    }
+}
+
+// (f) a failure is terminal: no restart and no retry, exactly as DONE
+TEST(PNUGimbalBench, B23_ASettlingFailureIsNotRetried)
+{
+    Bench b;
+    const char *why = nullptr;
+    ASSERT_TRUE(b.start(0, 30.0f, 12.0f, why));
+    for (uint32_t t = 0; t < 200000; t += 10) {
+        float cmd[AP_PNUGIMBAL_NUM_AXES];
+        if (b.update(t, cmd, false) == Bench::Phase::FAILED) { break; }
+    }
+    ASSERT_EQ(Bench::Phase::FAILED, b.phase());
+    EXPECT_FALSE(b.start(300000, 30.0f, 12.0f, why)) << "no automatic retry";
+    EXPECT_STREQ("already run this session", why);
+}
+
+// the verdict is read ONLY at the end of the settle window: a false reading during the
+// sweep must not stop an axis that is still legitimately moving
+TEST(PNUGimbalBench, B24_TheVerdictIsIgnoredWhileMoving)
+{
+    Bench b;
+    const char *why = nullptr;
+    ASSERT_TRUE(b.start(0, 30.0f, 12.0f, why));
+    // the whole of roll's first profile, with the verdict false throughout
+    const float period = Bench::period_s(30.0f);
+    const uint32_t moving_ms = (uint32_t)(period * 2.0f * 1000.0f) - 50;
+    for (uint32_t t = 0; t < moving_ms; t += 10) {
+        float cmd[AP_PNUGIMBAL_NUM_AXES];
+        ASSERT_EQ(Bench::Phase::MOVING, b.update(t, cmd, false))
+            << "still MOVING at t=" << t;
+    }
+}
+
 TEST(PNUGimbalBench, B10_AnInterruptedSequenceIsNotRetried)
 {
     Bench b;
     const char *why = nullptr;
     ASSERT_TRUE(b.start(0, 5.0f, 12.0f, why));
     float cmd[AP_PNUGIMBAL_NUM_AXES];
-    b.update(3000, cmd);
+    b.update(3000, cmd, true);
     ASSERT_EQ(Bench::Phase::MOVING, b.phase());
     // the session is torn down mid-profile, as a fault would do
     EXPECT_FALSE(b.start(4000, 5.0f, 12.0f, why)) << "no automatic retry";
@@ -1561,7 +1818,7 @@ TEST(PNUGimbalBench, B12_RefusedStaysRefusedAndCommandsNothing)
     b.refuse();
     for (uint32_t t = 0; t < 60000; t += 100) {
         float cmd[AP_PNUGIMBAL_NUM_AXES];
-        ASSERT_EQ(Bench::Phase::REFUSED, b.update(t, cmd));
+        ASSERT_EQ(Bench::Phase::REFUSED, b.update(t, cmd, true));
         for (uint8_t a = 0; a < AP_PNUGIMBAL_NUM_AXES; a++) {
             ASSERT_FLOAT_EQ(0.0f, cmd[a]);
         }

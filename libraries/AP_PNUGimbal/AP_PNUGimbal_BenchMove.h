@@ -99,6 +99,12 @@ public:
         SETTLING = 2,   // the active axis is commanded to zero and being watched
         DONE     = 3,   // all three complete; everything commanded to zero
         REFUSED  = 4,   // the configuration could not run the profile
+        // TERMINAL, AND COMMANDED EXACTLY LIKE DONE: every axis at its approved stationary
+        // target, nothing moving, no restart.  It is the end state the sequence already
+        // had, reached by a failed settling check rather than by completion, so it adds a
+        // new reason to stop and no new hold behaviour.  Whether the stop is ALSO a fault
+        // is left to the existing stationary supervision, which is unchanged.
+        FAILED   = 5,   // an axis did not settle; the sequence stopped
     };
 
     // Roll, then Yaw, then Pitch.  One axis moves at a time; the other two are held at
@@ -159,7 +165,10 @@ public:
 
     // Fills target_deg with the commanded offset from the session-local zero for every
     // axis - exactly zero for all but the active one - and returns the phase.
-    Phase update(uint32_t now_ms, float target_deg[AP_PNUGIMBAL_NUM_AXES])
+    // @settled is the caller's settling verdict for the axis now in its settle window -
+    // see AP_PNUGimbal_Backend::settle_dwell_ok().  It is read ONLY at the end of that
+    // window, and ignored in every other phase.
+    Phase update(uint32_t now_ms, float target_deg[AP_PNUGIMBAL_NUM_AXES], bool settled)
     {
         for (uint8_t axis = 0; axis < AP_PNUGIMBAL_NUM_AXES; axis++) {
             target_deg[axis] = 0.0f;
@@ -183,6 +192,18 @@ public:
         }
         case Phase::SETTLING:
             if ((now_ms - _phase_ms) >= SETTLE_MS) {
+                // THE VERDICT GATES THE ADVANCE.  Before this the slot advanced on the
+                // timer alone and the settling result changed only the wording of a
+                // statustext, so a failed check started the next axis anyway.  It was
+                // caught one tick later by the stationary rule - but only because both
+                // happen to use the same tolerance, which is an accident of two equal
+                // constants and not an interlock.  An independent single-axis response
+                // test must not begin with a previous axis parked away from its target.
+                if (!settled) {
+                    _phase = Phase::FAILED;
+                    _phase_ms = now_ms;
+                    break;
+                }
                 _slot++;
                 if (_slot >= AP_PNUGIMBAL_NUM_AXES) {
                     _phase = Phase::DONE;
@@ -195,6 +216,7 @@ public:
         case Phase::IDLE:
         case Phase::DONE:
         case Phase::REFUSED:
+        case Phase::FAILED:
             break;
         }
         return _phase;

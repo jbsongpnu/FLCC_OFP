@@ -698,6 +698,46 @@ protected:
                                   uint32_t fb_cnt, float tol_rad, uint32_t dwell_ms,
                                   uint32_t now_ms, TrackState &st);
 
+    // 2A-dual.  HAS THE AXIS SETTLED?  The same machinery as track_error_fault() with the
+    // predicate inverted: the axis must be within tol_rad of its approved stationary
+    // target CONTINUOUSLY for dwell_ms, measured over distinct fresh samples.
+    //
+    // WHY A DWELL AND NOT A TOUCH.  Asking only "is it inside the band now", or "was it
+    // ever inside during the window", passes an axis that crosses zero on its way
+    // somewhere else.  A sine ending at zero crosses its target at speed, so a momentary
+    // reading inside the band is exactly what an axis that has NOT settled looks like.
+    //
+    // THE ACCUMULATOR CLEARS ON ANY OUT-OF-TOLERANCE SAMPLE, so a non-zero accumulator is
+    // always an UNBROKEN run ending at the latest sample.  Testing it at the end of the
+    // settle window therefore asks "has it been in the band continuously for the last
+    // dwell_ms", which is the question, and no separate latch is needed or wanted.
+    //
+    // STALE CLEARS THE ACCUMULATOR, which is where this DIFFERS from 2A.  2A is asking
+    // whether a fault has been proven and must not convict an axis over an interval
+    // nobody watched, so there it pauses.  This is asking the opposite question - whether
+    // stability has been PROVEN - and a claim of continuous settling cannot be assembled
+    // from fragments separated by intervals in which the axis was unobserved.  An
+    // unobserved gap is not evidence of stillness, so the run restarts after it.
+    //
+    // THE TWO FAILURES ARE NOT THE SAME FINDING, hence the enum rather than a bool.  An
+    // axis parked off target has been measured and failed; an axis whose feedback kept
+    // breaking has NOT been measured, and saying it "did not settle" would assert
+    // something nobody observed.  Only the first is a statement about the mechanism.
+    //
+    // A PREDICTION, RECORDED BEFORE THE FACT: P4 measured Yaw gaps of 110 ms against this
+    // 50 ms freshness bound, so on hardware Yaw may well report NOT VERIFIED while sitting
+    // mechanically still.  That is the honest outcome - the link was too broken to judge
+    // the axis - and it is the reason the two reasons are reported separately.
+    enum class Settle : uint8_t {
+        WAITING     = 0,    // fresh and in the band, dwell not yet complete
+        SETTLED     = 1,    // in the band continuously for dwell_ms, all of it observed
+        OUT_OF_BAND = 2,    // MEASURED off target - a finding about the axis
+        NOT_FRESH   = 3,    // feedback discontinuity - no finding about the axis at all
+    };
+    static Settle settle_judge(float meas_rad, float target_rad, bool fb_fresh,
+                               uint32_t fb_cnt, float tol_rad, uint32_t dwell_ms,
+                               uint32_t now_ms, TrackState &st);
+
     // 2B.  Movement inconsistent with the authorised command.  Separate from 2A because a
     // large lag and a movement in the wrong direction are different failures with
     // different causes, and collapsing them loses which one happened.
@@ -1018,7 +1058,10 @@ protected:
     AP_PNUGimbal_BenchProfile _bench;       // TEMPORARY, see AP_PNUGimbal_BenchMove.h
     AP_PNUGimbal_BenchProfile::Phase _bench_said = AP_PNUGimbal_BenchProfile::Phase::IDLE;
     uint8_t  _bench_said_slot = 0;      // the slot that _bench_said belongs to
-    bool        _bench_settled = false;     // did the active axis reach zero in SETTLING
+    bool        _bench_settled = false;     // is the active axis settled AT THIS INSTANT
+    TrackState  _bench_settle_st;           // its in-tolerance dwell, see settle_judge()
+    Settle      _bench_settle_last = Settle::WAITING;   // the latest verdict in this window
+    bool        _bench_settle_broken = false;           // feedback broke the dwell in it
 #endif
     bool _probe_due[AP_PNUGIMBAL_NUM_AXES] = {};
 

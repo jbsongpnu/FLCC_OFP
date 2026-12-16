@@ -1879,6 +1879,48 @@ bool AP_PNUGimbal_Backend::track_error_fault(float cmd_rad, float meas_rad, bool
     return (st.accum_ms >= dwell_ms);
 }
 
+AP_PNUGimbal_Backend::Settle
+AP_PNUGimbal_Backend::settle_judge(float meas_rad, float target_rad, bool fb_fresh,
+                                   uint32_t fb_cnt, float tol_rad,
+                                   uint32_t dwell_ms, uint32_t now_ms,
+                                   TrackState &st)
+{
+    if (!isfinite(meas_rad) || !isfinite(target_rad)) {
+        // A broken input is not evidence of settling, and it is not a measurement of the
+        // axis either - it is reported as the discontinuity it is.
+        st.accum_ms = 0;
+        st.armed = false;
+        return Settle::NOT_FRESH;
+    }
+    if (!fb_fresh) {
+        // CLEARS, unlike 2A.  Time the axis was not watched cannot be part of a claim
+        // that it was continuously still, so the run starts again from the next sample.
+        st.accum_ms = 0;
+        st.armed = false;
+        return Settle::NOT_FRESH;
+    }
+    if (fabsf(meas_rad - target_rad) > tol_rad) {
+        st.accum_ms = 0;            // out of the band: any run that came before is over
+        st.armed = false;
+        return Settle::OUT_OF_BAND;
+    }
+    if (!st.armed) {
+        st.last_ms = now_ms;        // first fresh in-tolerance sample - no interval yet
+        st.last_cnt = fb_cnt;
+        st.armed = true;
+        return Settle::WAITING;
+    }
+    if (fb_cnt == st.last_cnt) {
+        // THE SAME MEASUREMENT READ AGAIN.  It adds no time, so one sample held by a
+        // stalled link can never complete the dwell on its own.
+        return (st.accum_ms >= dwell_ms) ? Settle::SETTLED : Settle::WAITING;
+    }
+    st.accum_ms += (now_ms - st.last_ms);
+    st.last_ms = now_ms;
+    st.last_cnt = fb_cnt;
+    return (st.accum_ms >= dwell_ms) ? Settle::SETTLED : Settle::WAITING;
+}
+
 AP_PNUGimbal_Backend::MoveVerdict
 AP_PNUGimbal_Backend::move_judge(float cmd_rad, float prev_cmd_rad,
                                  float meas_rad, float prev_meas_rad,
@@ -2072,19 +2114,46 @@ bool AP_PNUGimbal_Backend::bench_tick(uint32_t now_ms,
     // been told announces each axis exactly once, including the first.
     const uint8_t was_slot = _bench_said_slot;
     const Phase was = _bench_said;
-    const Phase now = _bench.update(now_ms, offset_deg);
 
-    // SETTLING IS WATCHED, NOT ASSUMED.  Reaching the end of the profile timer says the
-    // COMMAND returned to zero. Whether the AXIS did is a different statement, and the
-    // only evidence for it is the measurement.
-    if (now == Phase::SETTLING) {
+    // SETTLING IS WATCHED, NOT ASSUMED, AND THE VERDICT IS TAKEN BEFORE THE ADVANCE.
+    // Evaluated here, before update(), because update() reads it at the end of the settle
+    // window to decide whether the next axis may start at all.
+    //
+    // CONTINUOUS AND OBSERVED, NOT MERELY EVER.  The accumulator clears on any
+    // out-of-tolerance sample AND on any break in feedback, so a SETTLED verdict means
+    // the axis was inside the band without interruption for the dwell ending now and
+    // every millisecond of it was watched.  That rules out both the momentary reading a
+    // sine crossing its target at speed produces, and a dwell stitched together across
+    // intervals in which nothing was known about the axis.
+    if (_bench.phase() == Phase::SETTLING) {
         const uint8_t axis = _bench.active_axis();
         const AP_PNUGimbal_Feedback &fb = _axis[axis].feedback;
-        const float err_deg = degrees(fb.position_rad - c2b_stationary_target(axis));
-        if (fb.valid && (fabsf(err_deg) <= AP_PNUGIMBAL_C2B_HOLD_TOL_DEG)) {
-            _bench_settled = true;
+        const uint32_t age_ms = now_ms - fb.last_update_ms;
+        const bool fresh = fb_fresh_enough(fb.valid, status_is_enabled(fb.status), age_ms,
+                                           AP_PNUGIMBAL_C2B_FB_MAX_AGE_MS);
+        _bench_settle_last = settle_judge(fb.position_rad, c2b_stationary_target(axis),
+                                          fresh, fb.frame_cnt,
+                                          radians(AP_PNUGIMBAL_C2B_HOLD_TOL_DEG),
+                                          AP_PNUGIMBAL_C2B_TRACK_DWELL_MS, now_ms,
+                                          _bench_settle_st);
+        // REMEMBERED FOR THE WHOLE WINDOW, because the reason a dwell never completed may
+        // have happened early in it.  Only an axis that is off target AT THE END is
+        // reported as a finding about the axis.
+        if (_bench_settle_last == Settle::NOT_FRESH) {
+            _bench_settle_broken = true;
         }
+        _bench_settled = (_bench_settle_last == Settle::SETTLED);
+    } else {
+        // OUTSIDE A SETTLE WINDOW THE ACCUMULATOR IS CLEARED, so each window is judged
+        // only on its own axis's samples.  Without this the next axis would inherit the
+        // previous one's dwell, against a target that is no longer the one measured.
+        _bench_settle_st = TrackState();
+        _bench_settled = false;
+        _bench_settle_last = Settle::WAITING;
+        _bench_settle_broken = false;
     }
+
+    const Phase now = _bench.update(now_ms, offset_deg, _bench_settled);
 
     if (now == was) {
         return (now == Phase::MOVING);
@@ -2093,11 +2162,23 @@ bool AP_PNUGimbal_Backend::bench_tick(uint32_t now_ms,
     // THE SETTLE RESULT IS REPORTED BEFORE THE NEXT AXIS CLEARS IT.  Ordering these the
     // other way round reported every axis but the last as "NOT settled", because the
     // same tick that closes one settle window opens the next movement.
-    if ((was == Phase::SETTLING) && ((_bench.slot() != was_slot) || (now == Phase::DONE))) {
+    if ((was == Phase::SETTLING) &&
+        ((_bench.slot() != was_slot) || (now == Phase::DONE) || (now == Phase::FAILED))) {
         const uint8_t done_axis = AP_PNUGimbal_BenchProfile::order(was_slot);
-        GCS_SEND_TEXT(_bench_settled ? MAV_SEVERITY_INFO : MAV_SEVERITY_WARNING,
-                      "PNUGimbal: C2B bench %s profile complete, %s at zero",
-                      axis_name(done_axis), _bench_settled ? "settled" : "NOT settled");
+        const bool ok = (now != Phase::FAILED);
+        // THE TWO FAILURES READ DIFFERENTLY ON PURPOSE.  "NOT settled" is a measurement
+        // of the axis; "settling NOT VERIFIED" is the absence of one.  Reporting a
+        // feedback outage as though the mechanism had been judged would assert something
+        // nobody observed, and would send the operator looking at the wrong thing.
+        const char *verdict = ok ? "settled at zero"
+                                 : (_bench_settle_last == Settle::OUT_OF_BAND
+                                        ? "NOT settled at zero"
+                                        : (_bench_settle_broken
+                                               ? "settling NOT VERIFIED, feedback broken"
+                                               : "NOT settled at zero"));
+        GCS_SEND_TEXT(ok ? MAV_SEVERITY_INFO : MAV_SEVERITY_CRITICAL,
+                      "PNUGimbal: C2B bench %s profile complete, %s",
+                      axis_name(done_axis), verdict);
     }
 
     switch (now) {
@@ -2109,6 +2190,17 @@ bool AP_PNUGimbal_Backend::bench_tick(uint32_t now_ms,
     case Phase::SETTLING:
         // The axis just reached the end of its two cycles.  Its result is reported when
         // the settle window closes, above, because that is when there is a result.
+        break;
+    case Phase::FAILED:
+        // THE SEQUENCE STOPS HERE.  No further axis is commanded, nothing restarts, and
+        // every axis holds its approved stationary target - the same commanded state DONE
+        // produces.  Whether this is also a FAULT is the existing stationary supervision's
+        // decision, taken on its own tolerance, and nothing here pre-empts it.
+        GCS_SEND_TEXT(MAV_SEVERITY_CRITICAL,
+                      "PNUGimbal: C2B bench SEQUENCE STOPPED, %s settling %s",
+                      axis_name(AP_PNUGimbal_BenchProfile::order(was_slot)),
+                      (_bench_settle_last == Settle::OUT_OF_BAND || !_bench_settle_broken)
+                          ? "failed" : "unverified");
         break;
     case Phase::DONE:
     case Phase::REFUSED:
