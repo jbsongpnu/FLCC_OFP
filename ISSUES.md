@@ -5270,6 +5270,63 @@ aircraft.
 
 ---
 
+### A27 - the stale build artifact, diagnosed and defended against, 2026-12-16
+
+**This is a verification-integrity defect, not an inconvenience.** It has now produced a wrong
+answer three times in this campaign: a CubeOrangePlus binary that hid a real `-Werror=comment`
+failure behind three "successful" builds, a second byte-identical hardware binary, and a phantom
+Pitch-only unit-test failure that was the Yaw-only executable being run.
+
+**Root cause, upstream and already known.** `wscript:31` carries ArduPilot's own TODO: *"replace
+defines with the use of the generated ap_config.h file - this makes recompilation at least when
+defines change."* `--define` values become compiler flags whose propagation into every task
+signature is not guaranteed, so changing a profile and rebuilding **can** leave the previous
+profile's artifact in place while waf reports success. It does not always - a reconfigure often
+does rebuild all 1366 tasks - and **intermittency is what makes it dangerous**, because a procedure
+that usually works is one nobody checks.
+
+**The direction that matters.** A stale artifact produces a false FAILURE and a false PASS with
+equal ease. The false pass is the worse one and was demonstrated: a Yaw-only executable planted
+where Pitch-only was expected reported **`PASSED 145 tests`**. It agreed with itself because the
+macros are compiled INTO it, so `B25` and `B28` assert against the stale macros and find them
+consistent. **No unit test can detect its own staleness.**
+
+**The defence: verify the artifact, do not trust the build.** `Tools/pnu/bench_build.sh`
+deletes the artifact, builds, and then proves from the artifact itself what it contains before
+anything is run or flashed.
+
+- **A firmware** is identified by its strings: exactly one profile label present, no foreign label,
+  and the authorisation string present or absent as the board and macros require.
+- **A test executable cannot be**, because it contains every profile label as a literal - `B25`
+  compares against all four. So `B30` makes the executable **print what it was compiled as**, and
+  the script compares that against what was externally requested. That is the only check in the
+  set that can catch staleness, because it is the only one whose expectation does not come from
+  inside the binary.
+
+Verified by negative control: the planted executable was **rejected**, and its own 145-test pass
+was shown to be worthless as evidence.
+
+**For hardware, `./waf distclean` before every configuration change**, and never archive a binary
+built from a modified tree - the firmware stamps `HEAD`, not the working tree, which is defect
+`A18.8`.
+
+**A27.1 A flaky timing test, found by the sweep and NOT a regression.**
+`PNUGimbalC2A.AWindowBoundaryCannotManufactureAGap` passed 12 of 12 runs idle and 11 of 12 under
+CPU load. It uses `burn_us()`, a wall-clock busy-wait, and asserts an **upper** bound of 2500 us
+after burning 1000 us; a scheduler stall breaks it. **Pre-existing, unrelated to the bench
+profiles, and not fixed here** - recorded so a future failure is recognised rather than
+investigated from scratch.
+
+**A27.2 A checker that could not see what it was checking.**
+`check_c2b_no_movement.py` counted universals by a `p_des=nan` pattern, but the capture renders
+them as their own `UNI id=... cmd=0x..` lines, so it reported **0 universals, expected 9** and
+FAILED a run whose substantive assertion had passed. **A checker that fails for a reason that is
+about the capture format rather than the firmware trains people to ignore it.** It now accepts both
+forms; the GMOV = 0 regression then reported exactly 9 - CLEAR, ENABLE and SET_ZERO per axis - and
+PASSED.
+
+---
+
 ### A26 - Roll powered dynamic response, nine runs, 2026-12-16. PASSED
 
 **PROVENANCE: hardware logs externally analysed; extracted results supplied by the operator. The

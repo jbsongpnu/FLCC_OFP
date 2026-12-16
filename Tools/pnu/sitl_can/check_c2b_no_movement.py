@@ -11,6 +11,11 @@ import sys
 
 CMD_IDS = ('0x101', '0x102', '0x103')      # Pos-Vel to motor ids 1, 2, 3
 POSVEL = re.compile(r'CMD id=(0x\S+) p_des=(\S+) v_des=(\S+)')
+# A universal - CLEAR, ENABLE or SET_ZERO - is eight bytes of 0xFF and a command byte.
+# Some captures render it as its own UNI line and some as a Pos-Vel whose p_des unpacks
+# as nan; both are counted, because a checker that silently sees zero universals reports
+# a FAIL that is about the capture format rather than about the firmware.
+UNIVERSAL = re.compile(r'UNI id=(0x\S+) cmd=')
 
 
 def main(path):
@@ -19,6 +24,10 @@ def main(path):
     nonzero = []
     speeds = set()
     for line in open(path):
+        u = UNIVERSAL.search(line)
+        if u and u.group(1) in CMD_IDS:
+            universal += 1
+            continue
         m = POSVEL.search(line)
         if not m or m.group(1) not in CMD_IDS:
             continue

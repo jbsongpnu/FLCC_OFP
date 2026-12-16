@@ -4,6 +4,67 @@ Version history and verification record for the PNU-KAL FLCC OFP development bra
 newest first. The active status and plan are in `README.md`; the issue register is in
 `ISSUES.md`.
 
+## AP_PNUGimbal, 2026-12-16 - Yaw-only and Pitch-only bench profiles; the facility is now RETAINED
+
+Roll powered dynamic response is COMPLETE and PASSED - nine runs, operator-supplied and
+externally analysed, recorded as A26. Every run completed its cycle and produced no fault.
+The equivalent lag is flat at about 34.4 ms across a 15x range of rate while RMS error
+scales with SLEW, giving RMS ~= SLEW * 0.0345 / sqrt(2) - an empirical description of the
+tested response, not an identified physical model. The real drive substantially outperformed
+the first-order SITL plant, which faults at 10, 20 and 30 deg/s where the hardware did not;
+the fake gimbal is deliberately NOT retuned to match.
+
+Two operator-observed findings are recorded without being overstated. Structural flexibility
+excites cross-axis response at higher rates, which matters because the encoder is blind to
+it: motor feedback measures motion relative to the motor's own reference structure, so when
+that structure deforms the encoder reads zero while the payload has moved. And a Pitch torque
+ramp to -0.2711 N.m with feedback frozen at +0.024131 deg for 22.24 s while the frame count
+advanced, which did not recur on the repeat - intermittent, not erased.
+
+Yaw-only and Pitch-only single-axis profiles are added for per-axis gain tuning, selected by
+PNU_GIMBAL_BENCH_YAW_ONLY and PNU_GIMBAL_BENCH_PITCH_ONLY. They share one trajectory
+generator and one sequencer with the existing profiles - the selector changes what order(0)
+returns, and the moving mask, the settling verdict and the start message all follow because
+all three already read active_axis(). No duplicated trajectory code exists. The three
+selectors default to 0 and are mutually exclusive: asking for two stops the build, verified
+for all four combinations. With none set the three-axis profile is unchanged.
+
+The bench movement facility changes status from a temporary campaign fixture scheduled for
+deletion to a maintained, compile-time-gated engineering facility, following the SAR
+BenchDebug precedent. Rebuilding a deleted fixture from a changelog entry is how a tuning
+campaign loses its baseline. Tools/pnu/test_procedures/C2B_bench_builds.md documents the six
+supported configurations, and Tools/pnu/motor_config/gain_tuning_record.md is the per-trial
+record - kept separate from the FC parameter record because no drive-side gain is transmitted
+over CAN or echoed in any log, so a trial whose gains were never written down is
+unrepeatable.
+
+The roll only, PRELIMINARY label is deliberately not retitled now that Roll is complete: that
+exact string is in the hardware-tested firmware of 2026-12-16 and rebuilding that build must
+still reproduce that binary.
+
+Production is unchanged and verified: 1 757 680 bytes, identical to before, with every bench
+string absent. Unit tests 144 in each of the six configurations; C++ 184 and Python 146 for
+330 total. Yaw-only, Pitch-only and the All-Axes default were each run in SITL and behaved as
+specified, with both inactive axes commanded exactly zero on every frame.
+
+The recurring stale-artifact problem is diagnosed and defended against as A27. Root cause is
+upstream and already known - wscript:31 carries ArduPilot's own TODO that --define changes do
+not reliably force recompilation - so Tools/pnu/bench_build.sh now deletes the artifact,
+builds, and proves from the artifact itself which profile it contains before anything is run
+or flashed. A firmware is identified by its strings; a test executable cannot be, because it
+contains every profile label as a literal, so B30 makes it print what it was compiled as. That
+is the only check whose expectation does not come from inside the binary, and so the only one
+that can catch staleness: a planted Yaw-only executable reports PASSED 145 tests under a
+Pitch-only request because its own macros are stale too and it agrees with itself. Verified by
+negative control. Two further findings are recorded: a pre-existing flaky timing test in
+PNUGimbalC2A that fails only under CPU load, not fixed here, and check_c2b_no_movement.py
+counting universals by a pattern the capture no longer uses, which is fixed.
+
+Nothing here establishes torque or stall protection. GIMBAL-006 stays OPEN, and the Yaw and
+Pitch builds are NOT hardware-verified until the operator supplies physical results.
+
+---
+
 ## Docs, 2026-12-16 - first Roll-only hardware run recorded as a DRY RUN
 
 `01_S1_RollOnly.bin`, `V5.1.31` githash `56669cc4`. Operator-supplied and independently
