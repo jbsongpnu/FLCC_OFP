@@ -603,6 +603,9 @@ protected:
     // The five conditions under which a completed movement may advance the approved
     // stationary target.  Returns false in stage 1 under every input, because no movement
     // can complete.  The new target is the REQUESTED one, never the measured one.
+    // Run every applicable supervision function for one tick of C2B_READY and report.
+    // Returns false once it has faulted, like zero_diag_watch() above it.
+    bool c2b_supervise(uint32_t now_ms);
 
     bool c2b_advance_stationary_target(uint8_t axis, float requested_rad,
                                        bool authorised, bool arrived, bool settled,
@@ -967,6 +970,15 @@ protected:
     // and it cannot: the FC has no way to tell a valid drive origin from a lost one, and
     // a fresh reading in a wrong frame is not stale.  GIMBAL-011.
     bool     _c2b_ref_valid = false;
+    // Per-axis supervision accumulators.  Cleared whenever the reference is, so a new
+    // session never inherits a half-built verdict from the previous one.
+    TrackState  _c2b_track[AP_PNUGIMBAL_NUM_AXES];
+    OscState    _c2b_osc[AP_PNUGIMBAL_NUM_AXES];
+    float       _c2b_prev_meas_rad[AP_PNUGIMBAL_NUM_AXES] = {};
+    bool        _c2b_prev_valid[AP_PNUGIMBAL_NUM_AXES] = {};
+    uint32_t    _c2b_stale_ticks[AP_PNUGIMBAL_NUM_AXES] = {};
+    uint32_t    _c2b_stale_said_ms = 0;     // rate limit on the staleness report
+    uint32_t    _c2b_osc_said_ms = 0;       // rate limit on the oscillation report
     bool _probe_due[AP_PNUGIMBAL_NUM_AXES] = {};
 
 private:

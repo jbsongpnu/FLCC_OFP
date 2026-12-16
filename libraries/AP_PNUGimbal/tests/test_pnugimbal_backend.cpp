@@ -117,6 +117,8 @@ public:
     using AP_PNUGimbal_Backend::EffortState;
     bool c2b_establish(void) { return c2b_establish_reference(); }
     bool c2b_clear(void) { return c2b_clear_reference(); }
+    uint32_t c2b_track_accum(uint8_t axis) const { return _c2b_track[axis].accum_ms; }
+    void c2b_track_poke(uint8_t axis, uint32_t ms) { _c2b_track[axis].accum_ms = ms; }
     bool c2b_ref_valid(void) const { return _c2b_ref_valid; }
     void set_gmov(bool on) { _c2b_enabled = on; }
     void set_state_for_test(State s) { _state = s; }
@@ -1227,6 +1229,28 @@ TEST(PNUGimbalC2BEffort, X6_NothingCallsIt)
     FAIL() << "a torque floor was defined - that is a hardware number nobody has measured";
 #endif
     SUCCEED();
+}
+
+TEST(PNUGimbalC2B, S17_InvalidatingTheReferenceClearsEverySupervisionAccumulator)
+{
+    c2b_reset();
+    TestBackend &b = gimbal();
+    b.set_gmov(1);
+    b.set_grun(1);
+    b.set_zero_done(true);
+    ASSERT_TRUE(b.c2b_establish());
+
+    b.c2b_track_poke(0, 150);
+    b.c2b_track_poke(1, 199);
+    ASSERT_EQ(150u, b.c2b_track_accum(0));
+
+    ASSERT_TRUE(b.c2b_clear());
+    for (uint8_t axis = 0; axis < AP_PNUGIMBAL_NUM_AXES; axis++) {
+        EXPECT_EQ(0u, b.c2b_track_accum(axis))
+            << "a part-built verdict must not survive into the next session, on axis "
+            << (unsigned)axis;
+    }
+    c2b_reset();
 }
 
 TEST(PNUGimbalC2B, S13_TheNewStatesAreAppendedAndNamed)

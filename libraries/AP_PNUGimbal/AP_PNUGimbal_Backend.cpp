@@ -704,12 +704,19 @@ void AP_PNUGimbal_Backend::run_state_machine(void)
                 state.target.velocity_rads = 0.0f;
                 state.commanded = state.target;
             }
+            // STAGE 2 SUPERVISION.  It runs here, against a stationary command, because
+            // that is the only command stage 2 can produce.
+            if (!c2b_supervise(now_ms)) {
+                return;     // already faulted
+            }
+
             // THE FAIL-CLOSED GATE, read on every tick rather than once.  Nothing
             // requests movement, and if something did this is what would refuse it.
+            // Stage 2 added supervision and did NOT open this.
             if (!c2b_movement_permitted()) {
                 return;
             }
-            return;         // stage 2 puts the movement request handling here
+            return;         // stage 3 puts the movement request handling here
         }
 
         // C2-B entry.  Structure only: the state it enters commands the angle already
@@ -1665,6 +1672,10 @@ bool AP_PNUGimbal_Backend::c2b_clear_reference(void)
     for (uint8_t axis = 0; axis < AP_PNUGIMBAL_NUM_AXES; axis++) {
         _c2b_zero_rad[axis] = 0.0f;
         _c2b_hold_rad[axis] = 0.0f;
+        _c2b_track[axis] = TrackState{};
+        _c2b_osc[axis] = OscState{};
+        _c2b_prev_valid[axis] = false;
+        _c2b_stale_ticks[axis] = 0;
     }
     return true;
 }
@@ -1906,6 +1917,106 @@ bool AP_PNUGimbal_Backend::effort_stall(float torque_nm, float moved_rad, bool f
     st.accum_ms += (now_ms - st.last_ms);
     st.last_ms = now_ms;
     return (st.accum_ms >= dwell_ms);
+}
+
+bool AP_PNUGimbal_Backend::c2b_supervise(uint32_t now_ms)
+{
+    // STAGE 2 INTEGRATION.  Everything here runs with a STATIONARY command, because that
+    // is the only kind stage 1 and 2 can produce - c2b_movement_permitted() is false, so
+    // the commanded angle is the approved stationary target on every tick.  The moving
+    // branches of move_judge() and the dwell behaviour under a changing command are
+    // therefore exercised by unit tests and NOT by this path; see ISSUES.md A23.6.
+    for (uint8_t axis = 0; axis < AP_PNUGIMBAL_NUM_AXES; axis++) {
+        const AP_PNUGimbal_Feedback &fb = _axis[axis].feedback;
+        const uint32_t age_ms = now_ms - fb.last_update_ms;
+        const bool fresh = fb_fresh_enough(fb.valid, status_is_enabled(fb.status), age_ms,
+                                           AP_PNUGIMBAL_C2B_FB_MAX_AGE_MS);
+
+        // 2C.  Staleness is REPORTED, not faulted on, and that is deliberate: the
+        // feedback-loss fault already owns the "link is gone" case with its own much
+        // longer timeout, and a 50 ms bound exists to stop supervision acting on an old
+        // datum rather than to end the session.  Yaw's measured gaps exceed it.
+        if (!fresh) {
+            _c2b_stale_ticks[axis]++;
+            // SAID AT THE FIRST STALE TICK, then rate limited - NOT after a run of them.
+            // An earlier version required continuous staleness and reported nothing at
+            // all when the feedback rate dropped to 10 Hz: age cycled fresh-stale-fresh
+            // every 100 ms, the run never reached the warning interval, and half the
+            // supervision ticks were being skipped in silence.  Found in SITL case M21.
+            //
+            // Degraded supervision is the thing worth saying.  Every rule above acts
+            // only on fresh samples, so a stale one is not a hazard in itself - it is
+            // coverage the operator is not getting and would otherwise never learn of.
+            if ((_c2b_stale_said_ms == 0) ||
+                ((now_ms - _c2b_stale_said_ms) > AP_PNUGIMBAL_WARN_MS)) {
+                _c2b_stale_said_ms = now_ms;
+                GCS_SEND_TEXT(MAV_SEVERITY_WARNING,
+                              "PNUGimbal: C2B %s feedback %u ms old, %u ticks unsupervised",
+                              axis_name(axis), (unsigned)age_ms,
+                              (unsigned)_c2b_stale_ticks[axis]);
+            }
+        }
+
+        const float cmd_rad = c2b_stationary_target(axis);
+        const float meas_rad = fb.position_rad;
+        const float err_rad = meas_rad - cmd_rad;
+
+        // 2A.  With a stationary command this is a sustained-offset check; the dwell is
+        // what keeps a transient from faulting the session.
+        if (track_error_fault(cmd_rad, meas_rad, fresh,
+                              radians(AP_PNUGIMBAL_C2B_TRACK_TOL_DEG),
+                              AP_PNUGIMBAL_C2B_TRACK_DWELL_MS, now_ms, _c2b_track[axis])) {
+            GCS_SEND_TEXT(MAV_SEVERITY_CRITICAL,
+                          "PNUGimbal: C2B %s tracking error %.2f deg for %u ms",
+                          axis_name(axis), (double)degrees(err_rad),
+                          (unsigned)_c2b_track[axis].accum_ms);
+            report_axis_fault(axis, "C2B tracking error");
+            return false;
+        }
+
+        // 2B.  The command is stationary, so prev_cmd == cmd and this reduces to the
+        // HOLD_MOVED branch - measured against the APPROVED STATIONARY TARGET, not the
+        // session zero, and with its own threshold rather than C2-A's.
+        const float prev_meas = _c2b_prev_valid[axis] ? _c2b_prev_meas_rad[axis] : meas_rad;
+        const MoveVerdict mv = move_judge(cmd_rad, cmd_rad, meas_rad, prev_meas, cmd_rad,
+                                          fresh, radians(AP_PNUGIMBAL_C2B_HOLD_TOL_DEG),
+                                          radians(AP_PNUGIMBAL_C2B_DIR_TOL_DEG),
+                                          radians(AP_PNUGIMBAL_C2B_OVERRUN_DEG));
+        if (mv != MoveVerdict::OK) {
+            GCS_SEND_TEXT(MAV_SEVERITY_CRITICAL,
+                          "PNUGimbal: C2B %s moved %.2f deg from its approved target",
+                          axis_name(axis), (double)degrees(err_rad));
+            report_axis_fault(axis, "C2B unexpected movement");
+            return false;
+        }
+
+        // 2E.  Reported, not faulted on.  An oscillation verdict built from provisional
+        // constants is not a basis for disabling three drives; it is a basis for telling
+        // the operator what the axis is doing, which is what was missing on 2026-12-14.
+        const OscVerdict ov = osc_judge(err_rad, fresh,
+                                        radians(AP_PNUGIMBAL_C2B_OSC_DEADBAND_DEG),
+                                        AP_PNUGIMBAL_C2B_OSC_REVERSALS,
+                                        AP_PNUGIMBAL_C2B_OSC_WINDOW_MS,
+                                        AP_PNUGIMBAL_C2B_OSC_GROWTH,
+                                        AP_PNUGIMBAL_C2B_OSC_GROW_CYCLES,
+                                        now_ms, _c2b_osc[axis]);
+        if ((ov != OscVerdict::QUIET) &&
+            ((_c2b_osc_said_ms == 0) || ((now_ms - _c2b_osc_said_ms) > AP_PNUGIMBAL_WARN_MS))) {
+            _c2b_osc_said_ms = now_ms;
+            GCS_SEND_TEXT(MAV_SEVERITY_WARNING,
+                          "PNUGimbal: C2B %s %s, %u reversals, peak %.2f deg",
+                          axis_name(axis),
+                          (ov == OscVerdict::GROWING) ? "oscillation GROWING" : "oscillating",
+                          (unsigned)_c2b_osc[axis].reversals,
+                          (double)degrees(_c2b_osc[axis].half_peak));
+        }
+
+        if (fresh) {
+            _c2b_prev_meas_rad[axis] = meas_rad;
+            _c2b_prev_valid[axis] = true;
+        }
+    }
+    return true;
 }
 
 bool AP_PNUGimbal_Backend::c2b_advance_stationary_target(uint8_t axis, float requested_rad,
