@@ -1737,6 +1737,21 @@ TEST(PNUGimbalBench, B25_TheBuiltProfileIsTheOneItClaimsToBe)
     EXPECT_NEAR(31.4159f, Bench::period_s(2.0f), 0.001f);
 }
 
+// THE OUTPUT GATE'S DERIVATION, pinned.  After the 2026-12-16 authorisation change a
+// hardware board can reach output, but only through PNU_GIMBAL_BENCH_HW_MOVE.  These
+// unit tests build for SITL, so what they can assert is the invariant that holds
+// everywhere: output NEVER exists without the profile, and in SITL it follows the
+// profile macro alone - which is what keeps every existing SITL result valid.
+TEST(PNUGimbalBench, B27_OutputIsNeverAuthorisedWithoutTheProfile)
+{
+    // output implies the bench profile is compiled in - true on every board
+    EXPECT_TRUE((PNU_GIMBAL_BENCH_OUTPUT == 0) || (PNU_GIMBAL_BENCH_MOVE != 0));
+    // HW_MOVE without MOVE is a compile error, so it cannot be reached here
+    EXPECT_TRUE((PNU_GIMBAL_BENCH_HW_MOVE == 0) || (PNU_GIMBAL_BENCH_MOVE != 0));
+    // in SITL the board authorises on its own, unchanged by the hardware macro
+    EXPECT_EQ(PNU_GIMBAL_BENCH_MOVE ? 1 : 0, PNU_GIMBAL_BENCH_OUTPUT);
+}
+
 // IN A ROLL-ONLY BUILD, PITCH AND YAW ARE NEVER COMMANDED AWAY FROM ZERO - the property
 // the preliminary run exists to rely on.  In a three-axis build this asserts the
 // complement: every axis is commanded in its turn.

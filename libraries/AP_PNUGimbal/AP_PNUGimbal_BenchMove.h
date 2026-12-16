@@ -50,34 +50,72 @@
 #define PNU_GIMBAL_BENCH_ROLL_ONLY 0
 #endif
 
-// NO BUILD FLAG CAN MOVE A PHYSICAL MOTOR.  The output authorisation is ANDed with the
-// board being SITL, so a CubeOrangePlus build configured with PNU_GIMBAL_BENCH_MOVE=1
-// still transmits the stationary target: the profile runs, sequences and reports, and
-// the commanded angle never leaves the session-local zero.
+// HARDWARE MOVEMENT AUTHORISATION - the reviewed change of 2026-12-16.
 //
-// That is deliberate and it is the second gate, not a cautious reading of the first.
-// Authorising nonzero output on hardware is a SEPARATE REVIEWED CHANGE which also needs
-// the physical prerequisites - GIMBAL-006 torque protection, established clearance, and
-// hardware-justified supervision thresholds. None of those exist.
+// Until this change, output was ANDed with the board being SITL and no configuration of
+// any hardware board could authorise a nonzero command.  The physical prerequisites are
+// now confirmed by the operator - mechanical clearance on all three axes, equipment
+// support, and an independent motor-power disconnect - so ONE named macro, default 0,
+// now opens it on hardware as well.
 //
-// IT CANNOT BE OVERRIDDEN.  The name is DERIVED, never accepted from the build: defining
-// it on the command line is a compile error rather than a way in.  So there is no
-// configuration of any hardware board - no define, no waf flag, no edit to a board file -
-// that authorises nonzero output. The only way to that is to change this file, which is
-// a reviewed change.
-#ifdef PNU_GIMBAL_BENCH_OUTPUT
-#error "PNU_GIMBAL_BENCH_OUTPUT is derived from the board and must not be defined externally"
+// WHAT HAS NOT CHANGED, and must not:
+//
+//   * PNU_GIMBAL_BENCH_MOVE=1 ALONE IS STILL A DRY RUN ON HARDWARE.  That is the exact
+//     build verified on 2026-12-16 in 01_S1_RollOnly.bin - profile, sequencing, settling,
+//     reporting and supervision all running with the wire carrying zero - and it stays
+//     bit-for-bit that build.  Nothing that was safe yesterday became movable today.
+//   * The production build is untouched: neither macro set, output 0.
+//   * Every RUNTIME prerequisite still applies and none is bypassed here.  GMOV must be
+//     1, GZRO must have confirmed all three axes, the session reference must be valid,
+//     mount targets stay refused, the arming restrictions stand, and the whole of stage 2
+//     supervision - tracking error, envelope, wrong-way, overrun, freshness, settling -
+//     runs exactly as before.  This macro decides whether a computed angle is allowed to
+//     leave the FC.  It decides nothing else.
+//
+// WHAT THIS DOES NOT ESTABLISH.  GIMBAL-006 is OPEN.  There is no verified continuous
+// torque limit, TMAX is an encoding range, PVEL is not a verified shaft-speed bound, and
+// the effort/stall helper is detection wired to nothing.  Every supervision threshold is
+// provisional and none is a hardware acceptance criterion.  A firmware that CAN move is
+// not a firmware that is SAFE to move: the independent protection and the physical bench
+// conditions are verified by the operator before energising, not by this file.
+//
+//   ./waf configure --board CubeOrangePlus --define PNU_GIMBAL_BENCH_MOVE=1
+//                                          --define PNU_GIMBAL_BENCH_HW_MOVE=1
+//                                          --define PNU_GIMBAL_BENCH_ROLL_ONLY=1
+//
+// REMOVAL.  Rebuild without the defines for the dry-run or production firmware; see the
+// header of this file for deleting the facility outright.
+#ifndef PNU_GIMBAL_BENCH_HW_MOVE
+#define PNU_GIMBAL_BENCH_HW_MOVE 0
 #endif
-#if PNU_GIMBAL_BENCH_MOVE && (CONFIG_HAL_BOARD == HAL_BOARD_SITL)
+
+// STILL NOT OVERRIDABLE AS A SINGLE FLAG.  PNU_GIMBAL_BENCH_OUTPUT remains DERIVED and
+// defining it externally is still a compile error, so the authorisation cannot be reached
+// by one stray define: it takes TWO deliberate macros, and the one that matters is named
+// for exactly what it does.
+#ifdef PNU_GIMBAL_BENCH_OUTPUT
+#error "PNU_GIMBAL_BENCH_OUTPUT is derived and must not be defined externally"
+#endif
+
+// HW_MOVE without MOVE is a mistake, not a shortcut: there would be no profile to emit.
+#if PNU_GIMBAL_BENCH_HW_MOVE && !PNU_GIMBAL_BENCH_MOVE
+#error "PNU_GIMBAL_BENCH_HW_MOVE needs PNU_GIMBAL_BENCH_MOVE=1"
+#endif
+
+// SITL keeps its authorisation from the board alone, so every existing SITL test and
+// every existing SITL run is unaffected by this change.
+#if PNU_GIMBAL_BENCH_MOVE && (PNU_GIMBAL_BENCH_HW_MOVE || (CONFIG_HAL_BOARD == HAL_BOARD_SITL))
 #define PNU_GIMBAL_BENCH_OUTPUT 1
 #else
 #define PNU_GIMBAL_BENCH_OUTPUT 0
 #endif
 
-// And the belt to that brace: if the arithmetic above ever changes so that a non-SITL
-// board could reach 1, the build stops here rather than producing a firmware that moves.
-#if PNU_GIMBAL_BENCH_OUTPUT && (CONFIG_HAL_BOARD != HAL_BOARD_SITL)
-#error "bench movement output is only ever available in SITL"
+// The belt to that brace, rewritten for what is now true: output on a non-SITL board is
+// reachable ONLY through PNU_GIMBAL_BENCH_HW_MOVE.  If the arithmetic above ever drifts
+// so that a hardware build could reach 1 by any other route, the build stops here rather
+// than producing a firmware that moves.
+#if PNU_GIMBAL_BENCH_OUTPUT && (CONFIG_HAL_BOARD != HAL_BOARD_SITL) && !PNU_GIMBAL_BENCH_HW_MOVE
+#error "hardware bench movement requires PNU_GIMBAL_BENCH_HW_MOVE"
 #endif
 
 // The generator itself is compiled unconditionally so that it can be unit tested without
