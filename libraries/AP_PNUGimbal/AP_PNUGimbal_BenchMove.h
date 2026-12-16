@@ -43,6 +43,13 @@
 #define PNU_GIMBAL_BENCH_MOVE 0
 #endif
 
+// Selects the Roll-only single-cycle preliminary profile instead of the committed
+// three-axis one.  See AP_PNUGimbal_BenchProfile::SLOTS.  It changes WHICH profile runs
+// and nothing about whether it reaches a motor.
+#ifndef PNU_GIMBAL_BENCH_ROLL_ONLY
+#define PNU_GIMBAL_BENCH_ROLL_ONLY 0
+#endif
+
 // NO BUILD FLAG CAN MOVE A PHYSICAL MOTOR.  The output authorisation is ANDed with the
 // board being SITL, so a CubeOrangePlus build configured with PNU_GIMBAL_BENCH_MOVE=1
 // still transmits the stationary target: the profile runs, sequences and reports, and
@@ -83,7 +90,36 @@ public:
     // profile this one bench test runs, and they are written here so that reading the
     // log tells you exactly what was commanded.
     static constexpr float    AMPLITUDE_DEG = 10.0f;
+
+    // THE ROLL-ONLY PRELIMINARY RUN, selected at COMPILE TIME and off by default, so the
+    // committed three-axis profile is what a bench build produces unless somebody edits
+    // the configure line.  It is not a parameter and not a request interface: an operator
+    // choosing at runtime which axis moves is the thing this architecture exists to avoid.
+    //
+    // WHY IT EXISTS.  Nothing yet knows whether the 1.0 deg tracking bound suits this
+    // hardware - P4 was stationary, so no moving lag was ever exercised, and the SITL
+    // figures belong to a simulated plant that is not this drive.  Roll carries position
+    // KP 53.6 against 8.04 and is the best balanced of the two gravity-loaded axes, so it
+    // is the axis most likely to track.  Its result is what decides whether the softer
+    // Pitch and Yaw should be commanded to move at all.
+    //
+    //   ./waf configure --board <board> --define PNU_GIMBAL_BENCH_MOVE=1
+    //                                    --define PNU_GIMBAL_BENCH_ROLL_ONLY=1
+    //
+    // IT AUTHORISES NOTHING.  This selects WHICH profile runs; whether any of it reaches
+    // a motor is PNU_GIMBAL_BENCH_OUTPUT above, which is derived from the board and is
+    // still 0 on every hardware build.  The two are independent on purpose - this variant
+    // is preparable, reviewable and testable with the movement gate shut.
+    //
+    // Amplitude, SLEW, PVEL, the settle interval, supervision and the trajectory
+    // arithmetic are all UNCHANGED - only the cycle count and the number of slots differ.
+#if PNU_GIMBAL_BENCH_ROLL_ONLY
+    static constexpr uint8_t  CYCLES        = 1;
+    static constexpr uint8_t  SLOTS         = 1;                        // Roll alone
+#else
     static constexpr uint8_t  CYCLES        = 2;
+    static constexpr uint8_t  SLOTS         = AP_PNUGIMBAL_NUM_AXES;    // Roll, Yaw, Pitch
+#endif
 
     // THE INTER-AXIS INTERVAL.  Long enough that each axis's supervision state is fully
     // quiet before the next axis starts: it exceeds the 200 ms tracking dwell by an
@@ -107,8 +143,19 @@ public:
         FAILED   = 5,   // an axis did not settle; the sequence stopped
     };
 
+    // What the operator is told the sequence is, so the log says which profile ran.
+    static const char *order_str(void)
+    {
+#if PNU_GIMBAL_BENCH_ROLL_ONLY
+        return "roll only, PRELIMINARY";
+#else
+        return "roll-yaw-pitch";
+#endif
+    }
+
     // Roll, then Yaw, then Pitch.  One axis moves at a time; the other two are held at
-    // the session-local zero throughout.
+    // the session-local zero throughout.  Slot 0 is Roll, so the Roll-only variant is
+    // this same table stopped after one slot - no reordering and no second code path.
     static uint8_t order(uint8_t slot)
     {
         switch (slot) {
@@ -205,7 +252,7 @@ public:
                     break;
                 }
                 _slot++;
-                if (_slot >= AP_PNUGIMBAL_NUM_AXES) {
+                if (_slot >= SLOTS) {
                     _phase = Phase::DONE;
                 } else {
                     _phase = Phase::MOVING;

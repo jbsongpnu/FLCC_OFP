@@ -4,6 +4,46 @@ Version history and verification record for the PNU-KAL FLCC OFP development bra
 newest first. The active status and plan are in `README.md`; the issue register is in
 `ISSUES.md`.
 
+## AP_PNUGimbal, 2026-12-16 - the Roll-only preliminary profile, prepared with the gate shut
+
+Nothing yet knows whether the 1.0 deg tracking bound suits this hardware: P4 was stationary,
+so no moving lag was ever exercised, and the SITL figures belong to a simulated plant that is
+not this drive. Roll carries position KP 53.6 against 8.04 and is the best balanced of the
+two gravity-loaded axes, so it is the axis most likely to track - and its result is what
+decides whether the softer Pitch and Yaw should be commanded to move at all.
+
+`PNU_GIMBAL_BENCH_ROLL_ONLY`, compile-time, default 0: `SLOTS` 3 -> 1 and `CYCLES` 2 -> 1.
+`order()` is one table and slot 0 is Roll, so the variant is that table stopped after one
+slot - no reordering, no second code path. Amplitude, `SLEW`, `PVEL`, the settle interval,
+supervision and the trajectory arithmetic are untouched. **No runtime parameter and no
+movement-request interface**: an operator choosing at runtime which axis moves is the thing
+this architecture exists to avoid. The committed three-axis profile is what any build
+produces unless the second define is given.
+
+**It authorises nothing.** Which profile runs and whether it reaches a motor are independent
+- `PNU_GIMBAL_BENCH_OUTPUT` is still derived from the board and still 0 on every hardware
+build. That separation is why this could be prepared now rather than bundled into the gate
+change, which stays a separate reviewed decision after the physical prerequisites.
+
+**Verified.** 141 backend tests in **all three configurations** - production, bench, and
+bench plus Roll-only. `B25` pins which profile a binary carries, in both directions; `B26`
+asserts that axes outside the built slots are never commanded away from zero. `B3`, `B4`,
+`B5`, `B8`, `B20` and `B24` were rewritten against `CYCLES` and `SLOTS` rather than hardcoded
+2 and 3, so they now assert whatever profile was built instead of only the default one.
+SITL `R1` at `SLEW 2 PVEL 5`: `sine A=10 deg x1`, `order roll only, PRELIMINARY`, Roll swept
+once, settled, complete at 38.15 s, **no Yaw or Pitch start line**. SITL `T3` confirms the
+default profile unchanged at 86.1 s, three axes settled.
+
+Regression C++ 181 (backend 141, cubemars 12, pnusar 28), Python 146. CubeOrangePlus
+production **1 757 680 / 208 392, byte-identical**; bench 1 759 524; bench plus Roll-only
+1 759 528; the authorisation string absent from all three. `PNU_OFP V5.1.31` unchanged.
+
+One defect caught in the process and fixed before commit: a line-continuation backslash
+ending a `//` comment, which `-Werror=comment` rejects on the ChibiOS build but SITL does
+not. The hardware builds above were forced to relink to catch it.
+
+---
+
 ## AP_PNUGimbal, 2026-12-16 - the C2-B bench sequence requires VERIFIED continuous settling
 
 Before this, the bench profile advanced from one axis to the next when `SETTLE_MS` elapsed,

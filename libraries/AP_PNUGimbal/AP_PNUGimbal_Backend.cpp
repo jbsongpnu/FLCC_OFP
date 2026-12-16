@@ -805,10 +805,10 @@ void AP_PNUGimbal_Backend::run_state_machine(void)
                                   (unsigned)AP_PNUGimbal_BenchProfile::CYCLES,
                                   (double)slew_degs, (double)_bench.period());
                     GCS_SEND_TEXT(MAV_SEVERITY_INFO,
-                                  "PNUGimbal: C2B bench PVEL %.0f, MVENV %.0f, order "
-                                  "roll-yaw-pitch",
+                                  "PNUGimbal: C2B bench PVEL %.0f, MVENV %.0f, order %s",
                                   (double)_frontend.get_posvel_speed_degs(),
-                                  (double)env_deg);
+                                  (double)env_deg,
+                                  AP_PNUGimbal_BenchProfile::order_str());
                 } else {
                     // REPORTED AND REFUSED.  Nothing is widened to make the profile fit.
                     _bench.refuse();

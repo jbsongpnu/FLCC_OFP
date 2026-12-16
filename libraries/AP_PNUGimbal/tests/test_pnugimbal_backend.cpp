@@ -1401,11 +1401,18 @@ TEST(PNUGimbalBench, B3_StartsAtZeroPeaksAtTenAndEndsExactlyAtZero)
 {
     const Trace tr = run_profile(10.0f, 12.0f);
     ASSERT_TRUE(tr.done);
-    for (uint8_t a = 0; a < AP_PNUGIMBAL_NUM_AXES; a++) {
+    // OVER THE SLOTS THE BUILT PROFILE RUNS, not over three axes.  Written this way so
+    // the same assertions hold for the Roll-only variant without a second copy of them.
+    for (uint8_t i = 0; i < Bench::SLOTS; i++) {
+        const uint8_t a = Bench::order(i);
         EXPECT_NEAR(10.0f, tr.peak[a], 0.05f)   << "axis " << (unsigned)a;
         EXPECT_NEAR(-10.0f, tr.trough[a], 0.05f) << "axis " << (unsigned)a;
-        // EXACTLY zero, not nearly zero.  sin(2*pi*2) is not 0.0f in float arithmetic,
-        // so the end of the profile is written rather than evaluated.
+        // EXACTLY zero, not nearly zero.  sin(2*pi*CYCLES) is not 0.0f in float
+        // arithmetic, so the end of the profile is written rather than evaluated.
+        EXPECT_FLOAT_EQ(0.0f, tr.last[a]) << "axis " << (unsigned)a;
+    }
+    // every axis ends at exactly zero, including any the profile never moved
+    for (uint8_t a = 0; a < AP_PNUGIMBAL_NUM_AXES; a++) {
         EXPECT_FLOAT_EQ(0.0f, tr.last[a]) << "axis " << (unsigned)a;
     }
 }
@@ -1414,14 +1421,13 @@ TEST(PNUGimbalBench, B4_ExactlyTwoCyclesAndNoExtraOne)
 {
     const Trace tr = run_profile(10.0f, 12.0f, 5);
     ASSERT_TRUE(tr.done);
-    for (uint8_t a = 0; a < AP_PNUGIMBAL_NUM_AXES; a++) {
-        // two full cycles of a sine cross zero going the other way three times:
-        // up->down at T/2, down->up at T, up->down at 3T/2.  A third cycle would add two.
-        EXPECT_EQ(3, tr.crossings[a]) << "axis " << (unsigned)a;
-    }
-    // and each axis moved for two periods, not three
-    const float expect_ms = 2.0f * Bench::period_s(10.0f) * 1000.0f;
-    for (uint8_t a = 0; a < AP_PNUGIMBAL_NUM_AXES; a++) {
+    // N full cycles of a sine cross zero going the other way 2N-1 times: at CYCLES = 2
+    // that is T/2, T and 3T/2.  One more cycle would add two more crossings.
+    const int expect_crossings = (2 * (int)Bench::CYCLES) - 1;
+    const float expect_ms = (float)Bench::CYCLES * Bench::period_s(10.0f) * 1000.0f;
+    for (uint8_t i = 0; i < Bench::SLOTS; i++) {
+        const uint8_t a = Bench::order(i);
+        EXPECT_EQ(expect_crossings, tr.crossings[a]) << "axis " << (unsigned)a;
         EXPECT_NEAR(expect_ms, (float)tr.move_ms[a], 60.0f) << "axis " << (unsigned)a;
     }
 }
@@ -1430,10 +1436,13 @@ TEST(PNUGimbalBench, B5_RollThenYawThenPitchOneAtATime)
 {
     const Trace tr = run_profile(10.0f, 12.0f);
     ASSERT_TRUE(tr.done);
-    EXPECT_EQ(3, tr.moved);
-    EXPECT_EQ(AP_PNUGIMBAL_AXIS_ROLL,  tr.order[0]);
-    EXPECT_EQ(AP_PNUGIMBAL_AXIS_YAW,   tr.order[1]);
-    EXPECT_EQ(AP_PNUGIMBAL_AXIS_PITCH, tr.order[2]);
+    EXPECT_EQ((int)Bench::SLOTS, tr.moved);
+    for (uint8_t i = 0; i < Bench::SLOTS; i++) {
+        EXPECT_EQ(Bench::order(i), tr.order[i]) << "slot " << (unsigned)i;
+    }
+    // ROLL IS ALWAYS FIRST, in both profiles - the Roll-only variant is this same table
+    // stopped after one slot rather than a second ordering.
+    EXPECT_EQ(AP_PNUGIMBAL_AXIS_ROLL, tr.order[0]);
     EXPECT_EQ(0, tr.simultaneous) << "no tick may command two axes away from zero";
 }
 
@@ -1490,8 +1499,10 @@ TEST(PNUGimbalBench, B8_SequenceDurationIsThreeAxesOfTwoCyclesPlusSettling)
     for (float slew : rates) {
         const Trace tr = run_profile(slew, 12.0f, 10);
         ASSERT_TRUE(tr.done) << "slew " << slew;
-        const float per_axis = 2.0f * Bench::period_s(slew) * 1000.0f + Bench::SETTLE_MS;
-        EXPECT_NEAR(3.0f * per_axis, (float)tr.total_ms, 100.0f) << "slew " << slew;
+        const float per_axis = (float)Bench::CYCLES * Bench::period_s(slew) * 1000.0f
+                               + Bench::SETTLE_MS;
+        EXPECT_NEAR((float)Bench::SLOTS * per_axis, (float)tr.total_ms, 100.0f)
+            << "slew " << slew;
     }
 }
 
@@ -1699,7 +1710,54 @@ TEST(PNUGimbalBench, B20_SettledAdvancesAndCompletesAsBefore)
         if (p == Bench::Phase::DONE) { break; }
     }
     EXPECT_EQ(Bench::Phase::DONE, b.phase());
-    EXPECT_EQ(3, (int)starts) << "all three axes ran";
+    EXPECT_EQ((int)Bench::SLOTS, (int)starts) << "every slot of the built profile ran";
+}
+
+// THE ROLL-ONLY VARIANT, pinned wherever it is the profile that was built.  It is a
+// compile-time selection, so these assertions are the only place that records which of
+// the two a given binary carries - and in a default build they record that too.
+TEST(PNUGimbalBench, B25_TheBuiltProfileIsTheOneItClaimsToBe)
+{
+#if PNU_GIMBAL_BENCH_ROLL_ONLY
+    EXPECT_EQ(1, (int)Bench::SLOTS);
+    EXPECT_EQ(1, (int)Bench::CYCLES);
+    EXPECT_STREQ("roll only, PRELIMINARY", Bench::order_str());
+#else
+    EXPECT_EQ((int)AP_PNUGIMBAL_NUM_AXES, (int)Bench::SLOTS);
+    EXPECT_EQ(2, (int)Bench::CYCLES);
+    EXPECT_STREQ("roll-yaw-pitch", Bench::order_str());
+#endif
+    // INVARIANT ACROSS BOTH: slot 0 is Roll, the amplitude is 10 deg, and the settle
+    // interval is 2 s.  The variant changes how many slots run and how many cycles each
+    // runs, and nothing else about the trajectory.
+    EXPECT_EQ(AP_PNUGIMBAL_AXIS_ROLL, Bench::order(0));
+    EXPECT_FLOAT_EQ(10.0f, Bench::AMPLITUDE_DEG);
+    EXPECT_EQ(2000U, Bench::SETTLE_MS);
+    // and the period arithmetic is untouched by the selection
+    EXPECT_NEAR(31.4159f, Bench::period_s(2.0f), 0.001f);
+}
+
+// IN A ROLL-ONLY BUILD, PITCH AND YAW ARE NEVER COMMANDED AWAY FROM ZERO - the property
+// the preliminary run exists to rely on.  In a three-axis build this asserts the
+// complement: every axis is commanded in its turn.
+TEST(PNUGimbalBench, B26_OnlyTheBuiltSlotsAreEverCommanded)
+{
+    const Trace tr = run_profile(10.0f, 12.0f);
+    ASSERT_TRUE(tr.done);
+    bool runs[AP_PNUGIMBAL_NUM_AXES] = {};
+    for (uint8_t i = 0; i < Bench::SLOTS; i++) {
+        runs[Bench::order(i)] = true;
+    }
+    for (uint8_t a = 0; a < AP_PNUGIMBAL_NUM_AXES; a++) {
+        if (runs[a]) {
+            EXPECT_GT(tr.move_ms[a], 0U) << "axis " << (unsigned)a << " never moved";
+        } else {
+            EXPECT_EQ(0U, tr.move_ms[a]) << "axis " << (unsigned)a << " moved and should "
+                                            "not have in this build";
+            EXPECT_FLOAT_EQ(0.0f, tr.peak[a]);
+            EXPECT_FLOAT_EQ(0.0f, tr.trough[a]);
+        }
+    }
 }
 
 // (b) a persistent offset does not advance - the sequence stops instead
@@ -1767,7 +1825,7 @@ TEST(PNUGimbalBench, B24_TheVerdictIsIgnoredWhileMoving)
     ASSERT_TRUE(b.start(0, 30.0f, 12.0f, why));
     // the whole of roll's first profile, with the verdict false throughout
     const float period = Bench::period_s(30.0f);
-    const uint32_t moving_ms = (uint32_t)(period * 2.0f * 1000.0f) - 50;
+    const uint32_t moving_ms = (uint32_t)(period * (float)Bench::CYCLES * 1000.0f) - 50;
     for (uint32_t t = 0; t < moving_ms; t += 10) {
         float cmd[AP_PNUGIMBAL_NUM_AXES];
         ASSERT_EQ(Bench::Phase::MOVING, b.update(t, cmd, false))
