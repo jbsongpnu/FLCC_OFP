@@ -1013,6 +1013,7 @@ protected:
 #if PNU_GIMBAL_BENCH_MOVE
     AP_PNUGimbal_BenchProfile _bench;       // TEMPORARY, see AP_PNUGimbal_BenchMove.h
     AP_PNUGimbal_BenchProfile::Phase _bench_said = AP_PNUGimbal_BenchProfile::Phase::IDLE;
+    uint8_t  _bench_said_slot = 0;      // the slot that _bench_said belongs to
     bool        _bench_settled = false;     // did the active axis reach zero in SETTLING
 #endif
     bool _probe_due[AP_PNUGIMBAL_NUM_AXES] = {};

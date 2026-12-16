@@ -2061,8 +2061,16 @@ bool AP_PNUGimbal_Backend::bench_tick(uint32_t now_ms,
                                       float offset_deg[AP_PNUGIMBAL_NUM_AXES])
 {
     using Phase = AP_PNUGimbal_BenchProfile::Phase;
-    const uint8_t was_slot = _bench.slot();
-    const Phase was = _bench.phase();
+
+    // WHAT WAS LAST REPORTED, not what the profile was doing a moment ago.  These used to
+    // read _bench.phase() and _bench.slot() before the update, and that silently dropped
+    // the FIRST axis: start() has already set the phase to MOVING by the time the first
+    // tick runs, so the tick saw no transition and returned before the switch below.
+    // Roll ran correctly and never announced itself; Yaw and Pitch did, because their
+    // starts happen inside update(). Comparing against what the operator has actually
+    // been told announces each axis exactly once, including the first.
+    const uint8_t was_slot = _bench_said_slot;
+    const Phase was = _bench_said;
     const Phase now = _bench.update(now_ms, offset_deg);
 
     // SETTLING IS WATCHED, NOT ASSUMED.  Reaching the end of the profile timer says the
@@ -2111,6 +2119,7 @@ bool AP_PNUGimbal_Backend::bench_tick(uint32_t now_ms,
                       "PNUGimbal: C2B bench sequence complete, all axes holding zero");
     }
     _bench_said = now;
+    _bench_said_slot = _bench.slot();
     return (now == Phase::MOVING);
 }
 #endif  // PNU_GIMBAL_BENCH_MOVE
