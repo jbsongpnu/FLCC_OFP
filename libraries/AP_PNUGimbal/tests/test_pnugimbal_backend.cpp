@@ -520,10 +520,15 @@ static void c2b_reset(void)
 
 TEST(PNUGimbalC2B, S1_TheGateIsAConstantAndNothingOpensIt)
 {
-    // THE WHOLE OF STAGE 1'S MOVEMENT PROTECTION, in one line.  It is a static with no
-    // input, so no parameter, no state, no feedback value and no test hook can make it
-    // true - which is the only reason C2B_MOVING is safe to have defined at all.
-    EXPECT_FALSE(TestBackend::c2b_movement_permitted());
+    // THE WHOLE OF THE MOVEMENT PROTECTION, in one line.  It is a static with no input,
+    // so no parameter, no state, no feedback value and no test hook can make it true.
+    // Stage 3 gave it one compile-time term - PNU_GIMBAL_BENCH_OUTPUT - and that term is
+    // derived from the board, cannot be defined externally without a compile error, and
+    // is zero on every board that is not SITL.
+    EXPECT_EQ(PNU_GIMBAL_BENCH_OUTPUT != 0, TestBackend::c2b_movement_permitted());
+#if CONFIG_HAL_BOARD != HAL_BOARD_SITL
+    EXPECT_FALSE(TestBackend::c2b_movement_permitted()) << "never on real hardware";
+#endif
 }
 
 TEST(PNUGimbalC2B, S2_GmovDefaultsToZero)
@@ -1280,6 +1285,302 @@ TEST(PNUGimbalC2BEffort, X6_NothingCallsIt)
     FAIL() << "a torque floor was defined - that is a hardware number nobody has measured";
 #endif
     SUCCEED();
+}
+
+// ---------------------------------------------------------------------------
+// GIMBAL-001 stage C2-B : the TEMPORARY fixed bench profile.
+//
+// The generator is a clock-driven function from (time, SLEW) to three angles and holds
+// no reference to the backend, so all of this runs without a bench build.
+// ---------------------------------------------------------------------------
+
+using Bench = AP_PNUGimbal_BenchProfile;
+
+namespace {
+// Run a profile to completion at `step_ms` and collect what it commanded.
+struct Trace {
+    float    peak[AP_PNUGIMBAL_NUM_AXES] = {};
+    float    trough[AP_PNUGIMBAL_NUM_AXES] = {};
+    float    last[AP_PNUGIMBAL_NUM_AXES] = {};
+    uint8_t  order[AP_PNUGIMBAL_NUM_AXES] = {255, 255, 255};
+    uint8_t  moved = 0;         // how many axes were ever commanded nonzero
+    uint8_t  simultaneous = 0;  // ticks with more than one axis nonzero
+    uint32_t move_ms[AP_PNUGIMBAL_NUM_AXES] = {};
+    uint32_t total_ms = 0;
+    uint16_t crossings[AP_PNUGIMBAL_NUM_AXES] = {};
+    bool     done = false;
+};
+
+Trace run_profile(float slew_degs, float env_deg, uint32_t step_ms = 10,
+                  uint32_t limit_ms = 900000)
+{
+    Trace tr;
+    Bench b;
+    const char *why = nullptr;
+    if (!b.start(0, slew_degs, env_deg, why)) {
+        return tr;
+    }
+    float prev[AP_PNUGIMBAL_NUM_AXES] = {};
+    for (uint32_t t = 0; t < limit_ms; t += step_ms) {
+        float cmd[AP_PNUGIMBAL_NUM_AXES];
+        const Bench::Phase p = b.update(t, cmd);
+        uint8_t nonzero = 0;
+        for (uint8_t a = 0; a < AP_PNUGIMBAL_NUM_AXES; a++) {
+            tr.last[a] = cmd[a];
+            if (cmd[a] > tr.peak[a]) { tr.peak[a] = cmd[a]; }
+            if (cmd[a] < tr.trough[a]) { tr.trough[a] = cmd[a]; }
+            if (!is_zero(cmd[a])) {
+                nonzero++;
+                tr.move_ms[a] += step_ms;
+                bool seen = false;
+                for (uint8_t i = 0; i < AP_PNUGIMBAL_NUM_AXES; i++) {
+                    if (tr.order[i] == a) { seen = true; }
+                }
+                if (!seen) { tr.order[tr.moved++] = a; }
+            }
+            if ((prev[a] > 0.0f) && (cmd[a] < 0.0f)) { tr.crossings[a]++; }
+            if ((prev[a] < 0.0f) && (cmd[a] > 0.0f)) { tr.crossings[a]++; }
+            prev[a] = cmd[a];
+        }
+        if (nonzero > 1) { tr.simultaneous++; }
+        if (p == Bench::Phase::DONE) {
+            tr.done = true;
+            tr.total_ms = t;
+            break;
+        }
+    }
+    return tr;
+}
+}  // namespace
+
+TEST(PNUGimbalBench, B1_ThePeriodIsSetByTheExistingSlewParameter)
+{
+    // T = 2*pi*A/SLEW, so the PEAK command rate is SLEW.  The values are the operator's.
+    EXPECT_NEAR(31.415927f, Bench::period_s(2.0f),  1e-4f);
+    EXPECT_NEAR(12.566371f, Bench::period_s(5.0f),  1e-4f);
+    EXPECT_NEAR(6.283185f,  Bench::period_s(10.0f), 1e-4f);
+    EXPECT_NEAR(3.141593f,  Bench::period_s(20.0f), 1e-4f);
+    EXPECT_NEAR(2.094395f,  Bench::period_s(30.0f), 1e-4f);
+
+    // AND IT IS NOT T = 4*A/SLEW, which sets the MEAN absolute rate to SLEW and leaves
+    // the peak pi/2 higher.  At SLEW = 5 that formula gives 8 s; its peak rate is
+    // 7.853982 deg/s, 57 % above the limit it claims to respect.
+    const float t_mean_form = 4.0f * Bench::AMPLITUDE_DEG / 5.0f;
+    EXPECT_NEAR(8.0f, t_mean_form, 1e-5f);
+    const float peak_of_that = (float)M_2PI * Bench::AMPLITUDE_DEG / t_mean_form;
+    EXPECT_NEAR(7.853982f, peak_of_that, 1e-4f);
+    EXPECT_GT(peak_of_that, 5.0f) << "which is why it is not the one used";
+}
+
+TEST(PNUGimbalBench, B2_PeakCommandRateMatchesSlewAtEveryRequestedValue)
+{
+    const float rates[] = {2.0f, 5.0f, 10.0f, 20.0f, 30.0f};
+    for (float slew : rates) {
+        Bench b;
+        const char *why = nullptr;
+        ASSERT_TRUE(b.start(0, slew, 12.0f, why)) << "slew " << slew;
+        const uint32_t step = 5;
+        float prev = 0.0f;
+        float worst = 0.0f;
+        for (uint32_t t = step; t < (uint32_t)(2.5f * b.period() * 1000.0f); t += step) {
+            float cmd[AP_PNUGIMBAL_NUM_AXES];
+            if (b.update(t, cmd) != Bench::Phase::MOVING) { break; }
+            const float rate = fabsf(cmd[AP_PNUGIMBAL_AXIS_ROLL] - prev) /
+                               ((float)step * 1.0e-3f);
+            if (rate > worst) { worst = rate; }
+            prev = cmd[AP_PNUGIMBAL_AXIS_ROLL];
+        }
+        // the discrete difference slightly under-reads the true peak; a few percent
+        EXPECT_NEAR(slew, worst, slew * 0.05f) << "peak command rate at SLEW " << slew;
+    }
+}
+
+TEST(PNUGimbalBench, B3_StartsAtZeroPeaksAtTenAndEndsExactlyAtZero)
+{
+    const Trace tr = run_profile(10.0f, 12.0f);
+    ASSERT_TRUE(tr.done);
+    for (uint8_t a = 0; a < AP_PNUGIMBAL_NUM_AXES; a++) {
+        EXPECT_NEAR(10.0f, tr.peak[a], 0.05f)   << "axis " << (unsigned)a;
+        EXPECT_NEAR(-10.0f, tr.trough[a], 0.05f) << "axis " << (unsigned)a;
+        // EXACTLY zero, not nearly zero.  sin(2*pi*2) is not 0.0f in float arithmetic,
+        // so the end of the profile is written rather than evaluated.
+        EXPECT_FLOAT_EQ(0.0f, tr.last[a]) << "axis " << (unsigned)a;
+    }
+}
+
+TEST(PNUGimbalBench, B4_ExactlyTwoCyclesAndNoExtraOne)
+{
+    const Trace tr = run_profile(10.0f, 12.0f, 5);
+    ASSERT_TRUE(tr.done);
+    for (uint8_t a = 0; a < AP_PNUGIMBAL_NUM_AXES; a++) {
+        // two full cycles of a sine cross zero going the other way three times:
+        // up->down at T/2, down->up at T, up->down at 3T/2.  A third cycle would add two.
+        EXPECT_EQ(3, tr.crossings[a]) << "axis " << (unsigned)a;
+    }
+    // and each axis moved for two periods, not three
+    const float expect_ms = 2.0f * Bench::period_s(10.0f) * 1000.0f;
+    for (uint8_t a = 0; a < AP_PNUGIMBAL_NUM_AXES; a++) {
+        EXPECT_NEAR(expect_ms, (float)tr.move_ms[a], 60.0f) << "axis " << (unsigned)a;
+    }
+}
+
+TEST(PNUGimbalBench, B5_RollThenYawThenPitchOneAtATime)
+{
+    const Trace tr = run_profile(10.0f, 12.0f);
+    ASSERT_TRUE(tr.done);
+    EXPECT_EQ(3, tr.moved);
+    EXPECT_EQ(AP_PNUGIMBAL_AXIS_ROLL,  tr.order[0]);
+    EXPECT_EQ(AP_PNUGIMBAL_AXIS_YAW,   tr.order[1]);
+    EXPECT_EQ(AP_PNUGIMBAL_AXIS_PITCH, tr.order[2]);
+    EXPECT_EQ(0, tr.simultaneous) << "no tick may command two axes away from zero";
+}
+
+TEST(PNUGimbalBench, B6_InactiveAxesAreHeldAtExactlyZeroThroughout)
+{
+    Bench b;
+    const char *why = nullptr;
+    ASSERT_TRUE(b.start(0, 10.0f, 12.0f, why));
+    for (uint32_t t = 0; t < 60000; t += 10) {
+        float cmd[AP_PNUGIMBAL_NUM_AXES];
+        const Bench::Phase p = b.update(t, cmd);
+        const uint8_t active = b.active_axis();
+        for (uint8_t a = 0; a < AP_PNUGIMBAL_NUM_AXES; a++) {
+            if ((a != active) || (p != Bench::Phase::MOVING)) {
+                ASSERT_FLOAT_EQ(0.0f, cmd[a])
+                    << "axis " << (unsigned)a << " at " << t << " ms";
+            }
+        }
+        if (p == Bench::Phase::DONE) { break; }
+    }
+}
+
+TEST(PNUGimbalBench, B7_SchedulerJitterDoesNotDistortTheWaveform)
+{
+    // The command is a function of ABSOLUTE elapsed time, not an integration of steps,
+    // so an irregular tick changes when it is sampled and not what it is.
+    Bench even, jittery;
+    const char *why = nullptr;
+    ASSERT_TRUE(even.start(0, 10.0f, 12.0f, why));
+    ASSERT_TRUE(jittery.start(0, 10.0f, 12.0f, why));
+    uint32_t t = 0;
+    uint32_t seed = 12345;
+    for (uint8_t i = 0; i < 200; i++) {
+        seed = seed * 1103515245u + 12345u;
+        t += 2 + (seed >> 24) % 40;         // 2 to 41 ms, wildly uneven
+        float a[AP_PNUGIMBAL_NUM_AXES], b[AP_PNUGIMBAL_NUM_AXES];
+        even.update(t, a);
+        jittery.update(t, b);
+        for (uint8_t ax = 0; ax < AP_PNUGIMBAL_NUM_AXES; ax++) {
+            ASSERT_FLOAT_EQ(a[ax], b[ax]);
+        }
+        // and it matches the closed form at that instant
+        if (t < (uint32_t)(2.0f * even.period() * 1000.0f)) {
+            const float want = Bench::AMPLITUDE_DEG *
+                sinf((float)M_2PI * ((float)t * 1.0e-3f) / even.period());
+            ASSERT_NEAR(want, a[AP_PNUGIMBAL_AXIS_ROLL], 1e-4f) << "at " << t << " ms";
+        }
+    }
+}
+
+TEST(PNUGimbalBench, B8_SequenceDurationIsThreeAxesOfTwoCyclesPlusSettling)
+{
+    const float rates[] = {2.0f, 5.0f, 10.0f, 20.0f, 30.0f};
+    for (float slew : rates) {
+        const Trace tr = run_profile(slew, 12.0f, 10);
+        ASSERT_TRUE(tr.done) << "slew " << slew;
+        const float per_axis = 2.0f * Bench::period_s(slew) * 1000.0f + Bench::SETTLE_MS;
+        EXPECT_NEAR(3.0f * per_axis, (float)tr.total_ms, 100.0f) << "slew " << slew;
+    }
+}
+
+TEST(PNUGimbalBench, B9_CompletionIsFinalAndNothingRestartsIt)
+{
+    Bench b;
+    const char *why = nullptr;
+    ASSERT_TRUE(b.start(0, 30.0f, 12.0f, why));
+    uint32_t t = 0;
+    for (; t < 200000; t += 10) {
+        float cmd[AP_PNUGIMBAL_NUM_AXES];
+        if (b.update(t, cmd) == Bench::Phase::DONE) { break; }
+    }
+    ASSERT_EQ(Bench::Phase::DONE, b.phase());
+
+    // a long time later, still done and still commanding exactly zero
+    for (uint32_t u = t; u < t + 600000; u += 1000) {
+        float cmd[AP_PNUGIMBAL_NUM_AXES];
+        ASSERT_EQ(Bench::Phase::DONE, b.update(u, cmd));
+        for (uint8_t a = 0; a < AP_PNUGIMBAL_NUM_AXES; a++) {
+            ASSERT_FLOAT_EQ(0.0f, cmd[a]);
+        }
+    }
+    // and it cannot be re-armed
+    EXPECT_FALSE(b.start(t + 700000, 30.0f, 12.0f, why));
+    EXPECT_STREQ("already run this session", why);
+}
+
+TEST(PNUGimbalBench, B10_AnInterruptedSequenceIsNotRetried)
+{
+    Bench b;
+    const char *why = nullptr;
+    ASSERT_TRUE(b.start(0, 5.0f, 12.0f, why));
+    float cmd[AP_PNUGIMBAL_NUM_AXES];
+    b.update(3000, cmd);
+    ASSERT_EQ(Bench::Phase::MOVING, b.phase());
+    // the session is torn down mid-profile, as a fault would do
+    EXPECT_FALSE(b.start(4000, 5.0f, 12.0f, why)) << "no automatic retry";
+}
+
+TEST(PNUGimbalBench, B11_ConfigurationIsRefusedRatherThanAdjusted)
+{
+    const char *why = nullptr;
+    Bench a;
+    EXPECT_FALSE(a.start(0, 0.0f, 12.0f, why));
+    EXPECT_STREQ("PNU_SLEW must be > 0", why);
+    Bench b;
+    EXPECT_FALSE(b.start(0, -5.0f, 12.0f, why));
+    Bench c;
+    EXPECT_FALSE(c.start(0, NAN, 12.0f, why));
+
+    // MVENV smaller than the profile is a conflict, NOT a reason to widen MVENV and NOT
+    // a reason to shrink the profile.  The default MVENV is 2 deg against a 10 deg
+    // amplitude, so the default configuration refuses - deliberately.
+    Bench d;
+    EXPECT_FALSE(d.start(0, 5.0f, 2.0f, why));
+    EXPECT_STREQ("PNU_MVENV too small for the 10 deg profile", why);
+    Bench e;
+    EXPECT_TRUE(e.start(0, 5.0f, 10.0f, why)) << "exactly the amplitude is enough";
+    Bench f;
+    EXPECT_FALSE(f.start(0, 5.0f, 9.99f, why));
+}
+
+TEST(PNUGimbalBench, B12_RefusedStaysRefusedAndCommandsNothing)
+{
+    Bench b;
+    const char *why = nullptr;
+    ASSERT_FALSE(b.start(0, 5.0f, 2.0f, why));
+    b.refuse();
+    for (uint32_t t = 0; t < 60000; t += 100) {
+        float cmd[AP_PNUGIMBAL_NUM_AXES];
+        ASSERT_EQ(Bench::Phase::REFUSED, b.update(t, cmd));
+        for (uint8_t a = 0; a < AP_PNUGIMBAL_NUM_AXES; a++) {
+            ASSERT_FLOAT_EQ(0.0f, cmd[a]);
+        }
+    }
+}
+
+TEST(PNUGimbalBench, B13_TheProductionBuildHasNoBenchOutput)
+{
+    // The two macros are separate, and the one that matters is ANDed with SITL.  This
+    // test runs in a build with neither set, which is what a production build is.
+    // THE PROPERTY THAT MATTERS HOLDS IN EVERY BUILD: output is authorised only where
+    // the board is SITL.  This file is compiled both ways - plain, and with
+    // PNU_GIMBAL_BENCH_MOVE=1 - and the assertion is the same one in both.
+    EXPECT_EQ(PNU_GIMBAL_BENCH_MOVE && (CONFIG_HAL_BOARD == HAL_BOARD_SITL),
+              PNU_GIMBAL_BENCH_OUTPUT != 0);
+    EXPECT_EQ(PNU_GIMBAL_BENCH_OUTPUT != 0, TestBackend::c2b_movement_permitted());
+#if !PNU_GIMBAL_BENCH_MOVE
+    EXPECT_FALSE(TestBackend::c2b_movement_permitted()) << "a production build";
+#endif
 }
 
 TEST(PNUGimbalC2B, S17_InvalidatingTheReferenceClearsEverySupervisionAccumulator)

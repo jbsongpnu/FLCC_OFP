@@ -1,6 +1,7 @@
 #pragma once
 
 #include "AP_PNUGimbal_config.h"
+#include "AP_PNUGimbal_BenchMove.h"
 
 #if AP_PNUGIMBAL_ENABLED
 
@@ -610,6 +611,12 @@ protected:
     // their approved stationary targets exactly as they are in READY.
     bool c2b_supervise(uint32_t now_ms, const bool moving[AP_PNUGIMBAL_NUM_AXES]);
 
+#if PNU_GIMBAL_BENCH_MOVE
+    // TEMPORARY, see AP_PNUGimbal_BenchMove.h.  Advances the profile and reports phase
+    // changes; fills offset_deg with the commanded offset from the stationary target.
+    // Returns true while a trajectory is running, which is what selects C2B_MOVING.
+    bool bench_tick(uint32_t now_ms, float offset_deg[AP_PNUGIMBAL_NUM_AXES]);
+#endif
 
     bool c2b_advance_stationary_target(uint8_t axis, float requested_rad,
                                        bool authorised, bool arrived, bool settled,
@@ -638,10 +645,10 @@ protected:
     // Unit tests drive the target bookkeeping by calling the semantic helpers directly.
     // THERE IS DELIBERATELY NO TEST HOOK THAT FLIPS THIS: a bypass compiled into
     // production firmware is the thing being prevented.
-    // STILL FALSE EVERYWHERE.  No parameter, no state and no feedback value reaches it:
-    // it takes no input at all.  C2B_MOVING is defined and supervised, and nothing in a
-    // production build can command a nonzero angle through it.
-    static bool c2b_movement_permitted(void) { return false; }
+    // STILL FALSE ON EVERY BUILD THAT CAN REACH A MOTOR.  PNU_GIMBAL_BENCH_OUTPUT is
+    // ANDed with the board being SITL, so this is a false constant in production and in
+    // every ChibiOS build, bench or not.  See AP_PNUGimbal_BenchMove.h.
+    static bool c2b_movement_permitted(void) { return PNU_GIMBAL_BENCH_OUTPUT != 0; }
 
     // The two states in which the C2-B supervision owns the axis.  C2-A's fixed-zero
     // watchdog is scoped out of exactly these and of nothing else.
@@ -1003,6 +1010,11 @@ protected:
     uint32_t    _c2b_stale_ticks[AP_PNUGIMBAL_NUM_AXES] = {};
     uint32_t    _c2b_stale_said_ms = 0;     // rate limit on the staleness report
     uint32_t    _c2b_osc_said_ms = 0;       // rate limit on the oscillation report
+#if PNU_GIMBAL_BENCH_MOVE
+    AP_PNUGimbal_BenchProfile _bench;       // TEMPORARY, see AP_PNUGimbal_BenchMove.h
+    AP_PNUGimbal_BenchProfile::Phase _bench_said = AP_PNUGimbal_BenchProfile::Phase::IDLE;
+    bool        _bench_settled = false;     // did the active axis reach zero in SETTLING
+#endif
     bool _probe_due[AP_PNUGIMBAL_NUM_AXES] = {};
 
 private:

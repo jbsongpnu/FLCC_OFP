@@ -1,0 +1,225 @@
+#pragma once
+
+// PNU : TEMPORARY C2-B BENCH MOVEMENT PROFILE.  DELETE THIS FILE AFTER THE BENCH TEST.
+//
+// GIMBAL-001 stage C2-B.  This is a TEMPORARY COMMAND SOURCE and nothing else.  It
+// exists to drive one fixed, known trajectory into the existing PNUGimbal command path
+// so that the stage 2 supervision can be exercised against a MOVING axis, which a
+// stationary command can never do.
+//
+// WHAT IT IS NOT: it is not stabilisation, not homing, not a mount interface, and not a
+// step towards any of them.  The eventual command source is AP_Mount, which already
+// calls AP_PNUGimbal_Backend::set_target() from AP_Mount_PNUGimbal::update().  This
+// class writes the SAME quantity through the SAME seam, so replacing it later removes a
+// source and adds a source - it does not touch command limiting, Pos-Vel encoding, CAN
+// transmission, feedback handling or supervision, none of which know it exists.
+//
+// HOW TO BUILD IT:
+//
+//     ./waf configure --board sitl --define PNU_GIMBAL_BENCH_MOVE=1
+//     ./waf copter
+//
+// HOW TO REMOVE IT, when the bench test is over:
+//
+//   1. delete this file and AP_PNUGimbal_BenchMove.cpp if one has been added,
+//   2. delete the four #if PNU_GIMBAL_BENCH_MOVE blocks in AP_PNUGimbal_Backend.cpp -
+//      the member, the start on C2B_READY entry, the target override and the phase
+//      report - and the two in AP_PNUGimbal_Backend.h,
+//   3. delete the #include of this header from AP_PNUGimbal_Backend.h and from
+//      tests/test_pnugimbal_backend.cpp,
+//   4. delete the B-series and Q-series tests from tests/test_pnugimbal_backend.cpp.
+//
+// Nothing else in the driver refers to it.
+
+#include "AP_PNUGimbal_config.h"
+#include <AP_HAL/AP_HAL_Boards.h>
+#include <AP_Math/AP_Math.h>
+
+// DEFAULT 0, AND THE WHOLE FEATURE IS BEHIND IT.  A production build does not merely
+// leave this unused - every method here is inline and nothing instantiates the class, so
+// no code is emitted at all.  Verified with arm-none-eabi-nm on the CubeOrangePlus
+// binary: no AP_PNUGimbal_BenchProfile symbol of any kind.
+#ifndef PNU_GIMBAL_BENCH_MOVE
+#define PNU_GIMBAL_BENCH_MOVE 0
+#endif
+
+// NO BUILD FLAG CAN MOVE A PHYSICAL MOTOR.  The output authorisation is ANDed with the
+// board being SITL, so a CubeOrangePlus build configured with PNU_GIMBAL_BENCH_MOVE=1
+// still transmits the stationary target: the profile runs, sequences and reports, and
+// the commanded angle never leaves the session-local zero.
+//
+// That is deliberate and it is the second gate, not a cautious reading of the first.
+// Authorising nonzero output on hardware is a SEPARATE REVIEWED CHANGE which also needs
+// the physical prerequisites - GIMBAL-006 torque protection, established clearance, and
+// hardware-justified supervision thresholds. None of those exist.
+//
+// IT CANNOT BE OVERRIDDEN.  The name is DERIVED, never accepted from the build: defining
+// it on the command line is a compile error rather than a way in.  So there is no
+// configuration of any hardware board - no define, no waf flag, no edit to a board file -
+// that authorises nonzero output. The only way to that is to change this file, which is
+// a reviewed change.
+#ifdef PNU_GIMBAL_BENCH_OUTPUT
+#error "PNU_GIMBAL_BENCH_OUTPUT is derived from the board and must not be defined externally"
+#endif
+#if PNU_GIMBAL_BENCH_MOVE && (CONFIG_HAL_BOARD == HAL_BOARD_SITL)
+#define PNU_GIMBAL_BENCH_OUTPUT 1
+#else
+#define PNU_GIMBAL_BENCH_OUTPUT 0
+#endif
+
+// And the belt to that brace: if the arithmetic above ever changes so that a non-SITL
+// board could reach 1, the build stops here rather than producing a firmware that moves.
+#if PNU_GIMBAL_BENCH_OUTPUT && (CONFIG_HAL_BOARD != HAL_BOARD_SITL)
+#error "bench movement output is only ever available in SITL"
+#endif
+
+// The generator itself is compiled unconditionally so that it can be unit tested without
+// a special build.  It holds no reference to the backend and touches no hardware; it is
+// a clock-driven function from (time, SLEW) to three angles.
+class AP_PNUGimbal_BenchProfile {
+public:
+    // FIXED BENCH CONSTANTS, NOT PARAMETERS.  A parameter is a thing an operator is
+    // invited to choose, and nobody has a basis for choosing any of these - they are the
+    // profile this one bench test runs, and they are written here so that reading the
+    // log tells you exactly what was commanded.
+    static constexpr float    AMPLITUDE_DEG = 10.0f;
+    static constexpr uint8_t  CYCLES        = 2;
+
+    // THE INTER-AXIS INTERVAL.  Long enough that each axis's supervision state is fully
+    // quiet before the next axis starts: it exceeds the 200 ms tracking dwell by an
+    // order of magnitude and equals the 2000 ms oscillation window, so no accumulator
+    // carries evidence from one axis into the next. It also puts an unmistakable
+    // stationary band between axes in the log, which is what makes a per-axis amplitude
+    // and phase measurement possible without guessing where one profile ended.
+    static constexpr uint32_t SETTLE_MS     = 2000;
+
+    enum class Phase : uint8_t {
+        IDLE     = 0,   // not started
+        MOVING   = 1,   // the active axis is following its sinusoid
+        SETTLING = 2,   // the active axis is commanded to zero and being watched
+        DONE     = 3,   // all three complete; everything commanded to zero
+        REFUSED  = 4,   // the configuration could not run the profile
+    };
+
+    // Roll, then Yaw, then Pitch.  One axis moves at a time; the other two are held at
+    // the session-local zero throughout.
+    static uint8_t order(uint8_t slot)
+    {
+        switch (slot) {
+        case 0:  return AP_PNUGIMBAL_AXIS_ROLL;
+        case 1:  return AP_PNUGIMBAL_AXIS_YAW;
+        default: return AP_PNUGIMBAL_AXIS_PITCH;
+        }
+    }
+
+    // T = 2*pi*A/SLEW, so the PEAK rate of the sinusoid is exactly SLEW.
+    //
+    // NOT T = 4*A/SLEW, which would make the MEAN absolute rate SLEW and the peak
+    // pi/2 times higher - for A = 10 deg and SLEW = 5 deg/s that is 7.854 deg/s of peak
+    // command rate against a 5 deg/s limit. The two differ by 57 % and only one of them
+    // can be called "consistent with SLEW".
+    static float period_s(float slew_degs)
+    {
+        if (!isfinite(slew_degs) || !is_positive(slew_degs)) {
+            return 0.0f;
+        }
+        return (float)M_2PI * AMPLITUDE_DEG / slew_degs;
+    }
+
+    // Returns false and sets reason if this configuration cannot run the profile.  The
+    // caller reports it; nothing is bypassed and no value is adjusted to make it fit.
+    bool start(uint32_t now_ms, float slew_degs, float env_deg, const char *&reason)
+    {
+        if (_started) {
+            // ONE SEQUENCE PER INITIALISATION SESSION.  Not restarted on completion, not
+            // retried after an interruption, and not re-armed by re-entering C2B_READY.
+            reason = "already run this session";
+            return false;
+        }
+        if (!isfinite(slew_degs) || !is_positive(slew_degs)) {
+            reason = "PNU_SLEW must be > 0";
+            return false;
+        }
+        if (!isfinite(env_deg) || (fabsf(env_deg) < AMPLITUDE_DEG)) {
+            // REPORTED, NOT BYPASSED AND NOT WIDENED.  The envelope is the operator's
+            // statement about how far this axis may travel. A profile that does not fit
+            // inside it is a configuration conflict, and the answer is to say so.
+            reason = "PNU_MVENV too small for the 10 deg profile";
+            return false;
+        }
+        _started = true;
+        _period_s = period_s(slew_degs);
+        _slot = 0;
+        _phase = Phase::MOVING;
+        _phase_ms = now_ms;
+        return true;
+    }
+
+    void refuse(void) { _started = true; _phase = Phase::REFUSED; }
+
+    // Fills target_deg with the commanded offset from the session-local zero for every
+    // axis - exactly zero for all but the active one - and returns the phase.
+    Phase update(uint32_t now_ms, float target_deg[AP_PNUGIMBAL_NUM_AXES])
+    {
+        for (uint8_t axis = 0; axis < AP_PNUGIMBAL_NUM_AXES; axis++) {
+            target_deg[axis] = 0.0f;
+        }
+        switch (_phase) {
+        case Phase::MOVING: {
+            const float t_s = (float)(now_ms - _phase_ms) * 1.0e-3f;
+            const float end_s = (float)CYCLES * _period_s;
+            if (!is_positive(_period_s) || (t_s >= end_s)) {
+                // EXACTLY ZERO, WRITTEN RATHER THAN EVALUATED.  sin(2*pi*CYCLES) is not
+                // 0.0f in float arithmetic - at CYCLES = 2 it is about -1.7e-7 rad of
+                // argument error, which is small but is not zero, and the end of a
+                // profile is precisely where an exact number matters.
+                _phase = Phase::SETTLING;
+                _phase_ms = now_ms;
+                break;
+            }
+            target_deg[order(_slot)] =
+                AMPLITUDE_DEG * sinf((float)M_2PI * t_s / _period_s);
+            break;
+        }
+        case Phase::SETTLING:
+            if ((now_ms - _phase_ms) >= SETTLE_MS) {
+                _slot++;
+                if (_slot >= AP_PNUGIMBAL_NUM_AXES) {
+                    _phase = Phase::DONE;
+                } else {
+                    _phase = Phase::MOVING;
+                }
+                _phase_ms = now_ms;
+            }
+            break;
+        case Phase::IDLE:
+        case Phase::DONE:
+        case Phase::REFUSED:
+            break;
+        }
+        return _phase;
+    }
+
+    // True while the active axis is FOLLOWING a trajectory or still RECOVERING from
+    // one.  Both are the same question for supervision: the axis has somewhere to get
+    // to and has not got there yet, so a lag is 2A's business with its dwell and not the
+    // hold rule's, which has no dwell at all.  The settle window is exactly the interval
+    // in which a just-finished axis is still closing on zero.
+    bool     axis_under_trajectory(void) const
+    {
+        return (_phase == Phase::MOVING) || (_phase == Phase::SETTLING);
+    }
+
+    Phase    phase(void) const      { return _phase; }
+    uint8_t  slot(void) const       { return _slot; }
+    uint8_t  active_axis(void) const { return order(_slot); }
+    float    period(void) const     { return _period_s; }
+    bool     started(void) const    { return _started; }
+
+private:
+    Phase    _phase = Phase::IDLE;
+    bool     _started = false;
+    uint8_t  _slot = 0;
+    float    _period_s = 0.0f;
+    uint32_t _phase_ms = 0;
+};

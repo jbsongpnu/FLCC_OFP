@@ -708,6 +708,27 @@ void AP_PNUGimbal_Backend::run_state_machine(void)
             // follows target directly - which is correct for a stationary target and is
             // why entering this state cannot produce a step.
             float bench_deg[AP_PNUGIMBAL_NUM_AXES] = {};
+#if PNU_GIMBAL_BENCH_MOVE
+            // THE PROFILE OWNS THE STATE, because the profile is what knows whether a
+            // trajectory is running.  READY holds the approved stationary target; MOVING
+            // executes a trajectory on ONE axis while the other two hold theirs.
+            const bool moving = bench_tick(now_ms, bench_deg);
+            if (!c2b_movement_permitted()) {
+                // A HARDWARE BENCH BUILD.  The profile still runs, sequences and reports,
+                // and not one degree of it reaches a target.  PNU_GIMBAL_BENCH_OUTPUT is
+                // ANDed with the board being SITL precisely so this cannot be configured
+                // away; see AP_PNUGimbal_BenchMove.h.
+                for (uint8_t axis = 0; axis < AP_PNUGIMBAL_NUM_AXES; axis++) {
+                    bench_deg[axis] = 0.0f;
+                }
+            } else {
+                const State want = moving ? State::C2B_MOVING : State::C2B_READY;
+                if (_state != want) {
+                    set_state(want, moving ? "C2B trajectory start"
+                                           : "C2B trajectory complete");
+                }
+            }
+#endif
             for (uint8_t axis = 0; axis < AP_PNUGIMBAL_NUM_AXES; axis++) {
                 auto &state = _axis[axis];
                 // THE PROFILE IS AN OFFSET FROM THE APPROVED STATIONARY TARGET, which in
@@ -729,6 +750,26 @@ void AP_PNUGimbal_Backend::run_state_machine(void)
             // STAGE 2 SUPERVISION.  It runs here, against a stationary command, because
             // that is the only command stage 2 can produce.
             bool axis_moving[AP_PNUGIMBAL_NUM_AXES] = {};
+#if PNU_GIMBAL_BENCH_MOVE
+            // EXACTLY ONE AXIS AT A TIME.  The other two are supervised against their
+            // approved stationary targets here just as they are in READY - a held axis
+            // is a held axis whether or not a different axis happens to be moving.
+            //
+            // IT COVERS THE SETTLE WINDOW AS WELL AS THE MOVE.  When a profile ends the
+            // command snaps to exactly zero while the axis is still travelling, so for a
+            // moment it is legitimately far from a stationary command - measured at
+            // 0.53 deg at SLEW = 5, which the 0.5 deg hold rule faulted INSTANTLY,
+            // because the hold rule is the one check with no dwell. The settle window is
+            // precisely the interval in which that is expected, so for its duration the
+            // axis stays under trajectory supervision: tracking error still applies with
+            // its 1.0 deg tolerance and 200 ms dwell, the envelope and freshness rules
+            // still apply, and an axis that is genuinely stuck still faults. What does
+            // not apply is a dwell-free hold check against an axis that was told to be
+            // somewhere else a few milliseconds ago.
+            if (_bench.axis_under_trajectory()) {
+                axis_moving[_bench.active_axis()] = true;
+            }
+#endif
             if (!c2b_supervise(now_ms, axis_moving)) {
                 return;     // already faulted
             }
@@ -746,6 +787,35 @@ void AP_PNUGimbal_Backend::run_state_machine(void)
         // being commanded, so this transition moves nothing.
         if (c2b_ready_allowed()) {
             set_state(State::C2B_READY, "C2B reference valid");
+#if PNU_GIMBAL_BENCH_MOVE
+            // TEMPORARY BENCH PROFILE, see AP_PNUGimbal_BenchMove.h.  Started here and
+            // nowhere else: there is no request interface, no trigger parameter and no
+            // way to ask for it twice - entry into C2B_READY after an authorised
+            // initialisation is the whole of the condition, and the profile's own latch
+            // means a second entry cannot re-arm it.
+            {
+                const char *why = nullptr;
+                const float env_deg = _frontend.get_gimbal_move_env_deg();
+                const float slew_degs = _frontend.get_slew_rate_degs();
+                if (_bench.start(now_ms, slew_degs, env_deg, why)) {
+                    GCS_SEND_TEXT(MAV_SEVERITY_INFO,
+                                  "PNUGimbal: C2B bench sine A=%.0f deg x%u, SLEW %.0f, "
+                                  "T %.2f s", (double)AP_PNUGimbal_BenchProfile::AMPLITUDE_DEG,
+                                  (unsigned)AP_PNUGimbal_BenchProfile::CYCLES,
+                                  (double)slew_degs, (double)_bench.period());
+                    GCS_SEND_TEXT(MAV_SEVERITY_INFO,
+                                  "PNUGimbal: C2B bench PVEL %.0f, MVENV %.0f, order "
+                                  "roll-yaw-pitch",
+                                  (double)_frontend.get_posvel_speed_degs(),
+                                  (double)env_deg);
+                } else {
+                    // REPORTED AND REFUSED.  Nothing is widened to make the profile fit.
+                    _bench.refuse();
+                    GCS_SEND_TEXT(MAV_SEVERITY_WARNING,
+                                  "PNUGimbal: C2B bench profile refused - %s", why);
+                }
+            }
+#endif
         }
         return;
 
@@ -1986,6 +2056,64 @@ bool AP_PNUGimbal_Backend::effort_stall(float torque_nm, float moved_rad, bool f
     return (st.accum_ms >= dwell_ms);
 }
 
+#if PNU_GIMBAL_BENCH_MOVE
+bool AP_PNUGimbal_Backend::bench_tick(uint32_t now_ms,
+                                      float offset_deg[AP_PNUGIMBAL_NUM_AXES])
+{
+    using Phase = AP_PNUGimbal_BenchProfile::Phase;
+    const uint8_t was_slot = _bench.slot();
+    const Phase was = _bench.phase();
+    const Phase now = _bench.update(now_ms, offset_deg);
+
+    // SETTLING IS WATCHED, NOT ASSUMED.  Reaching the end of the profile timer says the
+    // COMMAND returned to zero. Whether the AXIS did is a different statement, and the
+    // only evidence for it is the measurement.
+    if (now == Phase::SETTLING) {
+        const uint8_t axis = _bench.active_axis();
+        const AP_PNUGimbal_Feedback &fb = _axis[axis].feedback;
+        const float err_deg = degrees(fb.position_rad - c2b_stationary_target(axis));
+        if (fb.valid && (fabsf(err_deg) <= AP_PNUGIMBAL_C2B_HOLD_TOL_DEG)) {
+            _bench_settled = true;
+        }
+    }
+
+    if (now == was) {
+        return (now == Phase::MOVING);
+    }
+
+    // THE SETTLE RESULT IS REPORTED BEFORE THE NEXT AXIS CLEARS IT.  Ordering these the
+    // other way round reported every axis but the last as "NOT settled", because the
+    // same tick that closes one settle window opens the next movement.
+    if ((was == Phase::SETTLING) && ((_bench.slot() != was_slot) || (now == Phase::DONE))) {
+        const uint8_t done_axis = AP_PNUGimbal_BenchProfile::order(was_slot);
+        GCS_SEND_TEXT(_bench_settled ? MAV_SEVERITY_INFO : MAV_SEVERITY_WARNING,
+                      "PNUGimbal: C2B bench %s profile complete, %s at zero",
+                      axis_name(done_axis), _bench_settled ? "settled" : "NOT settled");
+    }
+
+    switch (now) {
+    case Phase::MOVING:
+        GCS_SEND_TEXT(MAV_SEVERITY_INFO, "PNUGimbal: C2B bench %s start",
+                      axis_name(_bench.active_axis()));
+        _bench_settled = false;
+        break;
+    case Phase::SETTLING:
+        // The axis just reached the end of its two cycles.  Its result is reported when
+        // the settle window closes, above, because that is when there is a result.
+        break;
+    case Phase::DONE:
+    case Phase::REFUSED:
+    case Phase::IDLE:
+        break;
+    }
+    if (now == Phase::DONE) {
+        GCS_SEND_TEXT(MAV_SEVERITY_INFO,
+                      "PNUGimbal: C2B bench sequence complete, all axes holding zero");
+    }
+    _bench_said = now;
+    return (now == Phase::MOVING);
+}
+#endif  // PNU_GIMBAL_BENCH_MOVE
 
 bool AP_PNUGimbal_Backend::c2b_supervise(uint32_t now_ms,
                                          const bool moving[AP_PNUGIMBAL_NUM_AXES])
