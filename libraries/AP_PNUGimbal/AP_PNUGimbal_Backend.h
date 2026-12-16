@@ -605,7 +605,11 @@ protected:
     // can complete.  The new target is the REQUESTED one, never the measured one.
     // Run every applicable supervision function for one tick of C2B_READY and report.
     // Returns false once it has faulted, like zero_diag_watch() above it.
-    bool c2b_supervise(uint32_t now_ms);
+    // moving[] marks the axes following a trajectory.  During C2B_MOVING exactly one is
+    // set; in C2B_READY none is, and the inactive axes of a move are supervised against
+    // their approved stationary targets exactly as they are in READY.
+    bool c2b_supervise(uint32_t now_ms, const bool moving[AP_PNUGIMBAL_NUM_AXES]);
+
 
     bool c2b_advance_stationary_target(uint8_t axis, float requested_rad,
                                        bool authorised, bool arrived, bool settled,
@@ -634,7 +638,17 @@ protected:
     // Unit tests drive the target bookkeeping by calling the semantic helpers directly.
     // THERE IS DELIBERATELY NO TEST HOOK THAT FLIPS THIS: a bypass compiled into
     // production firmware is the thing being prevented.
+    // STILL FALSE EVERYWHERE.  No parameter, no state and no feedback value reaches it:
+    // it takes no input at all.  C2B_MOVING is defined and supervised, and nothing in a
+    // production build can command a nonzero angle through it.
     static bool c2b_movement_permitted(void) { return false; }
+
+    // The two states in which the C2-B supervision owns the axis.  C2-A's fixed-zero
+    // watchdog is scoped out of exactly these and of nothing else.
+    static bool c2b_state(State st)
+    {
+        return (st == State::C2B_READY) || (st == State::C2B_MOVING);
+    }
 
     // ---- GIMBAL-001 stage C2-B, stage 2: supervision -------------------------------
     //
@@ -659,21 +673,19 @@ protected:
     struct TrackState {
         uint32_t accum_ms = 0;      // fresh violating time accumulated
         uint32_t last_ms = 0;       // when the previous fresh violating sample arrived
-        uint32_t last_cnt = 0;      // which sample that was, so one is not counted twice
+        uint32_t last_cnt = 0;      // feedback.frame_cnt of that sample
         // AN EXPLICIT FLAG RATHER THAN last_ms == 0.  A sentinel that collides with a
         // legal input is a bug waiting for the input: AP_HAL::millis() really is 0 for
         // the first millisecond after boot, and a test that starts its clock at 0 - as
         // ours do - silently loses its first interval.  Found by exactly that.
         bool     armed = false;
     };
-    // fb_cnt identifies the MEASUREMENT, not the tick.  A sample stays fresh for as long
-    // as the freshness bound allows, so the driver reads the same one on several
-    // consecutive ticks; charging each of those would let a single measurement complete a
-    // dwell shorter than the freshness bound.
+    // fb_cnt is feedback.frame_cnt: the dwell advances only when a DISTINCT sample has
+    // arrived, so re-reading one measurement cannot complete it however often the driver
+    // ticks.  The same counter the homing stall detector already uses.
     static bool track_error_fault(float cmd_rad, float meas_rad, bool fb_fresh,
-                                  uint32_t fb_cnt, float tol_rad,
-                                  uint32_t dwell_ms, uint32_t now_ms,
-                                  TrackState &st);
+                                  uint32_t fb_cnt, float tol_rad, uint32_t dwell_ms,
+                                  uint32_t now_ms, TrackState &st);
 
     // 2B.  Movement inconsistent with the authorised command.  Separate from 2A because a
     // large lag and a movement in the wrong direction are different failures with
@@ -684,9 +696,14 @@ protected:
         WRONG_WAY     = 2,      // the axis moved against the commanded direction
         OVERRUN       = 3,      // the axis went past the final requested target
     };
+    // cmd_moving says whether this axis is being commanded along a trajectory.  IT IS
+    // A STATEMENT ABOUT THE STATE, NOT ABOUT cmd_step.  A smooth trajectory's
+    // instantaneous step passes through zero at every extremum, so inferring "the
+    // command is stationary" from one tick's step calls a moving axis stationary twice
+    // per cycle - and then judges its legitimate lag against the hold tolerance.
     static MoveVerdict move_judge(float cmd_rad, float prev_cmd_rad,
                                   float meas_rad, float prev_meas_rad,
-                                  float final_rad, bool fb_fresh,
+                                  float final_rad, bool fb_fresh, bool cmd_moving,
                                   float hold_tol_rad, float dir_tol_rad,
                                   float overrun_tol_rad);
 
@@ -981,6 +998,7 @@ protected:
     TrackState  _c2b_track[AP_PNUGIMBAL_NUM_AXES];
     OscState    _c2b_osc[AP_PNUGIMBAL_NUM_AXES];
     float       _c2b_prev_meas_rad[AP_PNUGIMBAL_NUM_AXES] = {};
+    float       _c2b_prev_cmd_rad[AP_PNUGIMBAL_NUM_AXES] = {};
     bool        _c2b_prev_valid[AP_PNUGIMBAL_NUM_AXES] = {};
     uint32_t    _c2b_stale_ticks[AP_PNUGIMBAL_NUM_AXES] = {};
     uint32_t    _c2b_stale_said_ms = 0;     // rate limit on the staleness report

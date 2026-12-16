@@ -436,9 +436,10 @@ void AP_PNUGimbal_Backend::set_state(State state, const char *reason)
         break;
 
     case State::C2B_MOVING:
-        // UNREACHABLE IN STAGE 1.  c2b_movement_permitted() is a false constant and every
-        // path that could lead here consults it.  Named so the switch stays exhaustive
-        // and stage 2 has an obvious home.
+        // NO ENTRY ACTION.  Entering the moving state must not itself move anything: the
+        // trajectory is written by bench_tick() on the same tick, from a profile that
+        // begins at exactly zero offset, so the first commanded angle of a movement is
+        // the angle already being held.
         break;
 
     case State::RUN:
@@ -465,15 +466,6 @@ void AP_PNUGimbal_Backend::run_state_machine(void)
     const uint32_t now_ms = AP_HAL::millis();
 
     switch (_state) {
-
-    case State::C2B_MOVING:
-        // UNREACHABLE IN STAGE 1.  c2b_movement_permitted() is a false constant, nothing
-        // calls set_state(C2B_MOVING), and this case exists because -Werror=switch
-        // requires it.  BEING HERE AT ALL WOULD MEAN A DEFECT, so it faults rather than
-        // doing nothing: FAULT disables all three axes, which is the right answer to a
-        // state the driver has no supervision for.  Stage 2 replaces this body.
-        set_state(State::FAULT, "C2B_MOVING is not implemented");
-        return;
 
     case State::STANDBY:
         // GIMBAL-001 stage B.  The ONLY thing this state does is wait, and the only thing
@@ -640,6 +632,7 @@ void AP_PNUGimbal_Backend::run_state_machine(void)
     // own branch so it cannot accidentally be given fewer.  The armed abort, the
     // feedback-valid test, the status test and zero_diag_watch() all apply unchanged.
     case State::C2B_READY:
+    case State::C2B_MOVING:
         // GIMBAL-001 stage C2-A IS A DISARMED BENCH MODE.  healthy() is false for the whole
         // session so the vehicle should not get this far, but ARMING_SKIPCHK exists and an
         // operator who used it must not end up flying a mount that refuses every target.
@@ -665,8 +658,24 @@ void AP_PNUGimbal_Backend::run_state_machine(void)
                 return;
             }
         }
-        if (!zero_diag_watch()) {
-            return;
+        // WHICH SUPERVISION OWNS THE AXIS IS A PROPERTY OF THE STATE, not of what is
+        // convenient.  zero_diag_watch() asks "how far is this axis from 0.0", against a
+        // fixed 2 deg.  That is the correct question in HOLD and RUN, where C2-A commands
+        // zero permanently and therefore every displacement is unintended.  It is not a
+        // question that has an answer in the C2-B states, where the commanded angle is
+        // the approved stationary target or a trajectory and an axis is SUPPOSED to be
+        // somewhere other than 0.0.
+        //
+        // IT IS NOT DISABLED AND NOTHING IS LEFT UNSUPERVISED.  In the C2-B states
+        // c2b_supervise() runs instead, and while stationary it is STRICTER than what it
+        // replaces: 0.5 deg from the approved target against C2-A's 2 deg, plus a bound
+        // on where the measurement may be at all.  With CAN_Dn_PNU_GMOV = 0 - every build
+        // that has flown or sat on a bench - neither C2-B state is reachable and this is
+        // the same unconditional call it has always been.
+        if (!c2b_state(_state)) {
+            if (!zero_diag_watch()) {
+                return;
+            }
         }
         // C2-A's measurement does not stop at the end of the hold window, and it does not
         // run on as one total either: RUN gets its own windows, so "the link during the
@@ -679,7 +688,7 @@ void AP_PNUGimbal_Backend::run_state_machine(void)
             rate_open(now_ms, AP_PNUGIMBAL_RATE_PHASE_RUN);
         }
 
-        if (_state == State::C2B_READY) {
+        if (c2b_state(_state)) {
             // REVOCATION, TESTED ON EVERY TICK rather than assumed to be impossible.
             // Dropping back to RUN leaves the mount exactly where C2-A would have it -
             // holding the same angle, refusing the same mount targets - so losing C2-B
@@ -698,15 +707,29 @@ void AP_PNUGimbal_Backend::run_state_machine(void)
             // advance_commanded() runs in RUN only, so nothing slews here and commanded
             // follows target directly - which is correct for a stationary target and is
             // why entering this state cannot produce a step.
+            float bench_deg[AP_PNUGIMBAL_NUM_AXES] = {};
             for (uint8_t axis = 0; axis < AP_PNUGIMBAL_NUM_AXES; axis++) {
                 auto &state = _axis[axis];
-                state.target.position_rad = c2b_stationary_target(axis);
+                // THE PROFILE IS AN OFFSET FROM THE APPROVED STATIONARY TARGET, which in
+                // this stage is the session-local zero.  bench_deg is all zeros unless a
+                // bench build is running a profile, so for every other build this is the
+                // stationary assignment it always was.
+                state.target.position_rad = c2b_stationary_target(axis) +
+                                            radians(bench_deg[axis]);
                 state.target.velocity_rads = 0.0f;
+
+                // NO SECOND SLEW LIMIT.  advance_commanded() deliberately does not run in
+                // this state. The trajectory generator is itself rate limited - its peak
+                // rate IS PNU_SLEW by construction, T = 2*pi*A/SLEW - so passing it
+                // through the step limiter as well would clip it at every zero crossing,
+                // which is exactly where a sinusoid moves fastest, and turn a smooth
+                // command into a distorted one with accumulating phase lag.
                 state.commanded = state.target;
             }
             // STAGE 2 SUPERVISION.  It runs here, against a stationary command, because
             // that is the only command stage 2 can produce.
-            if (!c2b_supervise(now_ms)) {
+            bool axis_moving[AP_PNUGIMBAL_NUM_AXES] = {};
+            if (!c2b_supervise(now_ms, axis_moving)) {
                 return;     // already faulted
             }
 
@@ -1676,6 +1699,7 @@ bool AP_PNUGimbal_Backend::c2b_clear_reference(void)
         _c2b_osc[axis] = OscState{};
         _c2b_prev_valid[axis] = false;
         _c2b_stale_ticks[axis] = 0;
+        _c2b_prev_cmd_rad[axis] = 0.0f;
     }
     return true;
 }
@@ -1692,7 +1716,9 @@ void AP_PNUGimbal_Backend::c2b_set_reference(void)
                       (double)_frontend.get_gimbal_move_env_deg());
         // Said every session, because the parameter name reads like a capability.
         GCS_SEND_TEXT(MAV_SEVERITY_WARNING,
-                      "PNUGimbal: C2B supervision only - no movement can be requested");
+                      c2b_movement_permitted()
+                      ? "PNUGimbal: C2B BENCH BUILD - nonzero commands are authorised"
+                      : "PNUGimbal: C2B supervision only - no movement can be requested");
     }
 }
 
@@ -1700,6 +1726,15 @@ void AP_PNUGimbal_Backend::c2b_invalidate_reference(const char *reason)
 {
     if (!c2b_clear_reference()) {
         return;                 // idempotent, like invalidate_origin() around it
+    }
+    // SAID ONLY IF THE SETTING WAS SAID, which is _c2b_enabled - the same gate.  The
+    // reference is established on every successful zero sequence, because establishing it
+    // is a fact about the session and not a mode the operator has opted into, but with
+    // GMOV = 0 nobody was told it existed. Announcing its loss then reports losing
+    // something that was never announced, and puts a C2B line in the log of a plain C2-A
+    // run - which is exactly the diff a GMOV = 0 regression is looking for.
+    if (!_c2b_enabled) {
+        return;
     }
     GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "PNUGimbal: C2B reference lost - %s", reason);
 }
@@ -1776,7 +1811,7 @@ bool AP_PNUGimbal_Backend::track_error_fault(float cmd_rad, float meas_rad, bool
 AP_PNUGimbal_Backend::MoveVerdict
 AP_PNUGimbal_Backend::move_judge(float cmd_rad, float prev_cmd_rad,
                                  float meas_rad, float prev_meas_rad,
-                                 float final_rad, bool fb_fresh,
+                                 float final_rad, bool fb_fresh, bool cmd_moving,
                                  float hold_tol_rad, float dir_tol_rad,
                                  float overrun_tol_rad)
 {
@@ -1787,9 +1822,17 @@ AP_PNUGimbal_Backend::move_judge(float cmd_rad, float prev_cmd_rad,
     const float cmd_step = cmd_rad - prev_cmd_rad;
     const float meas_step = meas_rad - prev_meas_rad;
 
-    if (is_zero(cmd_step)) {
-        // STATIONARY COMMAND.  Measured against the commanded angle, which in C2-B is
-        // the APPROVED STATIONARY TARGET and not the immutable session zero - the two
+    if (!cmd_moving) {
+        // STATIONARY COMMAND - and the caller says so from the STATE, which is the only
+        // thing that knows.  This used to read is_zero(cmd_step), and that was wrong for
+        // the same reason the old wrong-way rule was: at the peak of a sinusoid the
+        // command rate passes through zero, consecutive commands round to the same
+        // float, and a perfectly healthy axis lagging by more than the hold tolerance
+        // was reported as having "left its hold".  Measured in SITL at 10 deg/s:
+        // "left its hold, err 0.92 deg, cmd step 0.000 deg".
+        //
+        // Measured against the commanded angle, which in C2-B is the APPROVED
+        // STATIONARY TARGET and not the immutable session zero - the two
         // differ as soon as a movement completes, and using the zero would read a
         // correctly held nonzero target as a fault.
         //
@@ -1800,13 +1843,25 @@ AP_PNUGimbal_Backend::move_judge(float cmd_rad, float prev_cmd_rad,
                                                           : MoveVerdict::OK;
     }
 
-    // MOVING COMMAND.  A lag is not a fault here - that is 2A's job, with a dwell.  What
-    // is a fault is travel AGAINST the commanded direction, which no amount of lag
-    // produces.
-    if ((cmd_step > 0.0f) && (meas_step < -dir_tol_rad)) {
-        return MoveVerdict::WRONG_WAY;
-    }
-    if ((cmd_step < 0.0f) && (meas_step > dir_tol_rad)) {
+    // MOVING COMMAND.  A lag is not a fault here - that is 2A's job, with a dwell.
+    // cmd_step may legitimately be zero on this tick, at an extremum of the trajectory;
+    // that is a moment of a movement, not a hold, and the branches below all degrade
+    // safely to OK when it is.
+    //
+    // OPPOSITE SIGNS ARE NOT ENOUGH, and the first version of this rule got that wrong.
+    // It read "travel against the commanded direction, which no amount of lag produces",
+    // and that claim is false the moment the command REVERSES: at the peak of a
+    // sinusoid the command turns while a lagging axis is still travelling the old way,
+    // so the signs oppose on every single reversal of a perfectly healthy axis.
+    // Measured in SITL at 30 deg/s, where one tick of lag is 0.3 rad/s against a
+    // 0.25 deg tolerance - it faulted the axis twice per cycle.
+    //
+    // The discriminator is whether the motion is making things WORSE.  An axis that is
+    // behind a command which has just turned around is closing on it, not running from
+    // it; a genuine wrong-way axis increases its distance from where it is told to be.
+    const bool opposed = ((cmd_step > 0.0f) && (meas_step < -dir_tol_rad)) ||
+                         ((cmd_step < 0.0f) && (meas_step > dir_tol_rad));
+    if (opposed && (fabsf(meas_rad - cmd_rad) > fabsf(prev_meas_rad - cmd_rad))) {
         return MoveVerdict::WRONG_WAY;
     }
 
@@ -1931,7 +1986,9 @@ bool AP_PNUGimbal_Backend::effort_stall(float torque_nm, float moved_rad, bool f
     return (st.accum_ms >= dwell_ms);
 }
 
-bool AP_PNUGimbal_Backend::c2b_supervise(uint32_t now_ms)
+
+bool AP_PNUGimbal_Backend::c2b_supervise(uint32_t now_ms,
+                                         const bool moving[AP_PNUGIMBAL_NUM_AXES])
 {
     // STAGE 2 INTEGRATION.  Everything here runs with a STATIONARY command, because that
     // is the only kind stage 1 and 2 can produce - c2b_movement_permitted() is false, so
@@ -1969,7 +2026,12 @@ bool AP_PNUGimbal_Backend::c2b_supervise(uint32_t now_ms)
             }
         }
 
-        const float cmd_rad = c2b_stationary_target(axis);
+        // THE TRAJECTORY COMMAND, NOT THE STATIONARY TARGET.  While nothing moves the
+        // two are the same number, so this changes nothing for stage 1 and 2; once a
+        // profile is running, comparing the measurement against the final target instead
+        // of against where the axis is told to be RIGHT NOW would report the whole
+        // remaining travel as tracking error.
+        const float cmd_rad = _axis[axis].commanded.position_rad;
         const float meas_rad = fb.position_rad;
         const float err_rad = meas_rad - cmd_rad;
 
@@ -1990,15 +2052,55 @@ bool AP_PNUGimbal_Backend::c2b_supervise(uint32_t now_ms)
         // HOLD_MOVED branch - measured against the APPROVED STATIONARY TARGET, not the
         // session zero, and with its own threshold rather than C2-A's.
         const float prev_meas = _c2b_prev_valid[axis] ? _c2b_prev_meas_rad[axis] : meas_rad;
-        const MoveVerdict mv = move_judge(cmd_rad, cmd_rad, meas_rad, prev_meas, cmd_rad,
-                                          fresh, radians(AP_PNUGIMBAL_C2B_HOLD_TOL_DEG),
+        const float prev_cmd = _c2b_prev_valid[axis] ? _c2b_prev_cmd_rad[axis] : cmd_rad;
+        const MoveVerdict mv = move_judge(cmd_rad, prev_cmd, meas_rad, prev_meas, cmd_rad,
+                                          fresh, moving[axis],
+                                          radians(AP_PNUGIMBAL_C2B_HOLD_TOL_DEG),
                                           radians(AP_PNUGIMBAL_C2B_DIR_TOL_DEG),
                                           radians(AP_PNUGIMBAL_C2B_OVERRUN_DEG));
         if (mv != MoveVerdict::OK) {
+            // WHICH RULE FIRED IS THE INTERESTING PART.  "unexpected movement" names a
+            // family; holding away from a stationary target, travelling against a moving
+            // command and running past the requested one are different failures with
+            // different causes, and a log that does not say which leaves the reader to
+            // guess from the number.
+            const char *what = (mv == MoveVerdict::HOLD_MOVED) ? "left its hold"
+                             : (mv == MoveVerdict::WRONG_WAY)  ? "moved the wrong way"
+                                                               : "overran";
             GCS_SEND_TEXT(MAV_SEVERITY_CRITICAL,
-                          "PNUGimbal: C2B %s moved %.2f deg from its approved target",
-                          axis_name(axis), (double)degrees(err_rad));
+                          "PNUGimbal: C2B %s %s, err %.2f deg, cmd step %.3f deg",
+                          axis_name(axis), what, (double)degrees(err_rad),
+                          (double)degrees(cmd_rad - prev_cmd));
             report_axis_fault(axis, "C2B unexpected movement");
+            return false;
+        }
+
+        // 2D ON THE MEASURED SIDE.  The envelope bounds where the axis may BE, not only
+        // what may be asked of it, and in the C2-B states this is what stands in for the
+        // fixed-zero watchdog that no longer runs here. Same helper the request path
+        // uses, applied to the measurement.
+        //
+        // THE BOUND IS MVENV PLUS THE EXISTING OVERRUN ALLOWANCE, and that is a boundary
+        // decision rather than slack.  A trajectory is permitted to command exactly
+        // MVENV; an axis sitting at MVENV reports a measurement that is quantised to the
+        // nearest 0.0021 deg and may have overshot by a little, so testing the
+        // measurement against MVENV itself would fault an axis for being exactly where
+        // it was lawfully told to go.  AP_PNUGIMBAL_C2B_OVERRUN_DEG is already the
+        // driver's answer to "how far beyond the commanded angle is not yet a fault", so
+        // it is reused rather than a new number invented.
+        //
+        // MVENV IS NOT MECHANICAL-STOP PROTECTION. It is provisional software
+        // supervision of a relative angle, it knows nothing about the structure, and
+        // GIMBAL-007 is open.
+        const float env_rad = radians(_frontend.get_gimbal_move_env_deg() +
+                                      AP_PNUGIMBAL_C2B_OVERRUN_DEG);
+        if (fresh && !envelope_ok(meas_rad, _c2b_zero_rad[axis], env_rad)) {
+            GCS_SEND_TEXT(MAV_SEVERITY_CRITICAL,
+                          "PNUGimbal: C2B %s at %.2f deg, outside the %.1f deg envelope",
+                          axis_name(axis),
+                          (double)degrees(meas_rad - _c2b_zero_rad[axis]),
+                          (double)_frontend.get_gimbal_move_env_deg());
+            report_axis_fault(axis, "C2B envelope exceeded");
             return false;
         }
 
@@ -2025,6 +2127,7 @@ bool AP_PNUGimbal_Backend::c2b_supervise(uint32_t now_ms)
 
         if (fresh) {
             _c2b_prev_meas_rad[axis] = meas_rad;
+            _c2b_prev_cmd_rad[axis] = cmd_rad;
             _c2b_prev_valid[axis] = true;
         }
     }

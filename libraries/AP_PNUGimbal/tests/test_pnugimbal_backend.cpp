@@ -994,10 +994,12 @@ TEST(PNUGimbalC2BMove, U1_MovingWhileHoldingAStationaryTarget)
     // read as a 5 deg fault.
     EXPECT_EQ(TestBackend::MoveVerdict::OK,
               TestBackend::move_judge(radians(5.0f), radians(5.0f), radians(5.1f),
-                                      radians(5.1f), radians(5.0f), true, hold, dir, over));
+                                      radians(5.1f), radians(5.0f), true, false,
+                                      hold, dir, over));
     EXPECT_EQ(TestBackend::MoveVerdict::HOLD_MOVED,
               TestBackend::move_judge(radians(5.0f), radians(5.0f), radians(6.0f),
-                                      radians(5.1f), radians(5.0f), true, hold, dir, over));
+                                      radians(5.1f), radians(5.0f), true, false,
+                                      hold, dir, over));
 }
 
 TEST(PNUGimbalC2BMove, U2_MovementAgainstTheCommandedDirection)
@@ -1006,11 +1008,13 @@ TEST(PNUGimbalC2BMove, U2_MovementAgainstTheCommandedDirection)
     // commanded forward, measured went backward
     EXPECT_EQ(TestBackend::MoveVerdict::WRONG_WAY,
               TestBackend::move_judge(radians(2.0f), radians(1.0f), radians(0.0f),
-                                      radians(1.0f), radians(5.0f), true, hold, dir, over));
+                                      radians(1.0f), radians(5.0f), true, true,
+                                      hold, dir, over));
     // commanded backward, measured went forward
     EXPECT_EQ(TestBackend::MoveVerdict::WRONG_WAY,
               TestBackend::move_judge(radians(1.0f), radians(2.0f), radians(2.0f),
-                                      radians(1.0f), radians(-5.0f), true, hold, dir, over));
+                                      radians(1.0f), radians(-5.0f), true, true,
+                                      hold, dir, over));
 }
 
 TEST(PNUGimbalC2BMove, U3_LagIsNotAWrongDirectionFault)
@@ -1020,7 +1024,8 @@ TEST(PNUGimbalC2BMove, U3_LagIsNotAWrongDirectionFault)
     // one's.  Collapsing the two would make every slow axis look like a runaway.
     EXPECT_EQ(TestBackend::MoveVerdict::OK,
               TestBackend::move_judge(radians(2.0f), radians(1.0f), radians(0.2f),
-                                      radians(0.19f), radians(5.0f), true, hold, dir, over));
+                                      radians(0.19f), radians(5.0f), true, true,
+                                      hold, dir, over));
 }
 
 TEST(PNUGimbalC2BMove, U4_PastTheRequestedTarget)
@@ -1028,21 +1033,25 @@ TEST(PNUGimbalC2BMove, U4_PastTheRequestedTarget)
     const float hold = radians(0.5f), dir = radians(0.25f), over = radians(0.5f);
     EXPECT_EQ(TestBackend::MoveVerdict::OK,
               TestBackend::move_judge(radians(5.0f), radians(4.0f), radians(5.3f),
-                                      radians(4.9f), radians(5.0f), true, hold, dir, over))
+                                      radians(4.9f), radians(5.0f), true, true,
+                                      hold, dir, over))
         << "inside the overshoot margin";
     EXPECT_EQ(TestBackend::MoveVerdict::OVERRUN,
               TestBackend::move_judge(radians(5.0f), radians(4.0f), radians(6.0f),
-                                      radians(4.9f), radians(5.0f), true, hold, dir, over));
+                                      radians(4.9f), radians(5.0f), true, true,
+                                      hold, dir, over));
 }
 
 TEST(PNUGimbalC2BMove, U5_StaleOrBrokenInputJudgesNothing)
 {
     const float hold = radians(0.5f), dir = radians(0.25f), over = radians(0.5f);
     EXPECT_EQ(TestBackend::MoveVerdict::OK,
-              TestBackend::move_judge(0.0f, 0.0f, radians(90.0f), 0.0f, 0.0f, false, hold, dir, over))
+              TestBackend::move_judge(0.0f, 0.0f, radians(90.0f), 0.0f, 0.0f, false,
+                                      false, hold, dir, over))
         << "a stale sample is the freshness rule's business, not this one's";
     EXPECT_EQ(TestBackend::MoveVerdict::OK,
-              TestBackend::move_judge(0.0f, 0.0f, NAN, 0.0f, 0.0f, true, hold, dir, over));
+              TestBackend::move_judge(0.0f, 0.0f, NAN, 0.0f, 0.0f, true, false,
+                                      hold, dir, over));
 }
 
 // ---- 2C feedback freshness -------------------------------------------------
