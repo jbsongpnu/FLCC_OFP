@@ -101,6 +101,20 @@ public:
     // is no accessor that makes c2b_movement_permitted() true, because a bypass that
     // exists for the tests is a bypass compiled into the firmware.
     using AP_PNUGimbal_Backend::c2b_movement_permitted;
+    // Stage 2 supervision.  Pure statics, republished so the tests can supply their own
+    // thresholds rather than inherit the provisional constants - which is the point of
+    // taking them as arguments.
+    using AP_PNUGimbal_Backend::track_error_fault;
+    using AP_PNUGimbal_Backend::move_judge;
+    using AP_PNUGimbal_Backend::fb_fresh_enough;
+    using AP_PNUGimbal_Backend::envelope_ok;
+    using AP_PNUGimbal_Backend::osc_judge;
+    using AP_PNUGimbal_Backend::effort_stall;
+    using AP_PNUGimbal_Backend::TrackState;
+    using AP_PNUGimbal_Backend::MoveVerdict;
+    using AP_PNUGimbal_Backend::OscState;
+    using AP_PNUGimbal_Backend::OscVerdict;
+    using AP_PNUGimbal_Backend::EffortState;
     bool c2b_establish(void) { return c2b_establish_reference(); }
     bool c2b_clear(void) { return c2b_clear_reference(); }
     bool c2b_ref_valid(void) const { return _c2b_ref_valid; }
@@ -755,6 +769,464 @@ TEST(PNUGimbalC2B, S16_RevokingDoesNotChangeTheTransmittedTarget)
     }
     gimbal().set_gzro(false);
     c2b_reset();
+}
+
+// ---------------------------------------------------------------------------
+// GIMBAL-001 stage C2-B, STAGE 2 : the supervision helpers.
+//
+// Every threshold below is SUPPLIED BY THE TEST, not taken from the production
+// constants - those are provisional and simulation-only, and a test that asserted them
+// would be pinning a number nobody has justified.  What is pinned here is behaviour.
+// ---------------------------------------------------------------------------
+
+static const float TOL = radians(1.0f);
+
+// ---- 2A tracking error ----------------------------------------------------
+
+TEST(PNUGimbalC2BTrack, T1_InsideToleranceNeverFaults)
+{
+    TestBackend::TrackState st;
+    for (uint32_t t = 0; t < 5000; t += 10) {
+        EXPECT_FALSE(TestBackend::track_error_fault(0.0f, radians(0.9f), true, TOL, 200, t, st));
+    }
+    EXPECT_EQ(0u, st.accum_ms);
+}
+
+TEST(PNUGimbalC2BTrack, T2_SustainedErrorFaultsAfterTheDwellAndNotBefore)
+{
+    TestBackend::TrackState st;
+    // the first violating sample starts the interval and cannot itself fault: there is
+    // no elapsed time to measure yet
+    EXPECT_FALSE(TestBackend::track_error_fault(0.0f, radians(5.0f), true, TOL, 200, 1000, st));
+    EXPECT_FALSE(TestBackend::track_error_fault(0.0f, radians(5.0f), true, TOL, 200, 1100, st));
+    EXPECT_FALSE(TestBackend::track_error_fault(0.0f, radians(5.0f), true, TOL, 200, 1190, st))
+        << "190 ms accumulated, still under the 200 ms dwell";
+    EXPECT_TRUE(TestBackend::track_error_fault(0.0f, radians(5.0f), true, TOL, 200, 1210, st));
+    EXPECT_GE(st.accum_ms, 200u);
+}
+
+TEST(PNUGimbalC2BTrack, T3_TheDwellIsRealTimeNotSampleCount)
+{
+    // SAME ELAPSED TIME, TEN TIMES THE RATE.  A sample-counting dwell would fault ten
+    // times sooner here; this one must not.
+    TestBackend::TrackState slow, fast;
+    bool slow_fault = false, fast_fault = false;
+    for (uint32_t t = 0; t <= 150; t += 50) {
+        slow_fault |= TestBackend::track_error_fault(0.0f, radians(5.0f), true, TOL, 200, t, slow);
+    }
+    for (uint32_t t = 0; t <= 150; t += 5) {
+        fast_fault |= TestBackend::track_error_fault(0.0f, radians(5.0f), true, TOL, 200, t, fast);
+    }
+    EXPECT_FALSE(slow_fault);
+    EXPECT_FALSE(fast_fault) << "150 ms is 150 ms whatever the update rate";
+    EXPECT_EQ(slow.accum_ms, fast.accum_ms);
+}
+
+TEST(PNUGimbalC2BTrack, T4_AnIntermittentExcursionNeverAccumulates)
+{
+    TestBackend::TrackState st;
+    bool faulted = false;
+    // violating, then in tolerance, repeatedly, for far longer than the dwell
+    for (uint32_t t = 0; t < 4000; t += 100) {
+        faulted |= TestBackend::track_error_fault(0.0f, radians(5.0f), true, TOL, 200, t, st);
+        faulted |= TestBackend::track_error_fault(0.0f, radians(0.1f), true, TOL, 200, t + 10, st);
+    }
+    EXPECT_FALSE(faulted) << "a transient that keeps clearing is not a sustained error";
+    EXPECT_EQ(0u, st.accum_ms);
+}
+
+TEST(PNUGimbalC2BTrack, T5_StaleFeedbackCannotCompleteTheDwell)
+{
+    TestBackend::TrackState st;
+    TestBackend::track_error_fault(0.0f, radians(5.0f), true, TOL, 200, 1000, st);
+    TestBackend::track_error_fault(0.0f, radians(5.0f), true, TOL, 200, 1050, st);
+    EXPECT_EQ(50u, st.accum_ms);
+
+    // A LONG GAP WITH NOTHING OBSERVED.  Ten seconds of it must add nothing, because
+    // the axis was not being watched - that is the whole rule.
+    EXPECT_FALSE(TestBackend::track_error_fault(0.0f, radians(5.0f), false, TOL, 200, 11000, st));
+    EXPECT_EQ(50u, st.accum_ms) << "unobserved time must not count";
+
+    // and the first fresh sample after the gap restarts the interval rather than
+    // charging the whole gap to it
+    EXPECT_FALSE(TestBackend::track_error_fault(0.0f, radians(5.0f), true, TOL, 200, 11010, st));
+    EXPECT_EQ(50u, st.accum_ms);
+    EXPECT_FALSE(TestBackend::track_error_fault(0.0f, radians(5.0f), true, TOL, 200, 11060, st));
+    EXPECT_EQ(100u, st.accum_ms);
+}
+
+TEST(PNUGimbalC2BTrack, T6_AGapDoesNotEraseARealSustainedError)
+{
+    TestBackend::TrackState st;
+    for (uint32_t t = 1000; t <= 1150; t += 50) {
+        TestBackend::track_error_fault(0.0f, radians(5.0f), true, TOL, 200, t, st);
+    }
+    EXPECT_EQ(150u, st.accum_ms);
+    TestBackend::track_error_fault(0.0f, radians(5.0f), false, TOL, 200, 1200, st);
+    TestBackend::track_error_fault(0.0f, radians(5.0f), true, TOL, 200, 1250, st);
+    EXPECT_TRUE(TestBackend::track_error_fault(0.0f, radians(5.0f), true, TOL, 200, 1310, st))
+        << "the error was there before the gap and after it";
+}
+
+TEST(PNUGimbalC2BTrack, T7_BothDirectionsAndTheBoundaryItself)
+{
+    TestBackend::TrackState pos, neg, edge;
+    bool pf = false, nf = false, ef = false;
+    for (uint32_t t = 0; t <= 400; t += 50) {
+        pf |= TestBackend::track_error_fault(0.0f, radians(5.0f), true, TOL, 200, t, pos);
+        nf |= TestBackend::track_error_fault(0.0f, radians(-5.0f), true, TOL, 200, t, neg);
+        // EXACTLY at tolerance is inside it - the comparison is <=, so a boundary sample
+        // is not a violation
+        ef |= TestBackend::track_error_fault(0.0f, TOL, true, TOL, 200, t, edge);
+    }
+    EXPECT_TRUE(pf);
+    EXPECT_TRUE(nf) << "a negative error is the same magnitude of failure";
+    EXPECT_FALSE(ef) << "exactly at tolerance is in tolerance";
+}
+
+TEST(PNUGimbalC2BTrack, T8_NonFiniteInputIsNotATrackingError)
+{
+    TestBackend::TrackState st;
+    const float nan_f = NAN;
+    for (uint32_t t = 0; t <= 2000; t += 50) {
+        EXPECT_FALSE(TestBackend::track_error_fault(0.0f, nan_f, true, TOL, 200, t, st));
+    }
+    EXPECT_EQ(0u, st.accum_ms) << "a broken input must not fault the axis";
+}
+
+TEST(PNUGimbalC2BTrack, T9_TheMillisecondCounterWrapping)
+{
+    TestBackend::TrackState st;
+    const uint32_t near_top = 0xFFFFFF00UL;        // 256 ms before the uint32 wrap
+    TestBackend::track_error_fault(0.0f, radians(5.0f), true, TOL, 200, near_top, st);
+    TestBackend::track_error_fault(0.0f, radians(5.0f), true, TOL, 200, near_top + 100, st);
+    EXPECT_EQ(100u, st.accum_ms);
+    // ACROSS THE WRAP.  Unsigned subtraction is exact modulo 2^32, so this needs no
+    // special case - but it needs a test, because a signed or float clock would give a
+    // 49-day interval here and fault the axis instantly.
+    EXPECT_TRUE(TestBackend::track_error_fault(0.0f, radians(5.0f), true, TOL, 200,
+                                               near_top + 350, st));
+    EXPECT_EQ(350u, st.accum_ms) << "250 ms more, not 4.29e9";
+}
+
+TEST(PNUGimbalC2BTrack, T10_TheSameInstantTwiceAddsNothing)
+{
+    TestBackend::TrackState st;
+    TestBackend::track_error_fault(0.0f, radians(5.0f), true, TOL, 200, 1000, st);
+    for (uint8_t i = 0; i < 50; i++) {
+        // the driver can tick more than once inside one millisecond
+        EXPECT_FALSE(TestBackend::track_error_fault(0.0f, radians(5.0f), true, TOL, 200,
+                                                     1000, st));
+    }
+    EXPECT_EQ(0u, st.accum_ms) << "no time passed, so no time may be charged";
+}
+
+TEST(PNUGimbalC2BTrack, T11_TheDwellCountsTicksNotDistinctSamples)
+{
+    // AN HONEST LIMIT, PINNED SO IT CANNOT BE FORGOTTEN.  The helper is given a verdict
+    // on freshness, not the sample's identity, so a dwell shorter than the freshness
+    // bound can be completed while ONE measurement is re-read.  Here the same sample
+    // stays fresh for 50 ms and a 30 ms dwell duly completes.
+    //
+    // The production dwell is 200 ms against a 50 ms freshness bound, so at least four
+    // distinct samples are always involved - but that is a property of the chosen
+    // numbers, not of this function, and both numbers are provisional.
+    TestBackend::TrackState st;
+    bool faulted = false;
+    for (uint32_t t = 0; t <= 50; t += 10) {
+        faulted |= TestBackend::track_error_fault(0.0f, radians(5.0f), true, TOL, 30, t, st);
+    }
+    EXPECT_TRUE(faulted);
+}
+
+// ---- 2B unexpected movement ------------------------------------------------
+
+TEST(PNUGimbalC2BMove, U1_MovingWhileHoldingAStationaryTarget)
+{
+    const float hold = radians(0.5f), dir = radians(0.25f), over = radians(0.5f);
+    // THE TARGET IS NONZERO, which is the case the C2-A watchdog cannot serve: it
+    // measures absolute displacement from 0.0, so a correctly held 5 deg target would
+    // read as a 5 deg fault.
+    EXPECT_EQ(TestBackend::MoveVerdict::OK,
+              TestBackend::move_judge(radians(5.0f), radians(5.0f), radians(5.1f),
+                                      radians(5.1f), radians(5.0f), true, hold, dir, over));
+    EXPECT_EQ(TestBackend::MoveVerdict::HOLD_MOVED,
+              TestBackend::move_judge(radians(5.0f), radians(5.0f), radians(6.0f),
+                                      radians(5.1f), radians(5.0f), true, hold, dir, over));
+}
+
+TEST(PNUGimbalC2BMove, U2_MovementAgainstTheCommandedDirection)
+{
+    const float hold = radians(0.5f), dir = radians(0.25f), over = radians(10.0f);
+    // commanded forward, measured went backward
+    EXPECT_EQ(TestBackend::MoveVerdict::WRONG_WAY,
+              TestBackend::move_judge(radians(2.0f), radians(1.0f), radians(0.0f),
+                                      radians(1.0f), radians(5.0f), true, hold, dir, over));
+    // commanded backward, measured went forward
+    EXPECT_EQ(TestBackend::MoveVerdict::WRONG_WAY,
+              TestBackend::move_judge(radians(1.0f), radians(2.0f), radians(2.0f),
+                                      radians(1.0f), radians(-5.0f), true, hold, dir, over));
+}
+
+TEST(PNUGimbalC2BMove, U3_LagIsNotAWrongDirectionFault)
+{
+    const float hold = radians(0.5f), dir = radians(0.25f), over = radians(10.0f);
+    // commanded forward, measured barely moved - a big lag, and 2A's business, not this
+    // one's.  Collapsing the two would make every slow axis look like a runaway.
+    EXPECT_EQ(TestBackend::MoveVerdict::OK,
+              TestBackend::move_judge(radians(2.0f), radians(1.0f), radians(0.2f),
+                                      radians(0.19f), radians(5.0f), true, hold, dir, over));
+}
+
+TEST(PNUGimbalC2BMove, U4_PastTheRequestedTarget)
+{
+    const float hold = radians(0.5f), dir = radians(0.25f), over = radians(0.5f);
+    EXPECT_EQ(TestBackend::MoveVerdict::OK,
+              TestBackend::move_judge(radians(5.0f), radians(4.0f), radians(5.3f),
+                                      radians(4.9f), radians(5.0f), true, hold, dir, over))
+        << "inside the overshoot margin";
+    EXPECT_EQ(TestBackend::MoveVerdict::OVERRUN,
+              TestBackend::move_judge(radians(5.0f), radians(4.0f), radians(6.0f),
+                                      radians(4.9f), radians(5.0f), true, hold, dir, over));
+}
+
+TEST(PNUGimbalC2BMove, U5_StaleOrBrokenInputJudgesNothing)
+{
+    const float hold = radians(0.5f), dir = radians(0.25f), over = radians(0.5f);
+    EXPECT_EQ(TestBackend::MoveVerdict::OK,
+              TestBackend::move_judge(0.0f, 0.0f, radians(90.0f), 0.0f, 0.0f, false,
+                                      hold, dir, over))
+        << "a stale sample is the freshness rule's business, not this one's";
+    EXPECT_EQ(TestBackend::MoveVerdict::OK,
+              TestBackend::move_judge(0.0f, 0.0f, NAN, 0.0f, 0.0f, true, hold, dir, over));
+}
+
+// ---- 2C feedback freshness -------------------------------------------------
+
+TEST(PNUGimbalC2BFresh, F1_AllThreeConditionsAreRequired)
+{
+    EXPECT_TRUE(TestBackend::fb_fresh_enough(true, true, 10, 50));
+    EXPECT_FALSE(TestBackend::fb_fresh_enough(false, true, 10, 50)) << "link";
+    EXPECT_FALSE(TestBackend::fb_fresh_enough(true, false, 10, 50)) << "drive says disabled";
+    EXPECT_FALSE(TestBackend::fb_fresh_enough(true, true, 51, 50)) << "too old";
+    EXPECT_TRUE(TestBackend::fb_fresh_enough(true, true, 50, 50)) << "exactly at the bound";
+}
+
+TEST(PNUGimbalC2BFresh, F2_TheC2BBoundIsNotAttFresh)
+{
+    // The two are different quantities at different interfaces and neither may be set
+    // from the other.  Pinned so a future edit that unifies them has to argue for it.
+    EXPECT_NE(40u, (unsigned)AP_PNUGIMBAL_C2B_FB_MAX_AGE_MS);
+    // And Yaw's worst measured P4 gap does not pass it - which is the open question,
+    // recorded rather than tuned away.
+    EXPECT_FALSE(TestBackend::fb_fresh_enough(true, true, 110, AP_PNUGIMBAL_C2B_FB_MAX_AGE_MS));
+}
+
+// ---- 2D envelope -----------------------------------------------------------
+
+TEST(PNUGimbalC2BEnv, E1_InsideOutsideAndBothBoundaries)
+{
+    const float z = 0.0f, env = radians(2.0f);
+    EXPECT_TRUE(TestBackend::envelope_ok(radians(1.0f), z, env));
+    EXPECT_TRUE(TestBackend::envelope_ok(radians(-1.0f), z, env));
+    EXPECT_TRUE(TestBackend::envelope_ok(radians(2.0f), z, env)) << "the boundary is inside";
+    EXPECT_TRUE(TestBackend::envelope_ok(radians(-2.0f), z, env));
+    EXPECT_FALSE(TestBackend::envelope_ok(radians(2.1f), z, env));
+    EXPECT_FALSE(TestBackend::envelope_ok(radians(-2.1f), z, env));
+}
+
+TEST(PNUGimbalC2BEnv, E2_MeasuredFromTheSessionZeroNotFromAbsoluteZero)
+{
+    const float z = radians(10.0f), env = radians(2.0f);
+    EXPECT_TRUE(TestBackend::envelope_ok(radians(11.0f), z, env));
+    EXPECT_FALSE(TestBackend::envelope_ok(radians(0.0f), z, env))
+        << "absolute zero is 10 deg away from this session's reference";
+}
+
+TEST(PNUGimbalC2BEnv, E3_NonFiniteIsRejectedBeforeComparing)
+{
+    EXPECT_FALSE(TestBackend::envelope_ok(NAN, 0.0f, radians(2.0f)));
+    EXPECT_FALSE(TestBackend::envelope_ok(INFINITY, 0.0f, radians(2.0f)));
+    EXPECT_FALSE(TestBackend::envelope_ok(0.0f, NAN, radians(2.0f)));
+    EXPECT_FALSE(TestBackend::envelope_ok(0.0f, 0.0f, NAN));
+}
+
+// ---- 2E oscillation --------------------------------------------------------
+
+namespace {
+// Feed a scripted error sequence and return the worst verdict seen.
+TestBackend::OscVerdict run_osc(const float *err_deg, unsigned n, uint32_t step_ms = 20,
+                                bool fresh = true)
+{
+    TestBackend::OscState st;
+    TestBackend::OscVerdict worst = TestBackend::OscVerdict::QUIET;
+    for (unsigned i = 0; i < n; i++) {
+        const TestBackend::OscVerdict v =
+            TestBackend::osc_judge(radians(err_deg[i]), fresh, radians(0.05f), 4, 2000,
+                                   1.2f, 3, i * step_ms, st);
+        if (v > worst) {
+            worst = v;
+        }
+    }
+    return worst;
+}
+}  // namespace
+
+TEST(PNUGimbalC2BOsc, O1_StationaryWithNoiseIsQuiet)
+{
+    // the P4 noise floor: worst-axis RMS 0.012713 deg, well inside a 0.05 deg deadband
+    float seq[200];
+    for (unsigned i = 0; i < 200; i++) {
+        seq[i] = (i % 2) ? 0.013f : -0.013f;     // every sample reverses, and none counts
+    }
+    EXPECT_EQ(TestBackend::OscVerdict::QUIET, run_osc(seq, 200))
+        << "quantisation must not manufacture reversals";
+}
+
+TEST(PNUGimbalC2BOsc, O2_OneTransientIsNotOscillation)
+{
+    const float seq[] = {0.0f, 0.0f, 3.0f, 3.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    EXPECT_EQ(TestBackend::OscVerdict::QUIET, run_osc(seq, 10))
+        << "one excursion is one half cycle";
+}
+
+TEST(PNUGimbalC2BOsc, O3_ADampedResponseIsNotGrowing)
+{
+    const float seq[] = {2.0f, -1.6f, 1.2f, -0.9f, 0.6f, -0.4f, 0.3f, -0.2f};
+    const TestBackend::OscVerdict v = run_osc(seq, 8);
+    EXPECT_EQ(TestBackend::OscVerdict::OSCILLATING, v)
+        << "it IS oscillating - and it is decaying, which is the distinction that matters";
+}
+
+TEST(PNUGimbalC2BOsc, O4_SustainedOscillationIsSeenAndNotCalledGrowing)
+{
+    float seq[40];
+    for (unsigned i = 0; i < 40; i++) {
+        seq[i] = (i % 2) ? 1.0f : -1.0f;
+    }
+    EXPECT_EQ(TestBackend::OscVerdict::OSCILLATING, run_osc(seq, 40));
+}
+
+TEST(PNUGimbalC2BOsc, O5_GrowingOscillationIsDistinguished)
+{
+    // THE 2026-12-14 SHAPE: it starts small enough to look settled and grows.  A
+    // peak-error threshold answers "no" until the amplitude is already a problem.
+    float seq[24];
+    float amp = 0.2f;
+    for (unsigned i = 0; i < 24; i++) {
+        seq[i] = (i % 2) ? amp : -amp;
+        amp *= 1.35f;
+    }
+    EXPECT_EQ(TestBackend::OscVerdict::GROWING, run_osc(seq, 24));
+}
+
+TEST(PNUGimbalC2BOsc, O6_SlowIntendedMovementIsQuiet)
+{
+    // a steady lag during a commanded move: large, one-signed, no reversals at all
+    float seq[100];
+    for (unsigned i = 0; i < 100; i++) {
+        seq[i] = 0.5f + (float)i * 0.01f;
+    }
+    EXPECT_EQ(TestBackend::OscVerdict::QUIET, run_osc(seq, 100))
+        << "a one-signed error is not oscillation however large it gets";
+}
+
+TEST(PNUGimbalC2BOsc, O7_StaleSamplesAreSkippedNotCounted)
+{
+    float seq[40];
+    for (unsigned i = 0; i < 40; i++) {
+        seq[i] = (i % 2) ? 1.0f : -1.0f;
+    }
+    EXPECT_EQ(TestBackend::OscVerdict::QUIET, run_osc(seq, 40, 20, false))
+        << "a gap is not a reversal";
+}
+
+TEST(PNUGimbalC2BOsc, O8_TheWindowIsTimeBasedSoSparseReversalsDoNotAccumulate)
+{
+    TestBackend::OscState st;
+    TestBackend::OscVerdict worst = TestBackend::OscVerdict::QUIET;
+    // four reversals, but spread over 12 s with a 2 s window - each one lands in a fresh
+    // window and the count never builds
+    for (unsigned i = 0; i < 12; i++) {
+        const TestBackend::OscVerdict v =
+            TestBackend::osc_judge(radians((i % 2) ? 1.0f : -1.0f), true, radians(0.05f),
+                                   4, 2000, 1.2f, 3, i * 3000, st);
+        if (v > worst) {
+            worst = v;
+        }
+    }
+    EXPECT_EQ(TestBackend::OscVerdict::QUIET, worst);
+}
+
+// ---- 2F effort against motion ----------------------------------------------
+
+TEST(PNUGimbalC2BEffort, X1_EffortWithMotionIsNormal)
+{
+    TestBackend::EffortState st;
+    bool f = false;
+    for (uint32_t t = 0; t <= 5000; t += 20) {
+        f |= TestBackend::effort_stall(0.5f, radians(0.5f), true, 0.1f, radians(0.01f),
+                                       500, t, st);
+    }
+    EXPECT_FALSE(f) << "an axis doing work and moving is an axis working";
+}
+
+TEST(PNUGimbalC2BEffort, X2_MotionWithoutEffortIsNormal)
+{
+    TestBackend::EffortState st;
+    bool f = false;
+    for (uint32_t t = 0; t <= 5000; t += 20) {
+        f |= TestBackend::effort_stall(0.0f, radians(0.0f), true, 0.1f, radians(0.01f),
+                                       500, t, st);
+    }
+    EXPECT_FALSE(f) << "a still axis reporting no torque is holding nothing";
+}
+
+TEST(PNUGimbalC2BEffort, X3_SustainedEffortWithoutMotionIsTheStallShape)
+{
+    TestBackend::EffortState st;
+    bool f = false;
+    for (uint32_t t = 0; t <= 600; t += 20) {
+        f |= TestBackend::effort_stall(0.5f, 0.0f, true, 0.1f, radians(0.01f), 500, t, st);
+    }
+    EXPECT_TRUE(f);
+}
+
+TEST(PNUGimbalC2BEffort, X4_TheDwellRejectsABriefStall)
+{
+    TestBackend::EffortState st;
+    bool f = false;
+    for (uint32_t t = 0; t <= 300; t += 20) {
+        f |= TestBackend::effort_stall(0.5f, 0.0f, true, 0.1f, radians(0.01f), 500, t, st);
+    }
+    EXPECT_FALSE(f) << "300 ms of effort against a stop is deceleration, not a stall";
+}
+
+TEST(PNUGimbalC2BEffort, X5_StaleFeedbackCannotCompleteIt)
+{
+    TestBackend::EffortState st;
+    TestBackend::effort_stall(0.5f, 0.0f, true, 0.1f, radians(0.01f), 500, 0, st);
+    TestBackend::effort_stall(0.5f, 0.0f, true, 0.1f, radians(0.01f), 500, 20, st);
+    EXPECT_FALSE(TestBackend::effort_stall(0.5f, 0.0f, false, 0.1f, radians(0.01f),
+                                           500, 10000, st));
+    EXPECT_FALSE(TestBackend::effort_stall(0.5f, 0.0f, true, 0.1f, radians(0.01f),
+                                           500, 10020, st))
+        << "the unobserved interval must not count";
+}
+
+TEST(PNUGimbalC2BEffort, X6_NothingCallsIt)
+{
+    // THE POINT OF THIS TEST IS THE ABSENCE.  effort_stall() is detection, it is tested,
+    // and it is deliberately NOT wired into any production path, because choosing a
+    // torque floor would mean inventing one: TMAX is a feedback encoding range and no
+    // bench measurement of reported torque exists.  GIMBAL-006 stays open.
+    //
+    // There is no production constant for either floor, and that absence is the
+    // mechanism - a wired-in check would need one.
+#ifdef AP_PNUGIMBAL_C2B_TORQUE_FLOOR_NM
+    FAIL() << "a torque floor was defined - that is a hardware number nobody has measured";
+#endif
+    SUCCEED();
 }
 
 TEST(PNUGimbalC2B, S13_TheNewStatesAreAppendedAndNamed)

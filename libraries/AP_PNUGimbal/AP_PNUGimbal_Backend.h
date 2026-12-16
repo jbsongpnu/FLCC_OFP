@@ -145,6 +145,36 @@
 // would do on the bench; this is ten of them.
 #define AP_PNUGIMBAL_ALIGN_FRESH_MS  (1000U)
 
+// ---- GIMBAL-001 stage C2-B, STAGE 2 SUPERVISION ------------------------------------
+//
+// EVERY NUMBER BELOW IS PROVISIONAL AND SIMULATION-ONLY.  None is derived from a measured
+// drive, and P4 cannot supply one: it was stationary, so no tracking lag was ever
+// exercised and its RMS is a noise floor rather than a tracking bound.  They exist so the
+// structure can be tested; they are NOT hardware acceptance criteria and must not be
+// quoted as protection limits.  See ISSUES.md A23.
+//
+// They are compile-time constants rather than parameters on purpose - a value nothing has
+// justified should not be presented to an operator as a setting.  Every helper takes its
+// thresholds as ARGUMENTS, so a test supplies its own and these are only the defaults the
+// production call sites use.
+#define AP_PNUGIMBAL_C2B_TRACK_TOL_DEG     (1.0f)   // provisional tracking-error bound
+#define AP_PNUGIMBAL_C2B_TRACK_DWELL_MS    (200U)   // provisional sustained-error dwell
+#define AP_PNUGIMBAL_C2B_HOLD_TOL_DEG      (0.5f)   // provisional C2-B stationary bound
+#define AP_PNUGIMBAL_C2B_DIR_TOL_DEG       (0.25f)  // provisional wrong-direction margin
+#define AP_PNUGIMBAL_C2B_OVERRUN_DEG       (0.5f)   // provisional past-the-target margin
+// NOT SAR ICD ATT_FRESH, which is 40 ms end to end at a different interface for a
+// different consumer.  This bounds how stale a sample may be when C2-B's own supervision
+// acts on it.  Yaw's worst measured Gap in P4 was 110.009 ms, which exceeds this - that
+// is the open question, not a reason to raise the number until it stops complaining.
+#define AP_PNUGIMBAL_C2B_FB_MAX_AGE_MS     (50U)
+// Above the P4 stationary noise floor - worst axis RMS 0.012713 deg, position LSB
+// 0.0020983 deg - so quantisation cannot manufacture a reversal.
+#define AP_PNUGIMBAL_C2B_OSC_DEADBAND_DEG  (0.05f)
+#define AP_PNUGIMBAL_C2B_OSC_REVERSALS     (4U)     // within the window, to call it oscillating
+#define AP_PNUGIMBAL_C2B_OSC_WINDOW_MS     (2000U)
+#define AP_PNUGIMBAL_C2B_OSC_GROWTH        (1.2f)   // half-cycle peak ratio counted as growth
+#define AP_PNUGIMBAL_C2B_OSC_GROW_CYCLES   (3U)     // consecutive growing half-cycles
+
 // The initial current-position hold window.  One second of commanding the angle the drive
 // itself just reported, watching what the drive does with it, before anything else is
 // allowed to happen.  A FIXED CONSTANT RATHER THAN A PARAMETER: it is a bench observation
@@ -573,6 +603,7 @@ protected:
     // The five conditions under which a completed movement may advance the approved
     // stationary target.  Returns false in stage 1 under every input, because no movement
     // can complete.  The new target is the REQUESTED one, never the measured one.
+
     bool c2b_advance_stationary_target(uint8_t axis, float requested_rad,
                                        bool authorised, bool arrived, bool settled,
                                        bool supervision_clean, bool feedback_fresh);
@@ -601,6 +632,114 @@ protected:
     // THERE IS DELIBERATELY NO TEST HOOK THAT FLIPS THIS: a bypass compiled into
     // production firmware is the thing being prevented.
     static bool c2b_movement_permitted(void) { return false; }
+
+    // ---- GIMBAL-001 stage C2-B, stage 2: supervision -------------------------------
+    //
+    // EVERY ONE OF THESE IS A PURE STATIC FUNCTION taking explicit inputs and carrying no
+    // hidden state beyond the accumulator it is handed by reference.  That is deliberate
+    // and it is what makes stage 2 testable at all: a supervision rule buried inside a
+    // state transition could only be exercised by producing the movement it supervises,
+    // and stage 2 is not allowed to produce any.  See ISSUES.md A23.
+    //
+    // NONE of them reports to the GCS, for the same reason mid_offset_acceptable() does
+    // not: GCS::_singleton is nullptr in a test binary.  The callers report.
+
+    // 2A.  Sustained tracking error, with a dwell measured in real time rather than in
+    // samples, so a change of update rate does not change the meaning.
+    //
+    // THE DWELL ACCUMULATES ONLY INTERVALS BETWEEN CONSECUTIVE FRESH VIOLATING SAMPLES.
+    // A stale sample breaks the chain without clearing what has accumulated, so a gap in
+    // the feedback can neither complete a dwell - which it must not, because nothing was
+    // observed during it - nor erase a real sustained error that straddles it.
+    // An in-tolerance sample clears the accumulator outright: an intermittent excursion
+    // is a transient, and transients must not add up into a fault.
+    struct TrackState {
+        uint32_t accum_ms = 0;      // fresh violating time accumulated
+        uint32_t last_ms = 0;       // when the previous fresh violating sample arrived
+        // AN EXPLICIT FLAG RATHER THAN last_ms == 0.  A sentinel that collides with a
+        // legal input is a bug waiting for the input: AP_HAL::millis() really is 0 for
+        // the first millisecond after boot, and a test that starts its clock at 0 - as
+        // ours do - silently loses its first interval.  Found by exactly that.
+        bool     armed = false;
+    };
+    static bool track_error_fault(float cmd_rad, float meas_rad, bool fb_fresh,
+                                  float tol_rad, uint32_t dwell_ms, uint32_t now_ms,
+                                  TrackState &st);
+
+    // 2B.  Movement inconsistent with the authorised command.  Separate from 2A because a
+    // large lag and a movement in the wrong direction are different failures with
+    // different causes, and collapsing them loses which one happened.
+    enum class MoveVerdict : uint8_t {
+        OK            = 0,
+        HOLD_MOVED    = 1,      // the command was stationary and the axis was not
+        WRONG_WAY     = 2,      // the axis moved against the commanded direction
+        OVERRUN       = 3,      // the axis went past the final requested target
+    };
+    static MoveVerdict move_judge(float cmd_rad, float prev_cmd_rad,
+                                  float meas_rad, float prev_meas_rad,
+                                  float final_rad, bool fb_fresh,
+                                  float hold_tol_rad, float dir_tol_rad,
+                                  float overrun_tol_rad);
+
+    // 2C.  Whether a sample may be acted on at all.  Deliberately stricter than
+    // fb.valid: validity says the link is alive, this says the datum is recent enough to
+    // supervise a moving axis with.
+    static bool fb_fresh_enough(bool valid, bool enabled, uint32_t age_ms,
+                                uint32_t max_age_ms);
+
+    // 2D.  The relative command envelope, measured from the session zero.  Rejects
+    // non-finite input before anything else, so a bad float never reaches the comparison.
+    static bool envelope_ok(float requested_rad, float zero_rad, float env_rad);
+
+    // 2E.  Oscillation.  Counted direction reversals of the tracking error outside a
+    // deadband, with the peak of each half cycle kept so growth can be told from decay.
+    //
+    // WHY NOT A PEAK-ERROR THRESHOLD.  The 2026-12-14 Yaw incident grew out of a period
+    // that looked stable, so any rule that only asks "is the error large yet" answers no
+    // until it is too late.  Reversal counting sees the character of the motion before
+    // the amplitude is remarkable.
+    //
+    // WHY NOT A FILTER OR AN FFT.  Both need per-axis state and per-sample arithmetic
+    // this driver has no budget for, on a board already carrying three axes at 100 Hz.
+    // Counting sign changes with a deadband costs a compare and a branch.
+    struct OscState {
+        float    half_peak = 0.0f;      // largest |err| seen in the current half cycle
+        float    prev_peak = 0.0f;      // and in the one before it
+        int8_t   sign = 0;              // -1, 0 or +1; 0 until the error first leaves the deadband
+        uint8_t  reversals = 0;
+        uint8_t  growing = 0;           // consecutive half cycles whose peak grew
+        uint32_t window_ms = 0;         // when the current counting window opened
+    };
+    enum class OscVerdict : uint8_t {
+        QUIET      = 0,     // inside the deadband, or too few reversals to say anything
+        OSCILLATING = 1,    // enough reversals in the window, amplitude not growing
+        GROWING    = 2,     // enough reversals AND consecutive half cycles growing
+    };
+    static OscVerdict osc_judge(float err_rad, bool fb_fresh, float deadband_rad,
+                                uint8_t reversals_needed, uint32_t window_ms,
+                                float growth_ratio, uint8_t grow_cycles,
+                                uint32_t now_ms, OscState &st);
+
+    // 2F.  Effort against motion.  DETECTION ONLY, AND NOTHING CALLS IT.
+    //
+    // It is written and tested because the correlation it looks for - reported torque
+    // sustained while measured position stops changing - is the shape of the 2026-12-14
+    // failure, and because it needs no absolute torque threshold to be meaningful: both
+    // of its levels are arguments.
+    //
+    // IT IS NOT WIRED IN, and that is not an oversight.  Choosing a torque number would
+    // mean inventing one: TMAX is a feedback encoding range, reported torque is not an
+    // independently verified quantity, and no bench measurement of either exists.
+    // GIMBAL-006 is open and this does not close it - detecting a stall is not limiting
+    // the torque that produced it.
+    struct EffortState {
+        uint32_t accum_ms = 0;
+        uint32_t last_ms = 0;
+        bool     armed = false;     // see TrackState::armed
+    };
+    static bool effort_stall(float torque_nm, float moved_rad, bool fb_fresh,
+                             float torque_floor_nm, float motion_floor_rad,
+                             uint32_t dwell_ms, uint32_t now_ms, EffortState &st);
 
     // True when ANYTHING may go out - a universal, a probe or a motion command.  Beside
     // allow_motion() because the two are read together and mean different things: this one

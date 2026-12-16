@@ -704,7 +704,7 @@ void AP_PNUGimbal_Backend::run_state_machine(void)
                 state.target.velocity_rads = 0.0f;
                 state.commanded = state.target;
             }
-            // THE STAGE 1 FAIL-CLOSED GATE, read on every tick rather than once.  Nothing
+            // THE FAIL-CLOSED GATE, read on every tick rather than once.  Nothing
             // requests movement, and if something did this is what would refuse it.
             if (!c2b_movement_permitted()) {
                 return;
@@ -1681,7 +1681,7 @@ void AP_PNUGimbal_Backend::c2b_set_reference(void)
                       (double)_frontend.get_gimbal_move_env_deg());
         // Said every session, because the parameter name reads like a capability.
         GCS_SEND_TEXT(MAV_SEVERITY_WARNING,
-                      "PNUGimbal: C2B stage 1 - no movement can be requested");
+                      "PNUGimbal: C2B supervision only - no movement can be requested");
     }
 }
 
@@ -1711,6 +1711,201 @@ float AP_PNUGimbal_Backend::c2b_stationary_target(uint8_t axis) const
         return 0.0f;
     }
     return _c2b_hold_rad[axis];
+}
+
+// ---- GIMBAL-001 stage C2-B, stage 2: the supervision helpers -----------------------
+//
+// Pure, stateless apart from the accumulator each is handed, and none reports to the GCS.
+// NOTHING HERE AUTHORISES MOVEMENT; c2b_movement_permitted() is still a false constant.
+
+bool AP_PNUGimbal_Backend::track_error_fault(float cmd_rad, float meas_rad, bool fb_fresh,
+                                             float tol_rad, uint32_t dwell_ms,
+                                             uint32_t now_ms, TrackState &st)
+{
+    if (!isfinite(cmd_rad) || !isfinite(meas_rad)) {
+        // A bad float is not a tracking error; it is a broken input, and treating it as
+        // one would fault on arithmetic rather than on the axis.
+        st.armed = false;
+        return false;
+    }
+    if (!fb_fresh) {
+        // BREAK THE CHAIN, KEEP THE ACCUMULATOR.  Time nobody observed must not count
+        // toward the dwell - that is how a feedback gap would "complete" a fault that
+        // was never seen - but a gap must not erase a sustained error either.
+        st.armed = false;
+        return false;
+    }
+    if (fabsf(cmd_rad - meas_rad) <= tol_rad) {
+        st.accum_ms = 0;            // in tolerance: whatever came before was a transient
+        st.armed = false;
+        return false;
+    }
+    if (!st.armed) {
+        st.last_ms = now_ms;        // first fresh violating sample - no interval yet
+        st.armed = true;
+        return false;
+    }
+    st.accum_ms += (now_ms - st.last_ms);
+    st.last_ms = now_ms;
+    return (st.accum_ms >= dwell_ms);
+}
+
+AP_PNUGimbal_Backend::MoveVerdict
+AP_PNUGimbal_Backend::move_judge(float cmd_rad, float prev_cmd_rad,
+                                 float meas_rad, float prev_meas_rad,
+                                 float final_rad, bool fb_fresh,
+                                 float hold_tol_rad, float dir_tol_rad,
+                                 float overrun_tol_rad)
+{
+    if (!fb_fresh || !isfinite(meas_rad) || !isfinite(cmd_rad)) {
+        return MoveVerdict::OK;     // nothing to judge; the freshness rule owns this
+    }
+
+    const float cmd_step = cmd_rad - prev_cmd_rad;
+    const float meas_step = meas_rad - prev_meas_rad;
+
+    if (is_zero(cmd_step)) {
+        // STATIONARY COMMAND.  Measured against the commanded angle, which in C2-B is
+        // the APPROVED STATIONARY TARGET and not the immutable session zero - the two
+        // differ as soon as a movement completes, and using the zero would read a
+        // correctly held nonzero target as a fault.
+        //
+        // This is NOT the C2-A watchdog and does not use its threshold.  C2-A measures
+        // absolute displacement from 0.0 against AP_PNUGIMBAL_ZERODIAG_DEV_DEG and is
+        // left exactly as it was.
+        return (fabsf(meas_rad - cmd_rad) > hold_tol_rad) ? MoveVerdict::HOLD_MOVED
+                                                          : MoveVerdict::OK;
+    }
+
+    // MOVING COMMAND.  A lag is not a fault here - that is 2A's job, with a dwell.  What
+    // is a fault is travel AGAINST the commanded direction, which no amount of lag
+    // produces.
+    if ((cmd_step > 0.0f) && (meas_step < -dir_tol_rad)) {
+        return MoveVerdict::WRONG_WAY;
+    }
+    if ((cmd_step < 0.0f) && (meas_step > dir_tol_rad)) {
+        return MoveVerdict::WRONG_WAY;
+    }
+
+    // PAST THE REQUESTED TARGET, on the side the move was heading for.  Overshoot beyond
+    // the margin is movement the trajectory never asked for, whether it happened during
+    // the move or after it completed.
+    if ((cmd_step > 0.0f) && (meas_rad > (final_rad + overrun_tol_rad))) {
+        return MoveVerdict::OVERRUN;
+    }
+    if ((cmd_step < 0.0f) && (meas_rad < (final_rad - overrun_tol_rad))) {
+        return MoveVerdict::OVERRUN;
+    }
+    return MoveVerdict::OK;
+}
+
+bool AP_PNUGimbal_Backend::fb_fresh_enough(bool valid, bool enabled, uint32_t age_ms,
+                                           uint32_t max_age_ms)
+{
+    // All three, and in this order: a link that is up, a drive that says it is enabled,
+    // and a datum young enough to act on.  An axis reporting disabled is not holding the
+    // payload whatever its position field says.
+    return valid && enabled && (age_ms <= max_age_ms);
+}
+
+bool AP_PNUGimbal_Backend::envelope_ok(float requested_rad, float zero_rad, float env_rad)
+{
+    if (!isfinite(requested_rad) || !isfinite(zero_rad) || !isfinite(env_rad)) {
+        return false;               // reject before comparing, so NaN cannot pass
+    }
+    return fabsf(requested_rad - zero_rad) <= fabsf(env_rad);
+}
+
+AP_PNUGimbal_Backend::OscVerdict
+AP_PNUGimbal_Backend::osc_judge(float err_rad, bool fb_fresh, float deadband_rad,
+                                uint8_t reversals_needed, uint32_t window_ms,
+                                float growth_ratio, uint8_t grow_cycles,
+                                uint32_t now_ms, OscState &st)
+{
+    if (!fb_fresh || !isfinite(err_rad)) {
+        return OscVerdict::QUIET;   // a gap is not a reversal; skip the sample entirely
+    }
+
+    // The window is measured in TIME, not samples, so a feedback gap shortens the
+    // evidence rather than stretching the window to fit it.
+    if ((st.window_ms == 0) || ((now_ms - st.window_ms) > window_ms)) {
+        st.window_ms = now_ms;
+        st.reversals = 0;
+        st.growing = 0;
+        st.half_peak = 0.0f;
+        st.prev_peak = 0.0f;
+        st.sign = 0;
+    }
+
+    const float mag = fabsf(err_rad);
+    if (mag <= deadband_rad) {
+        // INSIDE THE DEADBAND IS NOT A CROSSING.  Set above the measured noise floor so
+        // quantisation cannot manufacture reversals out of a stationary axis.
+        return OscVerdict::QUIET;
+    }
+
+    const int8_t sign = (err_rad > 0.0f) ? 1 : -1;
+    if (st.sign == 0) {
+        st.sign = sign;             // first excursion out of the deadband; no reversal yet
+        st.half_peak = mag;
+        return OscVerdict::QUIET;
+    }
+
+    if (sign == st.sign) {
+        if (mag > st.half_peak) {
+            st.half_peak = mag;
+        }
+    } else {
+        // A REVERSAL: the error crossed the deadband and came out the other side.
+        if (st.reversals < 255) {
+            st.reversals++;
+        }
+        if ((st.prev_peak > 0.0f) && (st.half_peak > (st.prev_peak * growth_ratio))) {
+            if (st.growing < 255) {
+                st.growing++;       // this half cycle peaked higher than the last
+            }
+        } else {
+            st.growing = 0;         // decay or a steady amplitude resets the growth run
+        }
+        st.prev_peak = st.half_peak;
+        st.half_peak = mag;
+        st.sign = sign;
+    }
+
+    if (st.reversals < reversals_needed) {
+        return OscVerdict::QUIET;   // one transient is one reversal, and says nothing
+    }
+    return (st.growing >= grow_cycles) ? OscVerdict::GROWING : OscVerdict::OSCILLATING;
+}
+
+bool AP_PNUGimbal_Backend::effort_stall(float torque_nm, float moved_rad, bool fb_fresh,
+                                        float torque_floor_nm, float motion_floor_rad,
+                                        uint32_t dwell_ms, uint32_t now_ms,
+                                        EffortState &st)
+{
+    if (!fb_fresh || !isfinite(torque_nm) || !isfinite(moved_rad)) {
+        st.armed = false;
+        return false;
+    }
+    // THE CORRELATION, NOT THE LEVEL.  Effort on its own is normal - an axis holding
+    // against gravity reports torque all day.  Effort while the shaft has stopped
+    // responding is the 2026-12-14 shape, and it needs no absolute torque bound to be
+    // recognisable, which is the whole reason this is expressible without one.
+    const bool working = (fabsf(torque_nm) >= torque_floor_nm);
+    const bool moving  = (fabsf(moved_rad) > motion_floor_rad);
+    if (!working || moving) {
+        st.accum_ms = 0;
+        st.armed = false;
+        return false;
+    }
+    if (!st.armed) {
+        st.last_ms = now_ms;
+        st.armed = true;
+        return false;
+    }
+    st.accum_ms += (now_ms - st.last_ms);
+    st.last_ms = now_ms;
+    return (st.accum_ms >= dwell_ms);
 }
 
 bool AP_PNUGimbal_Backend::c2b_advance_stationary_target(uint8_t axis, float requested_rad,
