@@ -5268,6 +5268,124 @@ aircraft.
 > for a mount that cannot yet be moved under command, cannot be stopped cleanly, and has no
 > calibrated mechanical reference.
 
+---
+
+### A25 - first Roll-only hardware run, 2026-12-16. A DRY RUN, and it verified the gate
+
+**`01_S1_RollOnly.bin`. Operator-supplied and independently analysed; no BIN file was read
+here.** Firmware `PNU_OFP V5.1.31`, githash `56669cc4`. `GMOV 1`, `GRUN 1`, `GZRO 1`,
+`GDLY 14000`, `SLEW 2`, `PVEL 5`, `MVENV 12`, `PMAX 1.2`, `VMAX 3`, `TMAX 10`.
+
+**This is NOT a dynamic-response test and must never be cited as one.** The hardware movement
+gate was closed, so no sinusoid was ever commanded. The operator reports the observed motion
+was "not sinusoidal"; the data says something stronger - **there was no commanded movement and
+no measured movement beyond the holding noise floor.** Position RMS 0.01201 / 0.01255 /
+0.01096 deg and worst excursion 0.04091 / 0.04931 / 0.04511 deg are stationary-hold figures,
+and the last three are **identical to P4's to five figures** - the same quantised extremes of
+an axis dithering over the same few position codes at `PMAX = 1.2`.
+
+**What it did verify, which is not nothing.** The whole C2-B state machine, the profile
+generator, the sequencer, the settling verdict, the reporting and the supervision all ran on
+real hardware against three real drives for the first time, and the output stage transmitted
+zero exactly as designed.
+
+| Event | Time |
+|---|---|
+| `C2B supervision only - no movement can be requested` | 15.086 s |
+| `RUN -> C2B_READY` | 16.106 s |
+| `C2B bench sine A=10 deg x1, SLEW 2` | 16.106 s |
+| `C2B bench roll start` | 16.116 s |
+| `C2B bench roll profile complete` | 49.526 s |
+| `C2B bench sequence complete` | 49.526 s |
+
+**The profile timing is confirmed to 6 ms on hardware.** `T = 2*pi*A/SLEW` = 31.415927 s,
+`CYCLES = 1`, plus `SETTLE_MS` 2.000 = **33.4159 s predicted**; measured **33.410 s**. The
+Roll-only variant announced itself correctly (`x1`), swept once in its bookkeeping, settled,
+and stopped. **No Yaw or Pitch phase ran**, and the sequence did not restart.
+
+#### Zero `GIMB.Cmd` and zero `St = 10` are BY CONSTRUCTION, not by luck
+
+Both follow from one `if` in `AP_PNUGimbal_Backend.cpp`, and the source says so:
+
+- **`Cmd` exactly 0.0 on all 24,495 `C2B_READY` records.** With the gate closed, `bench_deg[]`
+  is overwritten with zeros before it is used, so `target.position_rad` is
+  `c2b_stationary_target(axis)` plus exactly nothing. The trajectory is computed, reported and
+  discarded.
+- **Zero `C2B_MOVING` (`St = 10`) records.** The `set_state(C2B_MOVING)` call lives in the
+  `else` branch of that same gate test, so with the gate closed it is not merely skipped at
+  runtime - **there is no path to the state at all.** `_state` stays `C2B_READY` for the whole
+  profile, which is exactly what the log shows.
+
+**So the absence of `St = 10` is the designed signature of a closed gate**, and its presence in
+any future log is the signature of an open one. That is a useful thing to be able to check.
+
+#### One property of a closed-gate dry run worth knowing
+
+`axis_moving[]` is set from `_bench.axis_under_trajectory()` **without consulting the gate**,
+so for the 33.41 s of the profile Roll was supervised as a MOVING axis - tracking error at
+1.0 deg with a 200 ms dwell - while its command was held at exactly zero. The dwell-free
+0.5 deg hold rule did not apply to Roll during that window.
+
+**It cost nothing here**: Roll's worst excursion was 0.04091 deg, a factor of 24 below even the
+stricter rule, and no fault occurred. But it means **a closed-gate dry run supervises the
+active axis more loosely than a stationary axis**, and a long dry run should not be read as
+evidence of stationary-grade supervision. Recorded as an observation; **no change is made**,
+since the behaviour is correct for the open-gate case it was written for.
+
+#### GTMP on hardware - the first drive temperatures this project has ever had
+
+164 records per axis at 1 Hz.
+
+| | Roll | Pitch | Yaw |
+|---|---|---|---|
+| `TMos` | 27-28 C | 27-29 C | **29-31 C** |
+| `TRot` | **0** | **0** | **0** |
+
+**`TMos` is plausible and Yaw runs 2-3 C warmer than the other two**, consistently. Over 164 s
+of stationary holding that is an observation and not a thermal characterisation - it says
+nothing about behaviour under movement, which is what the thermal question is actually about.
+
+**`TRot = 0` is NOT a validated winding temperature and must not be recorded as one.** What is
+established is narrower and purely about the frame: **the drives transmitted `0x00` in
+byte 7**, on every record, on all three. The decode is not in doubt - `int8_t(data[7])`, with
+unit tests pinning `0x19 -> 25`, `0x64 -> 100`, `0x7F -> 127`, `0x80 -> -128`, `0xFF -> -1`,
+and a separate test proving bytes 6 and 7 are not swapped. A drive that is genuinely at 0 C in
+a room where its MOS reads 28 C is not a credible reading, so the live possibilities are that
+the field is unpopulated in this firmware, or populated only under some condition not met here.
+**Which, nobody knows.** It is a vendor question on a deferred inquiry.
+
+**This is exactly what GTMP was added for** - to find out what the drives actually report
+before anyone depends on it. The answer for `TRot` is "nothing usable", and it is better to
+know that now than during an endurance run.
+
+#### Communications - Yaw reproduces its P4 behaviour
+
+| | Roll | Pitch | Yaw |
+|---|---|---|---|
+| Feedback response | 98.99 % | 98.53 % | **91.52 %** |
+| Worst gap | 20.074 ms | 20.072 ms | **100.027 ms** |
+
+Against P4's 99.01 / 98.60 / 89.78 % and a 110.009 ms worst Yaw gap. **Yaw's deficit is
+reproducible and remains unexplained** - a third independent observation of it. It did not
+prevent anything here, because nothing was moving.
+
+**It bears directly on the settling rule.** `settle_judge()` clears its dwell on any sample
+older than the 50 ms freshness bound, and Yaw has now been measured twice with gaps at
+100-110 ms. The prediction recorded before this run stands: **Yaw may report `settling
+unverified` on hardware while sitting mechanically still.** That would be a finding about the
+link, not the mechanism.
+
+#### What this run did NOT establish
+
+No tracking performance, no phase lag, no overshoot, no settling time under load, no thermal
+behaviour under movement, and nothing whatever about the 1.0 deg tracking bound - **the one
+question the powered test exists to answer.** `GIMBAL-006` is untouched by it. No motor fault
+occurred, which is unsurprising for three stationary drives.
+
+**The gate stays closed.** Completing a dry run is not evidence that movement is safe; it is
+evidence that the software does what it says when it is not allowed to move.
+
+
 ## GIMBAL-002 - homing must be redesigned for Pos-Vel, and its values are unmeasured
 
 | | |

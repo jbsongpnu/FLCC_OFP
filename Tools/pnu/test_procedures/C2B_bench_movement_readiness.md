@@ -1356,3 +1356,67 @@ obtained), `GIMBAL-007` mechanical calibration, `GIMBAL-011` reference validity,
 Items 1, 2 and 3 are independent and can proceed in parallel; 4 and 5 are one
 reviewed change and come last, after the first three are resolved.  **Opening
 the gate is a separate decision and is not implied by completing this list.**
+
+---
+
+## 16. First Roll-only hardware run - 2026-12-16, A DRY RUN
+
+`01_S1_RollOnly.bin`, firmware `V5.1.31` githash `56669cc4`.  **Operator-supplied
+and independently analysed; no BIN file was read here.**  Full record in
+`ISSUES.md` A25.
+
+**The gate was closed, so no sinusoid was commanded and none was performed.**
+`GIMB.Cmd` was exactly 0.0 on all 24,495 `C2B_READY` records and there were
+**zero `St = 10` records** - both by construction, not by luck, and both are the
+designed signature of a closed gate.  Position RMS 0.012-0.013 deg and worst
+excursion 0.041-0.049 deg are stationary-hold figures.
+
+**What it verified:** the C2-B state machine, profile generator, sequencer,
+settling verdict, reporting and supervision all ran on real hardware against
+three real drives for the first time, and the output stage transmitted zero.
+Profile timing matched to **6 ms** - 33.410 s measured against 33.4159 s
+predicted.  The Roll-only variant announced `x1`, ran one slot, and did not
+start Yaw or Pitch.
+
+**What it did not touch:** tracking performance, phase lag, overshoot, settling
+under load, thermal behaviour under movement, and the 1.0 deg tracking bound.
+`GIMBAL-006` is untouched.  **A completed dry run is not evidence that movement
+is safe.**
+
+### The five prerequisites after this run
+
+| # | Prerequisite | Status |
+|---|---|---|
+| 1 | Torque / stall protection | **OPEN, unchanged** - `GIMBAL-006` |
+| 2 | Clearance - sweep, unexpected-motion, release | **NOT ESTABLISHED, unchanged** |
+| 3 | Support after all-axis DISABLE | **NOT CONFIRMED, unchanged** |
+| 4 | Roll-only preliminary profile | **DONE, and now exercised on hardware** |
+| 5 | Gate | **CLOSED** - the one remaining software change |
+
+**Only item 4 moved.**  The dry run cannot advance 1, 2 or 3: none of them is a
+software question, and a run in which nothing moved produces no evidence about
+torque, clearance or release behaviour.
+
+### Two things this run added that are worth carrying
+
+**`TRot` is unusable.**  The drives transmitted `0x00` in byte 7 on every record
+on all three axes.  The decode is not in doubt.  **This is not a validated
+winding temperature and must not be recorded as one** - what is established is
+only that the field carries zero.  `TMos` at 27-31 C is plausible, with Yaw
+consistently 2-3 C warmer, but 164 s of stationary holding characterises
+nothing about movement.  Finding this out is precisely why `GTMP` was added.
+
+**Yaw's feedback deficit reproduced**: 91.52 % response and a 100.027 ms worst
+gap, against P4's 89.78 % and 110.009 ms.  Third independent observation, still
+unexplained.  It bears on the settling rule, which clears its dwell above the
+50 ms freshness bound - **Yaw may report `settling unverified` while sitting
+mechanically still**, a finding about the link rather than the mechanism.
+
+### A property of closed-gate dry runs
+
+`axis_moving[]` is set from the profile phase **without consulting the gate**, so
+Roll was supervised as a moving axis - 1.0 deg with a 200 ms dwell - while
+commanded to hold at zero.  It cost nothing here (worst excursion 0.04091 deg,
+24x below even the 0.5 deg hold rule), but **a long dry run should not be read as
+evidence of stationary-grade supervision.**  No change made: the behaviour is
+correct for the open-gate case it was written for.

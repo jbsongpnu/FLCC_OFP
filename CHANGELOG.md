@@ -4,6 +4,61 @@ Version history and verification record for the PNU-KAL FLCC OFP development bra
 newest first. The active status and plan are in `README.md`; the issue register is in
 `ISSUES.md`.
 
+## Docs, 2026-12-16 - first Roll-only hardware run recorded as a DRY RUN
+
+`01_S1_RollOnly.bin`, `V5.1.31` githash `56669cc4`. Operator-supplied and independently
+analysed; no BIN file was read here. Recorded as `ISSUES.md` A25 and section 16 of the
+readiness checklist.
+
+**It is not a dynamic-response test and must never be cited as one.** The gate was closed, so
+no sinusoid was commanded. The operator reports the motion was "not sinusoidal"; the data says
+something stronger - there was no commanded movement and no measured movement beyond the
+holding noise floor. The worst excursions, 0.04091 / 0.04931 / 0.04511 deg, are **identical to
+P4's to five figures**: the same quantised extremes of an axis dithering over the same few
+position codes.
+
+**Zero `GIMB.Cmd` and zero `St = 10` are by construction**, confirmed against source rather
+than assumed. With the gate closed `bench_deg[]` is overwritten with zeros before use, so the
+trajectory is computed, reported and discarded; and the `set_state(C2B_MOVING)` call lives in
+the `else` branch of that same gate test, so there is **no path to the state at all**. The
+absence of `St = 10` is therefore the designed signature of a closed gate, and its presence in
+a future log is the signature of an open one.
+
+**What the run did verify**, which is not nothing: the whole C2-B state machine, profile
+generator, sequencer, settling verdict, reporting and supervision ran on real hardware against
+three real drives for the first time, and the output stage transmitted zero. Profile timing
+matched to **6 ms** - 33.410 s measured against 33.4159 s predicted from `T = 2*pi*A/SLEW`
+plus the 2 s settle. The Roll-only variant announced `x1`, ran one slot, started neither Yaw
+nor Pitch, and did not restart.
+
+**GTMP on hardware, the first drive temperatures this project has had.** `TMos` 27-28 / 27-29
+/ 29-31 C, Yaw consistently 2-3 C warmer. **`TRot` was 0 on every record on all three axes.**
+That is **not a validated winding temperature** and is not recorded as one - what is
+established is only that the drives transmitted `0x00` in byte 7. The decode is not in doubt,
+with unit tests pinning all five boundary values and a separate test proving bytes 6 and 7 are
+not swapped. A drive genuinely at 0 C while its MOS reads 28 C is not credible, so the field
+is either unpopulated in this firmware or populated only under conditions not met here. Which,
+nobody knows - a vendor question on a deferred inquiry. **Finding this out before anyone
+depended on it is exactly why GTMP was added.**
+
+**Yaw's feedback deficit reproduced**: 91.52 % response, 100.027 ms worst gap, against P4's
+89.78 % and 110.009 ms. Third independent observation, still unexplained. It bears on the
+settling rule, which clears its dwell above the 50 ms freshness bound.
+
+**One property recorded, no change made.** `axis_moving[]` is set from the profile phase
+without consulting the gate, so Roll was supervised as a moving axis - 1.0 deg with a 200 ms
+dwell - while commanded to hold at zero. It cost nothing here, Roll's worst excursion being
+24x below even the stricter 0.5 deg hold rule, but a long dry run should not be read as
+evidence of stationary-grade supervision. The behaviour is correct for the open-gate case it
+was written for.
+
+**Prerequisites: only item 4 moved.** The Roll-only profile is now exercised on hardware.
+Torque/stall protection, clearance and release behaviour after DISABLE are untouched - none is
+a software question, and a run in which nothing moved produces no evidence about any of them.
+`GIMBAL-006` OPEN, gate closed, `PNU_OFP V5.1.31` unchanged.
+
+---
+
 ## AP_PNUGimbal, 2026-12-16 - the Roll-only preliminary profile, prepared with the gate shut
 
 Nothing yet knows whether the 1.0 deg tracking bound suits this hardware: P4 was stationary,
