@@ -44,6 +44,48 @@ not. The hardware builds above were forced to relink to catch it.
 
 ---
 
+## Docs, 2026-12-16 - readiness checklist for the first powered run, and three corrections
+
+Section 15 lists the five outstanding prerequisites and classifies each by what resolves it:
+`GIMBAL-006` torque/stall (open), mechanical clearance (physical measurement), behaviour
+after an all-axis DISABLE (operator action), the Roll-only preliminary profile (software),
+and the production/bench firmware distinction (the one remaining software change).
+
+**Three corrections to the first draft of that section, all operator-raised.**
+
+`GIMBAL-006`: the draft implied that proceeding on an operator decision was effectively the
+only route left. It is not. The vendor inquiry being deferred closes one door, not all of
+them - an independently validated MEASUREMENT (characterising the drive's current limiting
+on a bench with instruments this project trusts) and an independently validated protection
+STRATEGY (a bound established outside the drive's unverified mechanisms) both remain open,
+undesigned but not ruled out. Risk acceptance is not technical verification and closes
+nothing. `GIMBAL-006` stays open under all three.
+
+Clearance: the draft said the Roll-only run needs clearance on Roll alone. **Wrong.** The
+variant removes the commanded SWEEP from Pitch and Yaw; it does not remove those axes from
+the test - they stay powered and actively held, and a fault disables all three. Three
+questions now kept apart: commanded sweep clearance (the running axis), unexpected-motion
+clearance (**all three, every run**), and release behaviour after DISABLE (all three,
+simultaneously). The second is the one the draft lost, and `GIMBAL-001` exists precisely
+because on 2026-12-14 two axes travelled about 30 deg to their stops while the FC commanded
+no movement at all.
+
+The 10 deg figure: it is a COMMANDED amplitude, not a verified bound on displacement.
+Overshoot at the stop is unmeasured; tracking error at the fault transition has no
+established upper bound; a drive-side reference error is bounded by the stops and nothing
+else. Clearance and support are to be sized for an axis that may end up well past 10 deg.
+No replacement number is offered, because none is justified.
+
+Also corrected, section 14.9: the claim that SITL's coarser position quantisation makes it
+the more conservative environment for oscillation detection. It cuts both ways - coarse LSBs
+can manufacture direction reversals from dither no physical motion produced, and can mask an
+oscillation below a few LSBs. SITL's quiet result is evidence about SITL and a bound in
+neither direction.
+
+No parameter, algorithm, gain, trajectory, control-rate or GTMP change.
+
+---
+
 ## AP_PNUGimbal, 2026-12-16 - the C2-B bench sequence requires VERIFIED continuous settling
 
 Before this, the bench profile advanced from one axis to the next when `SETTLE_MS` elapsed,

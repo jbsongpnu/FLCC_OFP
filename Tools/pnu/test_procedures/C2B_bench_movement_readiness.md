@@ -1067,9 +1067,12 @@ QUANTISATION, since the 16-bit position field spans `+/-PMAX`:
 consequences worth carrying, neither requiring the matrix to be rerun:
 
 - The oscillation deadband is 0.05 deg, only about 2.3 SITL LSBs but about 24
-  hardware LSBs.  SITL is the HARSHER quantisation environment for that
-  detector, so its quiet result there is not a weaker finding than hardware
-  would give.
+  hardware LSBs.  **This does NOT make SITL the more conservative environment**
+  - corrected 2026-12-16, an earlier draft of this section claimed it did.
+  Coarse quantisation cuts both ways: it can MANUFACTURE direction reversals
+  out of LSB dither that no physical motion produced, and it can MASK a real
+  oscillation whose amplitude sits below a few LSBs.  SITL's quiet result is
+  therefore evidence about SITL, in neither direction a bound on hardware.
 - Small measured displacements resolve ten times more finely on hardware.  A
   settling or tracking figure reported from SITL is quantised at 0.022 deg and
   should not be quoted to more precision than that.
@@ -1115,3 +1118,241 @@ the response is to fix the link, not to loosen the criterion.
 
 The tolerance (0.5 deg), dwell (200 ms), freshness bound (50 ms) and window
 (2000 ms) are all pre-existing constants.  No parameter was added.
+
+---
+
+## 15. Readiness checklist for the first powered dynamic-response test
+
+The five outstanding prerequisites, each classified by what actually resolves
+it.  Nothing here is a design proposal: no parameter, no algorithm, no feature.
+
+| # | Prerequisite | Resolved by | Status |
+|---|---|---|---|
+| 1 | Torque / stall protection | operator decision; measurement or vendor answer if ever available | **OPEN** - `GIMBAL-006` |
+| 2 | Mechanical clearance, all three axes | physical measurement, non-contact | **NOT ESTABLISHED** |
+| 3 | Behaviour and support after all-axis DISABLE | operator action, mechanical | **NOT CONFIRMED** |
+| 4 | Roll-only preliminary profile | software change, two constants | **NOT MADE** |
+| 5 | Production / bench firmware distinction | software change - the gate | **gate CLOSED, by design** |
+
+### 1. Torque and stall protection - OPERATOR DECISION
+
+**No software change is available that would constitute protection, and none is
+proposed.**  `TMAX` is a feedback encoding range; `PVEL` is a speed-limit field;
+the drive's `Overcurrent = 0.8` and `OT = 100` are recorded numbers whose units
+and semantics are unconfirmed; the effort/stall helper is DETECTION, is not
+wired to the fault path, and cannot separate a stall from the gravity-induced
+holding effort a counterweighted Roll or Pitch needs anyway.  The vendor inquiry
+is written and **deferred, not sent**.
+
+**Corrected 2026-12-16.** An earlier draft of this section implied that
+proceeding on an operator decision was effectively the only route left.  It is
+not, and presenting it that way makes an unverified state look settled.
+
+Vendor documentation is unavailable - the inquiry is deferred, not sent - but
+that closes only one of several doors.  Two technical routes remain OPEN:
+
+- **An independently validated measurement.** The drive's own `Overcurrent` and
+  current-limiting behaviour can in principle be CHARACTERISED on a bench
+  without vendor cooperation - a stall against a fixture with current and
+  torque measured by instruments this project trusts, separately from anything
+  the drive reports about itself.  Nobody has done it; nothing prevents it.
+- **An independently validated protection strategy.** A bound established and
+  demonstrated outside the drive's unverified mechanisms - a supply current
+  limit, a measured mechanical slip or compliance limit, an instrumented cutout
+  - verified to act before damage.  None is designed; none is ruled out.
+
+A third possibility is **an explicitly recorded operator decision to proceed
+without verified protection**.  That is a risk acceptance, **not a technical
+verification**: it does not close `GIMBAL-006`, does not make the protection
+exist, and must be written down as what it is - who decided, on what evidence,
+and what the compensating measures are.  Supported axes, one axis at a time,
+10 deg, a low rate and a hand on the disconnect are **mitigation of
+consequence, not limitation of torque.**
+
+`GIMBAL-006` stays OPEN under all three.
+
+### 2. Mechanical clearance - PHYSICAL MEASUREMENT
+
+Needed before any powered movement, established **without contacting the
+stops**.  The profile commands `+/-10 deg` from wherever the session-local zero
+lands at power-on, plus whatever overshoot the drive adds - **which is unmeasured
+(section 14.4)**, so the margin must cover an unknown.
+
+| Axis | Nominal range | Needed each way | Margin on nominal |
+|---|---|---|---|
+| Roll | +/-30 deg | 10 deg + overshoot | widest |
+| Pitch | +/-30 deg | 10 deg + overshoot | widest |
+| Yaw | **+/-20 deg** | 10 deg + overshoot | **tightest** |
+
+Nominal ranges are design figures, not verified software limits, and they say
+nothing about the clearance remaining from an arbitrary startup pose.  The
+operator's stated intent is to set the gimbal near mechanical neutral and ensure
+15-25 deg of travel each way where geometry permits; **that intent is not
+evidence until measured.**  `MVENV = 12` is a software bound on the commanded
+angle and is **not** mechanical-stop protection.
+
+### Three different clearance questions - corrected 2026-12-16
+
+An earlier draft said the Roll-only run needs clearance on Roll alone.  **That
+was wrong.**  The Roll-only profile removes the commanded SWEEP from Pitch and
+Yaw; it does not remove those axes from the test.  They are **powered and
+actively held at the session zero for the whole run**, and a fault disables all
+three.  Three questions, none of which substitutes for another:
+
+| | Question | Applies to | Bounded by |
+|---|---|---|---|
+| A | Commanded sweep clearance | the axis whose profile is running - Roll alone in the preliminary run | 10 deg commanded, **plus an unmeasured overshoot** |
+| B | Unexpected-motion clearance | **all three axes, every run** | **nothing** - see below |
+| C | Release behaviour after DISABLE | **all three axes, simultaneously** | **nothing** - see item 3 |
+
+**B is the one the earlier draft lost.**  A held axis is not a stationary
+object: it is a powered axis whose stillness depends on the supervision
+catching a drive-side reference error, a tracking failure or a fault in time.
+The whole reason `GIMBAL-001` exists is that on 2026-12-14 two axes travelled
+about 30 deg to their mechanical stops while the FC commanded no movement at
+all and `GIMB.Cmd` never changed.  **Pitch and Yaw being commanded to zero is
+not evidence that they will stay there.**
+
+So the mechanical safety assessment covers **all three axes in every run**,
+including the Roll-only one.  What the Roll-only variant reduces is the
+COMMANDED excursion on two axes, which is worth having - it is not an
+exemption from assessing them.
+
+If clearance cannot be established for an axis, that axis is not authorised to
+be **commanded**; it is still present, still powered and still part of the
+mechanical assessment.
+
+### The 10 deg figure is a COMMAND, not a displacement bound
+
+`+/-10 deg` is the commanded amplitude.  **It is not a verified upper bound on
+where the axis actually goes**, and clearance and support must not be sized as
+though it were:
+
+- **Overshoot at the stop is UNMEASURED** (section 14.4). The simulator cannot
+  produce it; the real axis has rotor inertia 0.000133 kg*m2 plus payload and a
+  drive-side loop with Damping Factor 4 or 10.
+- **Tracking error adds to it.** The supervision faults at 1.0 deg sustained
+  200 ms, but as section 12.6 records, **the error at the FAULT transition is
+  at least 1.0 deg with no established upper bound** - `error_dot` is
+  commanded velocity minus MEASURED velocity, and the measured term is whatever
+  the axis is actually doing.
+- **A drive-side reference error is bounded by the mechanical stops and
+  nothing else**, which is exactly what A11-A14 demonstrated.
+
+**Size clearance and support for an axis that may end up well past 10 deg, not
+for one that stops there.**  No number is offered here, because none is
+justified - the margin is a mechanical judgement the operator makes against the
+installed geometry, with the knowledge that the commanded figure is a floor.
+
+### 3. After an all-axis DISABLE - OPERATOR ACTION
+
+Every fault path disables **all three drives**, so a Pitch fault releases Roll
+too.  Roll and Pitch are only approximately counterweighted and will move under
+gravity when torque is removed; Yaw's axis is near vertical and is not
+gravity-driven, but is not thereby immune to cable force or installation tilt.
+
+What must be true before the run:
+
+- Mechanical support able to **catch an axis released at up to 10 deg from
+  zero**, not merely at zero, since a fault can land anywhere in the sweep.
+- The independent motor-power disconnect verified reachable and working.
+- Everyone clear of the travel envelope for the whole run.
+
+**This is also how a SUCCESSFUL run ends.**  `GIMBAL-010` is open: there is no
+operator-accessible normal shutdown from a healthy RUN, so the exit is removing
+motor power at the disconnect with the FC still running - mechanically identical
+to the fault case.  **Provoking a FAULT to end a good run remains forbidden**: it
+removes torque the same way and writes a failure into the record of a success.
+
+### 4. Roll-only preliminary profile - PREPARED, 2026-12-16
+
+**Implemented and verified, independently of the movement gate.**  It is a
+compile-time selection, `PNU_GIMBAL_BENCH_ROLL_ONLY`, default 0:
+
+```
+./waf configure --board <board> --define PNU_GIMBAL_BENCH_MOVE=1
+                                --define PNU_GIMBAL_BENCH_ROLL_ONLY=1
+```
+
+| | Three-axis, default | Roll-only |
+|---|---|---|
+| `SLOTS` | 3 | **1** |
+| `CYCLES` | 2 | **1** |
+| Sequence | Roll, Yaw, Pitch | **Roll** |
+| Amplitude | 10 deg | 10 deg, unchanged |
+| `SLEW`, `PVEL`, settle, supervision | existing | existing, unchanged |
+| At `SLEW 2` | 194.50 s | **33.42 s** |
+
+`order()` is one table and slot 0 is Roll, so the variant is that table stopped
+after one slot - no reordering and no second code path.  **No runtime
+parameter, no movement-request interface, no trajectory arithmetic change.**
+The committed three-axis profile is what any build produces unless the second
+define is given.
+
+**It authorises nothing.**  Which profile runs and whether it reaches a motor
+are independent: `PNU_GIMBAL_BENCH_OUTPUT` is still derived from the board and
+is still 0 on every hardware build.  That separation is why this could be
+prepared now, with the gate shut, rather than bundled into the gate change.
+
+Verified: 141 backend tests pass in **all three configurations** - production,
+bench, bench-plus-Roll-only - with `B25` pinning which profile a binary carries
+and `B26` asserting that axes outside the built slots are **never commanded
+away from zero**.  SITL run `R1`, `SLEW 2 PVEL 5`: `sine A=10 deg x1`, `order
+roll only, PRELIMINARY`, Roll swept once, settled at zero, sequence complete at
+38.15 s, **no Yaw or Pitch start line**.  SITL run `T3` confirms the default
+three-axis profile is unchanged - 86.1 s, all three settled.
+
+CubeOrangePlus: production **1 757 680 / 208 392, byte-identical**; bench
+1 759 524; bench with Roll-only 1 759 528.  The authorisation string is absent
+from **all three** hardware binaries.
+
+Why it is a prerequisite and not a nicety: **nothing currently knows whether the
+1.0 deg tracking bound suits this hardware**, because P4 was stationary and the
+SITL figures belong to a simulated plant.  Roll carries position KP 53.6 against
+8.04 and is the best balanced of the two gravity-loaded axes, so it is the axis
+most likely to track.  Its result is what decides whether the softer Pitch and
+Yaw should be commanded to move at all.
+
+### 5. Production firmware versus bench firmware - EXACT DISTINCTION
+
+| | Production | Bench, today | Bench, after the gate change |
+|---|---|---|---|
+| Configure | `./waf configure --board CubeOrangePlus` | `... --define PNU_GIMBAL_BENCH_MOVE=1` | same, plus the reviewed edit |
+| `PNU_GIMBAL_BENCH_MOVE` | 0 | 1 | 1 |
+| `PNU_GIMBAL_BENCH_OUTPUT` | 0 | **0 on any hardware board** | 1 |
+| Trajectory source | absent from the binary | present, runs, reports | present, runs, reports |
+| Commanded angle | session zero | **session zero - unchanged** | the sinusoid |
+| Flash | 1 757 680 | 1 759 516 | to be measured |
+
+Three properties hold **today** and are what keep the gate shut:
+
+1. `PNU_GIMBAL_BENCH_OUTPUT` is **derived**, never accepted from the build -
+   defining it externally is an `#error`, so no waf flag, define or board-file
+   edit authorises output.
+2. It is ANDed with `CONFIG_HAL_BOARD == HAL_BOARD_SITL`, with a second `#error`
+   if that arithmetic ever lets a non-SITL board reach 1.
+3. Confirmed by inspection of the built binaries: the authorisation string is
+   **absent from both CubeOrangePlus images**, because the gate folds to a
+   compile-time constant false.
+
+**The remaining software change is therefore exactly one thing** - making
+`PNU_GIMBAL_BENCH_OUTPUT` reachable on CubeOrangePlus - and it is the only
+change that can authorise physical movement.  It is deliberately not a flag.
+
+Removal after the test is in the header: unset the macro, or delete the file and
+the four `#if PNU_GIMBAL_BENCH_MOVE` blocks in `AP_PNUGimbal_Backend.cpp`.  The
+bench firmware is replaced by the normal firmware when the test is done.
+
+### What is NOT on this list
+
+Not prerequisites for the first run, and nothing here proposes changing them:
+hardware-validated supervision thresholds (the first run is how they are
+obtained), `GIMBAL-007` mechanical calibration, `GIMBAL-011` reference validity,
+`GIMBAL-001a`, Yaw feedback timing, SAR `ATT_FRESH`, thermal qualification, and
+`S3` / `S12`, which remain **NOT RUN**.
+
+### Order
+
+Items 1, 2 and 3 are independent and can proceed in parallel; 4 and 5 are one
+reviewed change and come last, after the first three are resolved.  **Opening
+the gate is a separate decision and is not implied by completing this list.**
