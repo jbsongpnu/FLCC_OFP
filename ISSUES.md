@@ -4623,6 +4623,352 @@ most worth having a test for.
 
 ---
 
+### A24 - C2-B stage 3 offline: the fixed bench profile, run at five rates
+
+**2026-12-16. Implemented, built, unit tested and run in SITL at all five rates.** Two rates complete
+the full three-axis sequence; three are interrupted by the provisional tracking threshold, which is
+**kept as the result**. Three defects were found and corrected, all of the same family. **No hardware
+ran, no gain changed, no parameter was added, and the movement gate is still false on every board
+that can reach a drive.**
+
+**A24.1 Compile-time isolation, and why there are two macros.**
+
+| Macro | Default | Effect |
+|---|---|---|
+| `PNU_GIMBAL_BENCH_MOVE` | **0** | compiles the trajectory source and its four hooks |
+| `PNU_GIMBAL_BENCH_OUTPUT` | **derived** | `PNU_GIMBAL_BENCH_MOVE && (CONFIG_HAL_BOARD == HAL_BOARD_SITL)` |
+
+> **No build flag can move a physical motor.** The output authorisation is ANDed with the board
+> being SITL, so a CubeOrangePlus build configured with `PNU_GIMBAL_BENCH_MOVE=1` **still transmits
+> the stationary target** - the profile runs, sequences and reports, and the commanded angle never
+> leaves the session-local zero. `c2b_movement_permitted()` returns `PNU_GIMBAL_BENCH_OUTPUT != 0`,
+> so it is a false constant in production and in **every** ChibiOS build, bench or not.
+
+**Verified, not asserted:** `arm-none-eabi-nm -C` on the CubeOrangePlus binary finds **zero**
+`AP_PNUGimbal_BenchProfile` or `bench_tick` symbols. Every method is inline and nothing instantiates
+the class, so the production build does not merely leave the feature unused - no code is emitted.
+The generator is nevertheless compiled unconditionally, which is what lets the whole B-series run in
+an ordinary test build with no special configuration.
+
+Build: `./waf configure --board sitl --define PNU_GIMBAL_BENCH_MOVE=1 && ./waf copter`.
+Removal: four `#if` blocks in `AP_PNUGimbal_Backend.cpp`, two in the header, one `#include`, the
+B-series tests, and the file itself. The header lists them.
+
+**A24.2 Compatibility with the eventual AP_Mount source.**
+
+`AP_Mount_PNUGimbal::update()` already calls `gimbal->set_target(AP_PNUGIMBAL_AXIS_*, target)`. The
+bench generator writes **the same quantity at the same seam**, so these stay strictly separated and
+only the first one is temporary:
+
+| | |
+|---|---|
+| **Target generation** | **the only temporary part** - bench profile now, AP_Mount stabilisation later |
+| Target management | `_c2b_hold_rad`, the approved stationary target. Unchanged |
+| Command limiting | `advance_commanded()`. Unchanged |
+| Pos-Vel encoding | `AP_PNUGimbal_CubeMars::send_motion()`. Unchanged |
+| CAN transmission | `transmit()`. Unchanged |
+| Feedback handling | unchanged |
+| Supervision | `c2b_supervise()`. Unchanged |
+
+**Replacing the source later removes a source and adds a source.** The CubeMars protocol backend
+does not know the bench profile exists and will not need redesigning.
+
+**A24.3 The trajectory, and the formula that was not used.**
+
+    theta(t) = A * sin(2*pi*t/T),  0 <= t <= 2T,  A = 10 deg, 2 cycles
+    T = 2*pi*A/SLEW          so that the PEAK command rate is exactly SLEW
+
+| `SLEW` deg/s | `T` s | one axis, s | whole sequence, s |
+|---|---|---|---|
+| 2 | **31.415927** | 64.83 | 194.5 |
+| 5 | **12.566371** | 27.13 | 81.4 |
+| 10 | **6.283185** | 14.57 | 43.7 |
+| 20 | **3.141593** | 8.28 | 24.8 |
+| 30 | **2.094395** | 6.19 | 18.6 |
+
+> **`T = 4A/SLEW` would have been wrong and is explicitly not used.** It sets the *mean absolute*
+> rate to `SLEW` and leaves the *peak* `pi/2` times higher. For `A = 10` and `SLEW = 5` it gives the
+> 8 s period originally proposed, whose peak rate is **7.853982 deg/s - 57 % above the limit it
+> claims to respect.** Pinned by test B1.
+
+**The endpoint is written, not evaluated.** `sinf(2*pi*2)` is not `0.0f`, and the end of a profile is
+exactly where an exact number matters, so the generator assigns zero when `t >= 2T`.
+
+**A24.4 No second slew limit, deliberately.** `advance_commanded()` does not run in `C2B_READY` -
+that was already true and is now load-bearing. **The generator is itself rate limited**: its peak
+rate *is* `SLEW` by construction. Passing it through the step limiter as well would clip it at every
+zero crossing, which is precisely where a sinusoid moves fastest, turning a smooth command into a
+distorted one with accumulating phase lag. `SLEW` shapes the command; `PVEL` is the speed-limit
+field in the Pos-Vel frame; **neither is a verified physical shaft speed.**
+
+**A24.5 The sequence.** Roll, then Yaw, then Pitch, **one axis at a time**, the other two held at
+the session-local zero. Started by entry into `C2B_READY` after an authorised initialisation and by
+nothing else: **no trigger parameter, no request interface, no MAVLink command.** A latch means a
+second entry cannot re-arm it - **one sequence per initialisation session, no restart on completion,
+no retry after interruption.**
+
+**The inter-axis interval is 2000 ms.** It exceeds the 200 ms tracking dwell by an order of
+magnitude and equals the 2000 ms oscillation window, so no supervision accumulator carries evidence
+from one axis into the next; it also puts an unmistakable stationary band in the log, which is what
+makes a per-axis amplitude and phase measurement possible without guessing where a profile ended.
+**Not a parameter.**
+
+**A24.6 Configuration conflicts are reported, never resolved.** `MVENV` defaults to **2 deg** against
+a **10 deg** amplitude, so the default configuration **refuses** - verified end to end in SITL case
+`BREF`: `C2B bench profile refused - PNU_MVENV too small for the 10 deg profile`, and `p_des` stayed
+exactly 0.0 for the whole run. **The envelope is not widened and the profile is not shrunk.**
+Non-positive `SLEW` is caught earlier still, by the **existing** validation: `PNU_GRUN needs
+PNU_SLEW > 0`, the driver never constructs, **0 frames transmitted** (case `BSLEW`).
+
+**A24.7 The stage 2 dwell limitation is closed.** `track_error_fault()` now takes
+`feedback.frame_cnt` - the counter the homing stall detector already uses - and advances only when a
+**distinct** sample has arrived. Elapsed time is still what accumulates; a distinct sample is merely
+what permits it to. Stale gaps are still not bridged and rollover is still exact. Test **T11**,
+which previously *pinned the limitation*, now pins its absence: half a second of ticks against one
+measurement accumulates nothing, and the next distinct sample closes the interval. **T12** adds
+400 Hz of supervision over 100 Hz of feedback and confirms the dwell still completes on the same
+wall clock.
+
+**A24.8 A defect found in stage 2's `move_judge()`, by this stage.**
+
+The `WRONG_WAY` rule read *"travel against the commanded direction, which no amount of lag
+produces"*. **That claim is false the moment the command reverses.** At the peak of a sinusoid the
+command turns around while a lagging axis is still travelling the old way, so the signs oppose on
+**every reversal of a perfectly healthy axis** - twice per cycle, six times per axis, eighteen times
+a sequence.
+
+The fix is a guard, not a new algorithm: opposing signs now fault **only if the motion is increasing
+the distance from where the axis is told to be.** An axis behind a command that has just turned is
+*closing* on it; a genuine wrong-way axis is running from it.
+
+**A24.9 The C2-A watchdog conflict, RESOLVED BY STATE SEMANTICS.**
+
+`zero_diag_watch()` measures **absolute** displacement from 0.0 against a fixed **2 deg**, and ran in
+the branch `RUN` and the C2-B states share. A 10 deg profile tripped it **0.15 s after the first axis
+started**. The correction is **not** to exclude the function: it is that the moving phase now runs in
+`C2B_MOVING`, the state that already existed for it, and the shared call is scoped to the states the
+watchdog was designed for:
+
+    if (!c2b_state(_state)) { if (!zero_diag_watch()) { return; } }
+
+`zero_diag_watch()` itself is **unchanged**. In `HOLD` and `RUN` - every build that has flown or sat
+on a bench - it runs exactly as it did on hardware. In the C2-B states `c2b_supervise()` owns the
+axis instead, and while stationary it is **stricter**: 0.5 deg from the approved target against
+C2-A's 2 deg, plus a measured-side envelope bound. **No state is left unsupervised.**
+
+**Measured, `GMOV = 0`, case `G10`:** `C2 roll moved 3.99 deg, aborting` / `RUN -> FAULT (C2 movement
+abort)`, with **zero `C2B` lines in the whole run.** The hardware-verified path is untouched.
+
+**A24.9a Measured-side envelope enforcement.** `c2b_supervise()` now also bounds where the axis **is**,
+not only what may be asked of it, using the same `envelope_ok()` helper the request path uses. The
+bound is `MVENV + AP_PNUGIMBAL_C2B_OVERRUN_DEG`, and that is a **boundary decision, not slack**: a
+trajectory may lawfully command exactly `MVENV`, and an axis sitting there reports a measurement
+quantised to 0.0021 deg that may have overshot slightly, so testing it against `MVENV` itself would
+fault an axis for being where it was told to go. No new constant was invented.
+
+> **`MVENV` is not mechanical-stop protection.** It is provisional software supervision of a
+> relative angle, it knows nothing about the structure, and `GIMBAL-007` is open.
+
+**A24.9b Two further defects of the same family, found by the moving runs.**
+
+Both are instances of one mistake: **asking a single tick's arithmetic a question only the state can
+answer.**
+
+| | Symptom, as measured | Cause | Correction |
+|---|---|---|---|
+| `is_zero(cmd_step)` meant "stationary" | `C2B roll left its hold, err 0.92 deg, cmd step 0.000 deg` at `SLEW = 10` | a sinusoid's command rate passes through zero at **every extremum**, so consecutive commands round to the same float and a healthy lagging axis was judged against the hold tolerance | `move_judge()` takes `cmd_moving` **from the state**, per axis |
+| the hold rule has **no dwell** | `C2B roll left its hold, err -0.53 deg` at `SLEW = 5`, **at the instant the profile ended** | the command snaps to exact zero while the axis is still travelling | the settle window keeps the axis under **trajectory** supervision, where lag is 2A's business with its 200 ms dwell |
+
+The second is bounded and deliberate: for the 2000 ms settle window the dwell-free hold check does
+not apply to the axis that just moved. **Tracking error still applies** at 1.0 deg with its dwell,
+as do the envelope, freshness and oscillation rules, so a genuinely stuck axis still faults - and
+`bench_tick()` reports whether it settled either way.
+
+> **Neither was retuned.** No threshold changed. In both cases the number was right and the question
+> was wrong.
+
+**A24.9c A reporting-order defect, and one the hardware compiler caught.** The settle verdict was
+read after the next axis had cleared it, so every axis but the last reported *NOT settled*; and a
+stray `return;` left by the removal of the old `C2B_MOVING` stub compiled silently under SITL's gcc
+and was rejected by the ChibiOS build's `-Werror=switch-unreachable`. **The hardware build found a
+defect the SITL build did not.**
+
+**A24.9d One message gated.** `C2B reference lost` is now emitted only when `_c2b_enabled`. The
+reference is established on every successful zero sequence - establishing it is a fact about the
+session, not a mode the operator opted into - but with `GMOV = 0` nobody was ever told it existed,
+so announcing its loss put a `C2B` line in the log of a plain C2-A run.
+
+**A24.10 The analytical prediction, now measured.** The SITL plant is a proportional velocity loop,
+`v_target = sign(err) * min(|err| * 10, PVEL)`, predicted to lag **`SLEW/10` deg** at peak rate.
+
+**It holds where it could be measured.** The equivalent time lag is **101-103 ms, and it was
+measurable only at `SLEW` = 2, 5 and 10**, because those runs contain at least one full period.
+**The 20 and 30 deg/s runs ended 0.22 s in, far short of a period, so no phase lag is claimed for
+them** - the table's dash means not measurable, not zero. The three fast rates faulted on tracking
+error at **-1.03, -1.78 and -2.48 deg** against the provisional 1.0 deg tolerance.
+
+> **A time constant is not a transport delay.** The 100 ms figure is the reciprocal of the
+> simulated loop's proportional gain - a first-order lag that a *faster* command outruns
+> proportionally, which is precisely why the angle error scales with rate while the equivalent time
+> stays put. It is **not** a fixed pipeline delay of 100 ms, and reading it as one would predict the
+> wrong error at every rate not tested here.
+
+> **And the simulator is not a CubeMars drive.** `gimbal_model.py` is a single proportional velocity
+> loop written to exercise the FC. The real drive has its own cascaded speed and position loops,
+> the P4 gains, its own filtering and its own feedback timing. **Nothing here measures or predicts
+> the hardware's tracking performance**, and the lag, the RMS and the error maxima below are
+> properties of the simulation.
+
+> **That is simulated plant behaviour meeting a provisional threshold, not an algorithmic defect,
+> and it was written down before the runs.** No threshold was moved to make a rate finish. The
+> tolerance is a **Level B** provisional value and the plant is not the drive.
+
+**A24.11 The five rates, measured.** `A = 10 deg`, 2 cycles, Roll then Yaw then Pitch, `MVENV = 12`,
+periodic feedback at 100 Hz.
+
+| `SLEW` | `PVEL` | `T` | Outcome | per-axis window | err RMS | err max | lag |
+|---|---|---|---|---|---|---|---|
+| **2** | 10 | 31.416 s | **COMPLETE**, all 3 axes settled | 62.81 / 62.79 / 62.81 s vs 2T = 62.83 | 0.150 / 0.155 / 0.155 | 0.401 / 0.298 / 0.280 | 103 ms |
+| **5** | 15 | 12.566 s | **COMPLETE**, all 3 axes settled | 25.09 / 25.12 / 25.11 s vs 2T = 25.13 | 0.376 / 0.384 / 0.384 | 0.685 / 0.617 / 0.665 | 103 ms |
+| **10** | 20 | 6.283 s | **INTERRUPTED** - tracking error -1.03 deg, 6.34 s in | 6.31 s of 12.57 | *0.729* | *1.132* | 101 ms |
+| **20** | 30 | 3.142 s | **INTERRUPTED** - tracking error -1.78 deg, 0.25 s in | 0.22 s of 6.28 | *1.488* | *1.866* | **not measurable** |
+| **30** | 40 | 2.094 s | **INTERRUPTED** - tracking error -2.48 deg, 0.24 s in | 0.22 s of 4.19 | *2.113* | *2.622* | **not measurable** |
+
+> **The italicised statistics are not comparable with the two complete runs.** A complete run
+> averages over two full cycles, which spend most of their time away from peak rate; an interrupted
+> run covers only the opening quarter-cycle, where the command is accelerating hardest and the lag
+> is worst, and it stops at the moment the error was large enough to fault. **Those RMS and maximum
+> figures are therefore biased upward by construction** and say nothing about what a complete run at
+> that rate would have given. They describe the fragment that ran.
+
+Order roll/pitch/yaw. Sequence durations: **81.46 s** at `SLEW = 5` against 81.4 predicted, **194.6 s**
+at `SLEW = 2` against 194.5.
+
+**In both complete runs:** commanded extrema exactly **-10.00 and +10.00**, measured **-10.00 to
++9.98**, **3 sign crossings per axis** - exactly two cycles, no extra - every axis ending at zero,
+all three **settled**, and the final state `C2B_READY` holding zero on all axes with no restart.
+**No wrong-way detection, no oscillation detection, no envelope violation, no fault.**
+
+> **Command endpoint zero is not proof of measured zero.** The settle verdict is a separate
+> judgement against measured feedback, and it is reported per axis for that reason.
+
+**A24.11a The rate audit (source), consistent with the hardware average.**
+
+| Stage | Rate | Where |
+|---|---|---|
+| CAN thread | **100 Hz** | `AP_PNU_CAN_LOOP_HZ = 100`, `AP_PNU_CAN_config.h:20`; thread `AP_PNU_CAN.cpp:426`, loop `:526` |
+| Pos-Vel TX per axis | **100 Hz** | `AP_PNUGIMBAL_CUBEMARS_CMD_DIVISOR = 1`, `AP_PNUGimbal_CubeMars.h:43` |
+| Trajectory update | **100 Hz**, from elapsed time | `bench_tick()` via `AP_HAL::millis()`, not a tick count |
+| `GIMB` logging | **50 Hz** | `AP_PNUGIMBAL_LOG_DIVISOR = AP_PNU_CAN_LOOP_HZ / 50U`, `AP_PNUGimbal_Backend.h:254` |
+| INIT/ALIGN probes | **10 Hz** | `AP_PNUGIMBAL_PROBE_PERIOD_MS = 100`, `:65` |
+
+**`SCHED_LOOP_RATE` has no effect here.** `AP_PNU_CAN.cpp:513`: *"All CAN work happens here; nothing
+runs on the vehicle scheduler."* **No existing parameter sets the gimbal command period**; it is the
+compile-time `AP_PNU_CAN_LOOP_HZ`, shared by `rx_spin()`/`tx_spin()` with **PNUPMU and PNUSAR**, so
+changing it would move those too. **Nothing was changed** - the 100 Hz the P4 hardware logs measured
+is what the source says, and it is preserved.
+
+> **P4 measured an average, not a bound.** 181000 transmissions in 1810 s is exactly 100.0 Hz *on
+> average over 362 five-second windows*. It establishes the nominal rate; it does **not** establish
+> an upper bound on per-tick scheduling jitter on hardware, which those windows do not resolve. The
+> GHLD window statistics bound the *feedback* gap, not the command interval.
+
+**A24.11b 100 Hz of newly calculated commands, not repeats.** Within each axis's own moving window
+the encoded `p_des` **differs from the previous frame on 98.3-100% of transmissions** (F02 98.8%,
+F05 98.5%, F10 99.4%, F20/F30 100%). Mean step 0.0133 deg at `SLEW = 2` rising to 0.274 deg at
+`SLEW = 30`, against a 0.0219 deg position quantum at `PMAX = 12.5`.
+
+**A24.11c SITL timing, and why it is not the hardware number.** Host-clock TX interval
+**median 11.1-11.6 ms, p95 14.3-16.3 ms, max 112-218 ms**; feedback **97-98 Hz**, max gap
+104-174 ms; `GIMB` **48.5-50.8 Hz** on the simulation clock against 50 nominal.
+
+> **This is the simulator, not the firmware.** The loop re-bases its deadline after an overrun
+> rather than catching up - deliberately, and documented at the loop - and SITL overruns often, so
+> the realised rate sags a few percent and the error maxima in the complete runs are dominated by
+> those gaps rather than by the plant. **On hardware P4 measured exactly 181000 TX in 1810 s =
+> 100.0 Hz.** The hardware number is the authoritative one.
+
+**A24.11d AP_Mount rate compatibility.** `AP_Mount_PNUGimbal::update()` already calls
+`set_target(AP_PNUGIMBAL_AXIS_*, ...)` - the same seam the bench generator writes through - but it
+runs on the **vehicle scheduler**, not the CAN thread. A mount target therefore arrives slower than
+100 Hz and **is held** between arrivals, which is what `target`/`commanded` separation is for. The
+bench source replaces nothing structurally: when `AP_Mount` supplies the angles, the trajectory
+source is deleted with its macro and the CubeMars backend below it does not change.
+
+**A24.12 Verification results.**
+
+| | |
+|---|---|
+| `test_pnugimbal_backend` | **125 passed** - and passed **in both builds**, plain and `PNU_GIMBAL_BENCH_MOVE=1` |
+| All C++ PNU suites | **163** (backend 125, cubemars 10, pnusar 28); Python **146**; **309 in all** |
+| SITL complete runs | `SLEW = 2` and `SLEW = 5`: full 3-axis sequence, all settled, final hold at zero |
+| SITL interrupted runs | `SLEW = 10`, `20`, `30`: tracking error, **retained as the result** |
+| SITL `BREF` / `BSLEW` | **PASS** - `MVENV` conflict refused; `SLEW = 0` rejected by existing validation |
+| A19 with `GMOV = 0` | **all 14 executable cases exercised against stage 3, all PASS**, zero `C2B` lines in any run - see A24.12c |
+| `SET_ZERO` count | **exactly 3** per run with `GZRO = 1`, **0** with `GZRO = 0` - no retry |
+| CubeOrangePlus production | **1 757 520 used, 208 552 free**, **+444 B** on stage 2 |
+| CubeOrangePlus `BENCH_MOVE=1` | **1 758 860 used, 207 216 free** - and the authorisation string is **absent from both** hardware binaries |
+
+**A24.12c The fourteen executable A19 cases, rerun against stage 3 with `GMOV = 0`.**
+
+| Case | Run | Evidence |
+|---|---|---|
+| S1 `GZRO = 0` unchanged | `G02` | `ALIGN -> HOLD (seeded from fresh measurement)`, **0** `SET_ZERO` |
+| S2 `GZRO = 1, GRUN = 0` refused | `G02`/`G16` | existing refusal unchanged |
+| S4 no speed limit before all three confirm | `G01` | per-axis: each `SET_ZERO` answered in **+0.2 ms**; first positive `v_des` **+29.2 ms after the last of the three answers**. **PASS in the strong form** |
+| S5 baseline after acceptance | `G05` | `post` sample from a strictly later frame |
+| S6 first out-of-tolerance sample tolerated | `G67` | first post-zero sample **`0.994 deg`**, outside the 0.5 deg tolerance, **no abort** |
+| S7 window accepts a later valid sample | `G67` | then `confirmed -0.010 deg`, `all 3 axes zero-confirmed`, `ALIGN -> HOLD` |
+| S8 confirmation timeout faults | `G08` | held at `0.994 deg`; `zero roll FAILED`, `ALIGN -> FAULT (zero confirmation timeout)` |
+| S9 small later offset tolerated | `G09` | confirmed, then persistent **`+0.19 deg`**: no abort, no re-zero, no FAULT across two RUN windows |
+| S10 movement abort in RUN | `G10` | `C2 roll moved 3.99 deg, aborting`, `RUN -> FAULT (C2 movement abort)` |
+| S11 no stale target at a raised limit | `G01` | **1 distinct `p_des` on the wire for the whole run**: `0.000000000` |
+| S13 no automatic retry | `G13` | exactly **3** `SET_ZERO`, one per axis id |
+| S14 target 0.0, no discontinuity | `G01` | same single `p_des` value, every frame |
+| S15 mount target refused | `G15` | `C2 bench mode, roll target refused`, `holds the measured angle 1000 ms, no mount targets` |
+| S16 C1 / `GRUN = 0` unaffected | `G16` | C1 runs normally, **0** `SET_ZERO` |
+
+**S3 and S12 remain NOT RUN** and no result is claimed for either. S3 is unreachable from a C2-A
+session because the condition under test blocks arming outright; S12 guards a **6 ms** window during
+zeroing that SITL offers no hook inside. **Neither was converted to PASS by inspection.**
+
+**Every one of these runs emitted zero `C2B` statustext lines**, which is the property a `GMOV = 0`
+regression is actually checking.
+
+**A24.12a The gate cannot be opened on hardware, and it is now a compile error to try.**
+`PNU_GIMBAL_BENCH_OUTPUT` is **derived**; defining it externally is `#error`, and a second `#error`
+fires if it is ever 1 on a non-SITL board. Measured: a CubeOrangePlus build **with
+`PNU_GIMBAL_BENCH_MOVE=1`** contains **zero** occurrences of the string
+`C2B BENCH BUILD - nonzero commands are authorised`, because the compiler folded
+`c2b_movement_permitted()` to a constant false and discarded the branch.
+
+**A24.12b Production integration paths now exercised, and what is not.** The moving branches of
+`move_judge()`, the dwell against a changing command, measured-side envelope enforcement,
+oscillation during movement and the settle judgement **have now all run through the production CAN
+path** in SITL. What has **not** been exercised: **wrong-way and measured-side overrun detection never fired in
+any run.** No stimulus in this stage drives an axis against its command or past it, so those two
+rules remain **unit tested only - there is no fault-injection integration test for either**, and
+their behaviour in the production path is asserted by construction rather than observed. And **no
+drive has executed any of this.** SITL is not hardware - the fake answers one frame per command **by assumption**, which is
+`GIMBAL-001` itself.
+
+**A24.13 Still open, and what stage 3 did not change.** `GIMBAL-006`, `GIMBAL-007`, `GIMBAL-010`,
+`GIMBAL-011`, `GIMBAL-001a`. **S3 and S12 remain NOT RUN.** No hardware ran. No parameter was added.
+No gain changed. `PNU_OFP V5.1.31` unchanged.
+
+**Every threshold used here is provisional (Level B) and none is a hardware acceptance criterion.**
+The tracking tolerance, its dwell, the hold tolerance, the oscillation deadband, the freshness bound
+and `MVENV` are all numbers chosen to make the structure testable. **P4 cannot supply any of them:
+it was stationary, so no tracking lag was ever exercised, and a stationary RMS is a noise floor, not
+a bound.** They need hardware, and before that `GIMBAL-006` needs an answer.
+
+**The response policy remains unresolved** (A23.11): faulting on an unvalidated threshold is
+defensible only while movement is impossible. A false FAULT disables three drives, and an
+unbalanced gimbal then moves under gravity - so it is not a free failure direction, and it must be
+re-decided before any powered movement.
+
+---
+
 ### A23 - C2-B stage 2: supervision implemented, movement still impossible
 
 **2026-12-16. Implemented, built and tested. NOT hardware verified. The gate is still false.**
