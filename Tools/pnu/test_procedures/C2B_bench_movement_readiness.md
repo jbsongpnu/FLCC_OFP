@@ -1420,3 +1420,148 @@ commanded to hold at zero.  It cost nothing here (worst excursion 0.04091 deg,
 24x below even the 0.5 deg hold rule), but **a long dry run should not be read as
 evidence of stationary-grade supervision.**  No change made: the behaviour is
 correct for the open-gate case it was written for.
+
+---
+
+## 17. Final physical-test readiness - the three remaining items
+
+**Scope: the Roll-only preliminary run and nothing else.**  Roll, one cycle,
+`SLEW 2`, `PVEL 5`, existing gains and supervision, **33.41 s** of profile.
+Software preparation is complete and closed.  What follows is the minimum
+practical evidence for the three physical items - deliberately scoped to this
+test, not to general operation.
+
+**Nothing in this section requires `GIMBAL-007`, `GIMBAL-010`, `GIMBAL-011`,
+`GIMBAL-001a`, Yaw feedback timing, SAR `ATT_FRESH`, thermal qualification or
+`S3`/`S12` to be resolved first.**  None of them bears on whether one supported
+axis may be swept 10 deg at 2 deg/s with a human on the disconnect.
+
+### 17.0 What this hardware has already survived - existing evidence, not a new test
+
+On **2026-12-14** (A11, A13), with **`PVEL = 5`** - the same ceiling proposed
+here - Roll and Pitch each travelled roughly **30 deg** from their targets into
+their mechanical stops, against a position command that never changed.  **It
+happened twice that day.**  The operator removed motor power.  The next day the
+same three drives, with the same gains, passed P4 and held within **0.05 deg**
+for 53.4 s, then for 1812 s.
+
+Read carefully, that is useful and limited:
+
+- **It bounds the CONSEQUENCE of the worst-case unexpected-motion event for this
+  test**, because that event has already occurred on this hardware at this
+  `PVEL`, and the machine afterwards performed to 0.05 deg.
+- **The proposed test is less severe than what already happened**: one axis
+  rather than two, 10 deg commanded rather than 30 deg uncommanded, and a
+  commanded rate of 2 deg/s against the same 5 deg/s ceiling.
+- **It is NOT protection and does NOT close `GIMBAL-006`.**  It bounds one
+  outcome, not torque.  No instrumentation recorded the contact.  No damage
+  assessment was ever made - "survived" is inferred from P4 passing, not from an
+  inspection.  Two events are not a fatigue basis, and stop contact accumulates.
+
+### 17.1 Mechanical clearance and interference - all three axes
+
+| What | Axis | Method | Pass condition |
+|---|---|---|---|
+| **Sweep clearance** | **Roll only** | unpowered, from the startup pose, angle available each direction **without contacting a stop** | **>= 10 deg each way, plus margin** |
+| **Interference survey** | **all three** | visual and by hand, unpowered: what is hit FIRST in each direction - the stop, or a cable, connector, payload corner, or the support fixture | the **stop** is the first thing reached on every axis |
+| **Cable and loom** | **all three** | walk Roll by hand through its intended range | no bind, stretch, snag or connector strain anywhere in it |
+
+**Why Pitch and Yaw are in this table even though neither is commanded.**  They
+are powered and actively held for the whole run, and `GIMBAL-001` exists
+precisely because two axes once travelled 30 deg while the FC commanded nothing.
+For them the question is not sweep clearance but **what an unexpected excursion
+reaches first.**  If that is the mechanical stop, the consequence is the already
+observed one; if it is a connector or the payload, it is not.
+
+**On margin.**  The commanded 10 deg is a floor, not a bound: overshoot is
+unmeasured, the tracking error at the fault transition has no established upper
+bound, and a reference error is limited only by the stop.  **No specific margin
+is prescribed here** - it is a mechanical judgement against the installed
+geometry.  What matters is that whatever Roll reaches at the extreme is
+understood, and that the first thing it can reach is a stop and not a cable.
+
+`PMAX` is not a factor at this amplitude: 1.2 rad is **68.75 deg** against a
+10 deg sweep, so the A11 `N6` saturation question stays untouched.
+
+### 17.2 Mechanical safety after simultaneous DISABLE and power removal
+
+**This needs no firmware, no CAN and no power.**  A fault disables all three
+drives at once and the independent disconnect does the same thing, so both are
+one test:
+
+1. Motor power **off**, gimbal on its support.
+2. Place **Roll by hand at +10 deg**, release, observe.  Repeat at **-10 deg**.
+3. Place **Pitch and Yaw at their held position** (zero), release, observe.
+4. For each: does it hold, drift, or fall?  How far and how fast?  Does it reach
+   a stop?  Does anything contact?
+
+**Pass condition: nothing reaches anything that is not a mechanical stop, and the
+support catches whatever moves.**  Record what the unpowered detent torque
+actually does - if cogging holds the axes, that is part of the answer and worth
+having written down.
+
+Then confirm, once, before the run:
+
+- the **independent motor-power disconnect** is reachable from where the operator
+  will stand, and cuts motor power **while leaving the FC running** - the P4
+  termination procedure already relies on exactly this;
+- the support is positioned for an axis released **anywhere in the sweep**, not
+  only at zero;
+- the travel envelope is clear of hands and instruments for the whole 33.41 s.
+
+**This is also how the run ends.**  `GIMBAL-010` is open: there is no operator
+shutdown from a healthy RUN, so the exit is removing motor power with the FC
+still running.  **Provoking a FAULT to end a good run remains forbidden.**
+
+### 17.3 Protection appropriate to a low-speed, single-axis, 33 s test
+
+**A current-limited supply is the only independently verifiable protection
+practically available, and it is a bound on SUSTAINED EFFORT, not a torque
+limiter.**  That is the honest description, and it is proportionate to the
+hazard this particular test presents - an axis pushing against something it
+cannot move, for as long as nobody intervenes.
+
+Minimum practical evidence, in order:
+
+1. **Verify the supply's current limit actually acts** - that it enters constant
+   current rather than tripping off or sagging - as a bench check on the supply
+   alone, **before** it is connected to the gimbal.  A limit nobody has seen work
+   is not protection.
+2. **Measure the holding current** of all three drives at the stationary hold on
+   power-up, which every boot already produces.  This is the baseline.
+3. **Set the limit from that measurement**, with enough headroom for the sweep
+   not to trip it, and record the value set.
+4. **Write the abort rule before power-on** - what the operator watches, what
+   makes them pull the disconnect, and who calls it.  This project already
+   specified exactly that discipline for the A15/A16 diagnostic; it applies here.
+
+What the limit does **not** give, stated so nobody over-reads it:
+
+- **Not a per-axis bound** if all three drives share one rail - it bounds total
+  current.  For this test the other two axes are merely holding, so the
+  distinction is weak, but it is not zero.
+- **Not an instantaneous bound.**  Supply capacitance and drive-side energy
+  storage sit between the limit and the winding.  It bounds sustained effort.
+- **Not a verified torque.**  Converting current to torque needs `Kt`.  From the
+  2026-12-16 readback, `1.5 * NPP * flux_linkage` = `1.5 * 14 * 0.01653106`
+  gives **about 0.347 N.m/A** - a plausible estimate from numbers whose
+  definitions are **unconfirmed**, and a hypothesis, not a constant.  For scale,
+  if it held, P4's peak reported torque of 0.012210 N.m is about **0.035 A**, and
+  the `TMAX` encoding range of 10 N.m would be about **28.8 A** - which is one
+  more reason `TMAX` is not a limit.
+
+**`GIMBAL-006` stays OPEN.**  None of the above establishes continuous torque
+limiting.  It establishes a bounded, instrumented, attended condition for one
+33-second single-axis test, which is a different and much smaller claim.
+
+### 17.4 The gate, afterwards
+
+The next software change is the separate, explicit hardware-output
+authorisation, made only after the three items above are established and
+reviewed.  When it is approved: **clean build** - not incremental - and preserve
+the configure line, git hash, binary and **SHA-256** together with the test
+record.  An incremental build has already produced a stale binary that reported
+success in this project; a test whose firmware provenance is uncertain settles
+nothing.
+
+**Until then the gate stays closed.**
