@@ -1565,3 +1565,127 @@ success in this project; a test whose firmware provenance is uncertain settles
 nothing.
 
 **Until then the gate stays closed.**
+
+---
+
+## 18. Roll powered dynamic results - nine runs, 2026-12-16
+
+**PROVENANCE: hardware logs externally analysed; extracted results supplied by the
+operator. The original BIN files were not supplied to Claude and were not reprocessed
+here.** Firmware `PNU_OFP V5.1.31`, githash `a9c6bf698c`, CubeOrangePlus, Roll-only
+hardware bench build. One dry run preceded these and **is not counted as a powered test.**
+
+Common parameters: `GMOV 1`, `GRUN 1`, `GZRO 1`, `GDLY 14000`, `MVENV 12`, `PMAX 1.2`,
+`VMAX 3.0`, `TMAX 10.0`, `MODE 1`, `HOME 0`, `MNT1_TYPE 0`. Only `SLEW` and `PVEL` changed
+between runs.
+
+### 18.1 Tracking
+
+| `SLEW` | `PVEL` | runs | mean RMS | worst peak | mean lag |
+|---|---|---|---|---|---|
+| 2 | 5 | 1 | 0.0514 | 0.2014 | 34.67 ms |
+| 5 | 10 | 2 | 0.1238 | 0.3124 | 34.50 ms |
+| 10 | 20 | 2 | 0.2438 | 0.5410 | 34.14 ms |
+| 20 | 30 | 2 | 0.4919 | 0.9174 | 34.47 ms |
+| 30 | 40 | 2 | 0.7374 | **1.3738** | 34.46 ms |
+
+Degrees. **All nine completed the full cycle, entered and left `C2B_MOVING`, returned to
+zero, passed settling, did not restart, and produced NO FAULT.** Pitch and Yaw `GIMB.Cmd`
+were exactly zero in every logged record.
+
+**The lag is flat at about 34.4 ms across a 15x range of rate, and RMS error is
+proportional to `SLEW`** - together, `RMS ~= SLEW * 0.0345 / sqrt(2)`.
+
+> **That is an empirical description of the tested response and NOT an identified physical
+> model.** The 34.4 ms is a fitted equivalent lag: it is **not** a measured CAN transport
+> delay and **not** an identified motor time constant. Fitted amplitude stayed close to
+> 10 deg at every rate, 30 deg/s included, and the repeats at 5, 10, 20 and 30 were
+> closely reproducible.
+
+**The real Roll drive outperformed the first-order SITL plant substantially** - SITL faulted
+at 10, 20 and 30 deg/s and the hardware did not. **Do not retune the fake gimbal to match
+this without a separate modelling task**; a simulator tuned to one axis's measured answer
+stops being an independent check on the next.
+
+### 18.2 Stopping
+
+Maximum deviation immediately after trajectory termination: **0.0808** (SLEW 2), 0.1605 /
+0.1605 (5), 0.2801 / 0.3200 (10), 0.3389 / 0.4795 (20), **0.9180 / 0.5382** (30) deg.
+All passed the verified-settling criterion. Test 09 around termination:
+
+| ms | Roll |
+|---|---|
+| -20 | -1.4552 |
+| 0 | -0.9180 |
+| +20 | -0.2591 |
+| +40 | +0.0388 |
+| +60 | +0.0178 |
+
+**No large or sustained post-stop oscillation.** This does **not** establish the
+continuous-time peak between 50 Hz samples.
+
+**The 30 deg/s runs exceeded the provisional 1.0 deg tracking threshold transiently and
+still completed without FAULT**, because the excursion was short: in test 09 the longest
+consecutive run **of 50 Hz GIMB records** above 1 deg spanned about **80 ms**, against the
+200 ms dwell.
+
+> **That 80 ms is measured from consecutive logged records. It is NOT an independently
+> reconstructed duration from every 100 Hz supervision sample** - supervision ran at twice
+> the rate the log captured, so the per-tick history is not in the log at all. What the
+> result establishes is that **it is consistent with the 200 ms dwell policy**, which is
+> why no fault occurred.
+
+**The criteria are NOT being changed because a transient exceeded them** - that is what the
+dwell is for.
+
+### 18.3 Structural flexibility - operator-observed
+
+The operator saw apparent Pitch movement during the first 30 deg/s Roll run, examined the
+assembly, repeated the test, and identified **flexible portions of the mechanical structure**
+as the source. The operator's assessment is that Roll reaction torque can deform the
+structure transiently and so excite cross-axis response, more at higher rates.
+
+**Recorded as an operator mechanical finding. Deflection, stiffness, natural frequency and
+cross-axis transfer functions have NOT been quantitatively measured.**
+
+> **What the encoder can and cannot see, stated precisely.** It measures RELATIVE MOTOR
+> ANGLE. It cannot independently observe structural deformation **outside its measurement
+> reference, including movement of the supporting reference structure itself** - deflection
+> there changes where the payload points without changing the measured angle. That is a
+> limit of what the measurement is, not a claim that the encoder registers no structural
+> effect whatever. **The operator observed structural flexibility; its magnitude and
+> dynamic characteristics were not measured.** This is the distinction that will decide
+> attitude stabilisation and SAR pointing accuracy.
+
+**First 30 deg/s run (09)** - Pitch and Yaw commands exactly zero; **Pitch feedback frozen at
++0.024131 deg for 22.24 s while its frame count kept advancing**; Pitch reported torque rose
+approximately linearly to **-0.2711 N.m**, beginning *before* Roll moved and continuing
+*after* Roll stopped; Yaw peak deviation 0.0871 deg; one Yaw oscillation warning.
+
+**Repeated 30 deg/s run (10)** - Pitch feedback varied normally; Pitch torque stayed within
++/-0.00244 N.m, **a factor of about 111 smaller**; no oscillation warning; no FAULT.
+
+| phase | Pitch RMS | Pitch peak | Yaw RMS | Yaw peak |
+|---|---|---|---|---|
+| HOLD | 0.0128 | 0.0262 | 0.0114 | 0.0220 |
+| MOVING | 0.0143 | 0.0262 | **0.0306** | **0.0871** |
+| SETTLING | 0.0125 | 0.0262 | 0.0283 | 0.0661 |
+| POST-TEST | 0.0125 | 0.0262 | 0.0114 | 0.0451 |
+
+One-cycle fits at the 0.4775 Hz Roll excitation: Roll **10.0204**, Pitch **0.00205**, Yaw
+**0.00633** deg. **One-cycle fits, not identified cross-axis transfer functions.**
+
+**What this does and does not settle.** No sustained Pitch motor oscillation; no sustained
+Yaw oscillation in the repeat; small transient Yaw disturbance remains; the observed motion
+is consistent with structural flexibility rather than commanded Pitch movement. But the
+**frozen feedback with an advancing frame count, and a torque ramp bracketing Roll's motion
+on both sides, is an unresolved intermittent observation** - it is neither a proven
+structural effect nor proven integral windup. **A successful repeat does not erase an
+anomaly; it only establishes that it is intermittent.**
+
+### 18.4 What is still not established
+
+Yaw and Pitch dynamic performance are **unmeasured**. `GIMBAL-006` is untouched: **successful
+Roll movement establishes no continuous torque or stall protection** - nine runs that never
+met an obstruction say nothing about the case where one is met. Production flight readiness
+is **not** established.

@@ -5270,6 +5270,91 @@ aircraft.
 
 ---
 
+### A26 - Roll powered dynamic response, nine runs, 2026-12-16. PASSED
+
+**PROVENANCE: hardware logs externally analysed; extracted results supplied by the operator. The
+original BIN files were not supplied and were not reprocessed here.** Firmware `V5.1.31`, githash
+`a9c6bf698c`, CubeOrangePlus, Roll-only hardware bench build. The 2026-12-16 dry run (A25) preceded
+these and **is not counted as a powered test**.
+
+**Nine powered sinusoidal runs, +/-10 deg, one cycle, Roll moving while Pitch and Yaw were commanded
+to hold zero. Every one completed the cycle, entered and left `C2B_MOVING`, returned to zero, passed
+settling, did not restart, and produced NO FAULT.**
+
+| `SLEW` | `PVEL` | runs | mean RMS | worst peak | mean lag |
+|---|---|---|---|---|---|
+| 2 | 5 | 1 | 0.0514 | 0.2014 | 34.67 ms |
+| 5 | 10 | 2 | 0.1238 | 0.3124 | 34.50 ms |
+| 10 | 20 | 2 | 0.2438 | 0.5410 | 34.14 ms |
+| 20 | 30 | 2 | 0.4919 | 0.9174 | 34.47 ms |
+| 30 | 40 | 2 | 0.7374 | **1.3738** | 34.46 ms |
+
+Degrees. **The equivalent lag is flat at about 34.4 ms over a 15x range of rate while RMS error
+scales with `SLEW`**: `RMS ~= SLEW * 0.0345 / sqrt(2)`. **An empirical description of the tested
+response, NOT an identified physical model** - the 34.4 ms is neither a measured CAN transport delay
+nor an identified motor time constant. Fitted amplitude stayed near 10 deg at every rate including
+30 deg/s, and the repeats were closely reproducible.
+
+**The real drive substantially outperformed the first-order SITL plant**, which faulted at 10, 20 and
+30 deg/s where the hardware did not. **The fake gimbal is NOT to be retuned to match this** without a
+separate modelling task: a simulator fitted to one axis's measured answer stops being an independent
+check on the next.
+
+**Stopping.** Maximum post-termination deviation ran 0.0808 deg at `SLEW` 2 to 0.9180 deg at 30, all
+passing the settling criterion, with no large or sustained post-stop oscillation. **The 30 deg/s runs
+exceeded the provisional 1.0 deg tracking threshold transiently and completed anyway** - in test 09
+the longest consecutive run **of 50 Hz GIMB records** above 1 deg spanned about **80 ms**, against
+the 200 ms dwell. **That figure comes from consecutive logged records and is NOT an independently
+reconstructed duration from every 100 Hz supervision sample** - supervision ran at twice the rate the
+log captured. What it establishes is that **the observed result is consistent with the 200 ms dwell
+policy**, which is why no fault occurred. **No threshold was changed**, and none should be because a
+transient crossed it. Neither figure reconstructs the continuous-time peak between samples.
+
+**A26.1 Structural flexibility - OPERATOR-OBSERVED, NOT MEASURED.** The operator saw apparent Pitch
+movement during the first 30 deg/s run, examined the assembly, repeated the test, and identified
+flexible structure as the source: Roll reaction torque deforming the structure transiently and
+exciting cross-axis response, more at higher rates. **Deflection, stiffness, natural frequency and
+cross-axis transfer functions are NOT quantitatively measured.**
+
+> **What the encoder can and cannot see, stated precisely.** It measures RELATIVE MOTOR ANGLE. It
+> cannot independently observe structural deformation **outside its measurement reference, including
+> movement of the supporting reference structure itself** - deflection there changes where the
+> payload points without changing the measured angle. That is a limit of what the measurement is,
+> not a claim that the encoder registers no structural effect whatever. **The operator observed
+> structural flexibility; its magnitude and dynamic characteristics were not measured.** This is the
+> distinction that will decide attitude stabilisation and SAR pointing accuracy.
+
+**A26.2 Pitch torque accumulation - UNRESOLVED, INTERMITTENT.** In the first 30 deg/s run (09), with
+Pitch commanded exactly zero throughout, **Pitch feedback froze at +0.024131 deg for 22.24 s while its
+frame count kept advancing**, and reported Pitch torque rose approximately linearly to **-0.2711
+N.m** - beginning *before* Roll moved and continuing *after* Roll stopped. The repeat (10) showed
+Pitch feedback varying normally and torque within +/-0.00244 N.m, about **111x smaller**, with no
+oscillation warning and no fault.
+
+| phase | Pitch RMS | Pitch peak | Yaw RMS | Yaw peak |
+|---|---|---|---|---|
+| HOLD | 0.0128 | 0.0262 | 0.0114 | 0.0220 |
+| MOVING | 0.0143 | 0.0262 | **0.0306** | **0.0871** |
+| SETTLING | 0.0125 | 0.0262 | 0.0283 | 0.0661 |
+| POST-TEST | 0.0125 | 0.0262 | 0.0114 | 0.0451 |
+
+One-cycle fits at the 0.4775 Hz Roll excitation: Roll 10.0204, Pitch 0.00205, Yaw 0.00633 deg -
+**one-cycle fits, not identified transfer functions.**
+
+What is settled: no sustained Pitch motor oscillation, no sustained Yaw oscillation in the repeat, and
+the observed physical motion is consistent with structural flexibility rather than commanded Pitch
+movement. What is not: **a frozen feedback value with an advancing frame count, and a torque ramp
+bracketing Roll's motion on both sides, is neither a proven structural effect nor proven integral
+windup.** **A successful repeat does not erase an anomaly - it establishes that it is intermittent**,
+which is the harder thing to chase.
+
+**A26.3 Still unestablished.** Yaw and Pitch dynamic performance are **unmeasured**. `GIMBAL-006` is
+untouched: **nine runs that never met an obstruction say nothing about the case where one is met**, so
+successful Roll movement establishes no continuous torque or stall protection. Production flight
+readiness is **not** established.
+
+---
+
 ### A25 - first Roll-only hardware run, 2026-12-16. A DRY RUN, and it verified the gate
 
 **`01_S1_RollOnly.bin`. Operator-supplied and independently analysed; no BIN file was read
