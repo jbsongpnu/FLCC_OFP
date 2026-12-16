@@ -659,14 +659,20 @@ protected:
     struct TrackState {
         uint32_t accum_ms = 0;      // fresh violating time accumulated
         uint32_t last_ms = 0;       // when the previous fresh violating sample arrived
+        uint32_t last_cnt = 0;      // which sample that was, so one is not counted twice
         // AN EXPLICIT FLAG RATHER THAN last_ms == 0.  A sentinel that collides with a
         // legal input is a bug waiting for the input: AP_HAL::millis() really is 0 for
         // the first millisecond after boot, and a test that starts its clock at 0 - as
         // ours do - silently loses its first interval.  Found by exactly that.
         bool     armed = false;
     };
+    // fb_cnt identifies the MEASUREMENT, not the tick.  A sample stays fresh for as long
+    // as the freshness bound allows, so the driver reads the same one on several
+    // consecutive ticks; charging each of those would let a single measurement complete a
+    // dwell shorter than the freshness bound.
     static bool track_error_fault(float cmd_rad, float meas_rad, bool fb_fresh,
-                                  float tol_rad, uint32_t dwell_ms, uint32_t now_ms,
+                                  uint32_t fb_cnt, float tol_rad,
+                                  uint32_t dwell_ms, uint32_t now_ms,
                                   TrackState &st);
 
     // 2B.  Movement inconsistent with the authorised command.  Separate from 2A because a

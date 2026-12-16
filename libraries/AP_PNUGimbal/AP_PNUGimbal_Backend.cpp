@@ -1730,8 +1730,9 @@ float AP_PNUGimbal_Backend::c2b_stationary_target(uint8_t axis) const
 // NOTHING HERE AUTHORISES MOVEMENT; c2b_movement_permitted() is still a false constant.
 
 bool AP_PNUGimbal_Backend::track_error_fault(float cmd_rad, float meas_rad, bool fb_fresh,
-                                             float tol_rad, uint32_t dwell_ms,
-                                             uint32_t now_ms, TrackState &st)
+                                             uint32_t fb_cnt, float tol_rad,
+                                             uint32_t dwell_ms, uint32_t now_ms,
+                                             TrackState &st)
 {
     if (!isfinite(cmd_rad) || !isfinite(meas_rad)) {
         // A bad float is not a tracking error; it is a broken input, and treating it as
@@ -1753,11 +1754,22 @@ bool AP_PNUGimbal_Backend::track_error_fault(float cmd_rad, float meas_rad, bool
     }
     if (!st.armed) {
         st.last_ms = now_ms;        // first fresh violating sample - no interval yet
+        st.last_cnt = fb_cnt;
         st.armed = true;
         return false;
     }
+    if (fb_cnt == st.last_cnt) {
+        // THE SAME MEASUREMENT, READ AGAIN.  A sample stays fresh for as long as the
+        // freshness bound allows, so the driver sees it on several consecutive ticks.
+        // Charging each of those ticks would let ONE measurement complete a dwell
+        // shorter than the freshness bound - evidence counted as many times as it was
+        // looked at.  Elapsed time is still what accumulates; a distinct sample is
+        // merely what permits it to.
+        return (st.accum_ms >= dwell_ms);
+    }
     st.accum_ms += (now_ms - st.last_ms);
     st.last_ms = now_ms;
+    st.last_cnt = fb_cnt;
     return (st.accum_ms >= dwell_ms);
 }
 
@@ -1963,7 +1975,7 @@ bool AP_PNUGimbal_Backend::c2b_supervise(uint32_t now_ms)
 
         // 2A.  With a stationary command this is a sustained-offset check; the dwell is
         // what keeps a transient from faulting the session.
-        if (track_error_fault(cmd_rad, meas_rad, fresh,
+        if (track_error_fault(cmd_rad, meas_rad, fresh, fb.frame_cnt,
                               radians(AP_PNUGIMBAL_C2B_TRACK_TOL_DEG),
                               AP_PNUGIMBAL_C2B_TRACK_DWELL_MS, now_ms, _c2b_track[axis])) {
             GCS_SEND_TEXT(MAV_SEVERITY_CRITICAL,

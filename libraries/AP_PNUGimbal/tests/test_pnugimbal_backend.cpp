@@ -784,12 +784,17 @@ TEST(PNUGimbalC2B, S16_RevokingDoesNotChangeTheTransmittedTarget)
 static const float TOL = radians(1.0f);
 
 // ---- 2A tracking error ----------------------------------------------------
+//
+// The frame counter argument is feedback.frame_cnt.  Most tests below pass the
+// timestamp as the counter, because in those tests a new instant IS a new sample; the
+// ones that matter pass it explicitly to separate the two.
 
 TEST(PNUGimbalC2BTrack, T1_InsideToleranceNeverFaults)
 {
     TestBackend::TrackState st;
     for (uint32_t t = 0; t < 5000; t += 10) {
-        EXPECT_FALSE(TestBackend::track_error_fault(0.0f, radians(0.9f), true, TOL, 200, t, st));
+        EXPECT_FALSE(TestBackend::track_error_fault(0.0f, radians(0.9f), true, t, TOL,
+                                                     200, t, st));
     }
     EXPECT_EQ(0u, st.accum_ms);
 }
@@ -799,25 +804,31 @@ TEST(PNUGimbalC2BTrack, T2_SustainedErrorFaultsAfterTheDwellAndNotBefore)
     TestBackend::TrackState st;
     // the first violating sample starts the interval and cannot itself fault: there is
     // no elapsed time to measure yet
-    EXPECT_FALSE(TestBackend::track_error_fault(0.0f, radians(5.0f), true, TOL, 200, 1000, st));
-    EXPECT_FALSE(TestBackend::track_error_fault(0.0f, radians(5.0f), true, TOL, 200, 1100, st));
-    EXPECT_FALSE(TestBackend::track_error_fault(0.0f, radians(5.0f), true, TOL, 200, 1190, st))
+    EXPECT_FALSE(TestBackend::track_error_fault(0.0f, radians(5.0f), true, 1, TOL, 200,
+                                                 1000, st));
+    EXPECT_FALSE(TestBackend::track_error_fault(0.0f, radians(5.0f), true, 2, TOL, 200,
+                                                 1100, st));
+    EXPECT_FALSE(TestBackend::track_error_fault(0.0f, radians(5.0f), true, 3, TOL, 200,
+                                                 1190, st))
         << "190 ms accumulated, still under the 200 ms dwell";
-    EXPECT_TRUE(TestBackend::track_error_fault(0.0f, radians(5.0f), true, TOL, 200, 1210, st));
+    EXPECT_TRUE(TestBackend::track_error_fault(0.0f, radians(5.0f), true, 4, TOL, 200,
+                                                1210, st));
     EXPECT_GE(st.accum_ms, 200u);
 }
 
 TEST(PNUGimbalC2BTrack, T3_TheDwellIsRealTimeNotSampleCount)
 {
-    // SAME ELAPSED TIME, TEN TIMES THE RATE.  A sample-counting dwell would fault ten
-    // times sooner here; this one must not.
+    // SAME ELAPSED TIME, TEN TIMES THE RATE, a new sample every tick in both.  A
+    // sample-counting dwell would fault ten times sooner here; this one must not.
     TestBackend::TrackState slow, fast;
     bool slow_fault = false, fast_fault = false;
     for (uint32_t t = 0; t <= 150; t += 50) {
-        slow_fault |= TestBackend::track_error_fault(0.0f, radians(5.0f), true, TOL, 200, t, slow);
+        slow_fault |= TestBackend::track_error_fault(0.0f, radians(5.0f), true, t, TOL,
+                                                      200, t, slow);
     }
     for (uint32_t t = 0; t <= 150; t += 5) {
-        fast_fault |= TestBackend::track_error_fault(0.0f, radians(5.0f), true, TOL, 200, t, fast);
+        fast_fault |= TestBackend::track_error_fault(0.0f, radians(5.0f), true, t, TOL,
+                                                      200, t, fast);
     }
     EXPECT_FALSE(slow_fault);
     EXPECT_FALSE(fast_fault) << "150 ms is 150 ms whatever the update rate";
@@ -828,10 +839,11 @@ TEST(PNUGimbalC2BTrack, T4_AnIntermittentExcursionNeverAccumulates)
 {
     TestBackend::TrackState st;
     bool faulted = false;
-    // violating, then in tolerance, repeatedly, for far longer than the dwell
     for (uint32_t t = 0; t < 4000; t += 100) {
-        faulted |= TestBackend::track_error_fault(0.0f, radians(5.0f), true, TOL, 200, t, st);
-        faulted |= TestBackend::track_error_fault(0.0f, radians(0.1f), true, TOL, 200, t + 10, st);
+        faulted |= TestBackend::track_error_fault(0.0f, radians(5.0f), true, t, TOL, 200,
+                                                   t, st);
+        faulted |= TestBackend::track_error_fault(0.0f, radians(0.1f), true, t + 10, TOL,
+                                                   200, t + 10, st);
     }
     EXPECT_FALSE(faulted) << "a transient that keeps clearing is not a sustained error";
     EXPECT_EQ(0u, st.accum_ms);
@@ -840,33 +852,38 @@ TEST(PNUGimbalC2BTrack, T4_AnIntermittentExcursionNeverAccumulates)
 TEST(PNUGimbalC2BTrack, T5_StaleFeedbackCannotCompleteTheDwell)
 {
     TestBackend::TrackState st;
-    TestBackend::track_error_fault(0.0f, radians(5.0f), true, TOL, 200, 1000, st);
-    TestBackend::track_error_fault(0.0f, radians(5.0f), true, TOL, 200, 1050, st);
+    TestBackend::track_error_fault(0.0f, radians(5.0f), true, 1, TOL, 200, 1000, st);
+    TestBackend::track_error_fault(0.0f, radians(5.0f), true, 2, TOL, 200, 1050, st);
     EXPECT_EQ(50u, st.accum_ms);
 
     // A LONG GAP WITH NOTHING OBSERVED.  Ten seconds of it must add nothing, because
     // the axis was not being watched - that is the whole rule.
-    EXPECT_FALSE(TestBackend::track_error_fault(0.0f, radians(5.0f), false, TOL, 200, 11000, st));
+    EXPECT_FALSE(TestBackend::track_error_fault(0.0f, radians(5.0f), false, 2, TOL, 200,
+                                                 11000, st));
     EXPECT_EQ(50u, st.accum_ms) << "unobserved time must not count";
 
     // and the first fresh sample after the gap restarts the interval rather than
     // charging the whole gap to it
-    EXPECT_FALSE(TestBackend::track_error_fault(0.0f, radians(5.0f), true, TOL, 200, 11010, st));
+    EXPECT_FALSE(TestBackend::track_error_fault(0.0f, radians(5.0f), true, 3, TOL, 200,
+                                                 11010, st));
     EXPECT_EQ(50u, st.accum_ms);
-    EXPECT_FALSE(TestBackend::track_error_fault(0.0f, radians(5.0f), true, TOL, 200, 11060, st));
+    EXPECT_FALSE(TestBackend::track_error_fault(0.0f, radians(5.0f), true, 4, TOL, 200,
+                                                 11060, st));
     EXPECT_EQ(100u, st.accum_ms);
 }
 
 TEST(PNUGimbalC2BTrack, T6_AGapDoesNotEraseARealSustainedError)
 {
     TestBackend::TrackState st;
+    uint32_t cnt = 0;
     for (uint32_t t = 1000; t <= 1150; t += 50) {
-        TestBackend::track_error_fault(0.0f, radians(5.0f), true, TOL, 200, t, st);
+        TestBackend::track_error_fault(0.0f, radians(5.0f), true, ++cnt, TOL, 200, t, st);
     }
     EXPECT_EQ(150u, st.accum_ms);
-    TestBackend::track_error_fault(0.0f, radians(5.0f), false, TOL, 200, 1200, st);
-    TestBackend::track_error_fault(0.0f, radians(5.0f), true, TOL, 200, 1250, st);
-    EXPECT_TRUE(TestBackend::track_error_fault(0.0f, radians(5.0f), true, TOL, 200, 1310, st))
+    TestBackend::track_error_fault(0.0f, radians(5.0f), false, cnt, TOL, 200, 1200, st);
+    TestBackend::track_error_fault(0.0f, radians(5.0f), true, ++cnt, TOL, 200, 1250, st);
+    EXPECT_TRUE(TestBackend::track_error_fault(0.0f, radians(5.0f), true, ++cnt, TOL, 200,
+                                                1310, st))
         << "the error was there before the gap and after it";
 }
 
@@ -875,11 +892,11 @@ TEST(PNUGimbalC2BTrack, T7_BothDirectionsAndTheBoundaryItself)
     TestBackend::TrackState pos, neg, edge;
     bool pf = false, nf = false, ef = false;
     for (uint32_t t = 0; t <= 400; t += 50) {
-        pf |= TestBackend::track_error_fault(0.0f, radians(5.0f), true, TOL, 200, t, pos);
-        nf |= TestBackend::track_error_fault(0.0f, radians(-5.0f), true, TOL, 200, t, neg);
+        pf |= TestBackend::track_error_fault(0.0f, radians(5.0f), true, t, TOL, 200, t, pos);
+        nf |= TestBackend::track_error_fault(0.0f, radians(-5.0f), true, t, TOL, 200, t, neg);
         // EXACTLY at tolerance is inside it - the comparison is <=, so a boundary sample
         // is not a violation
-        ef |= TestBackend::track_error_fault(0.0f, TOL, true, TOL, 200, t, edge);
+        ef |= TestBackend::track_error_fault(0.0f, TOL, true, t, TOL, 200, t, edge);
     }
     EXPECT_TRUE(pf);
     EXPECT_TRUE(nf) << "a negative error is the same magnitude of failure";
@@ -891,7 +908,7 @@ TEST(PNUGimbalC2BTrack, T8_NonFiniteInputIsNotATrackingError)
     TestBackend::TrackState st;
     const float nan_f = NAN;
     for (uint32_t t = 0; t <= 2000; t += 50) {
-        EXPECT_FALSE(TestBackend::track_error_fault(0.0f, nan_f, true, TOL, 200, t, st));
+        EXPECT_FALSE(TestBackend::track_error_fault(0.0f, nan_f, true, t, TOL, 200, t, st));
     }
     EXPECT_EQ(0u, st.accum_ms) << "a broken input must not fault the axis";
 }
@@ -900,13 +917,14 @@ TEST(PNUGimbalC2BTrack, T9_TheMillisecondCounterWrapping)
 {
     TestBackend::TrackState st;
     const uint32_t near_top = 0xFFFFFF00UL;        // 256 ms before the uint32 wrap
-    TestBackend::track_error_fault(0.0f, radians(5.0f), true, TOL, 200, near_top, st);
-    TestBackend::track_error_fault(0.0f, radians(5.0f), true, TOL, 200, near_top + 100, st);
+    TestBackend::track_error_fault(0.0f, radians(5.0f), true, 1, TOL, 200, near_top, st);
+    TestBackend::track_error_fault(0.0f, radians(5.0f), true, 2, TOL, 200, near_top + 100,
+                                   st);
     EXPECT_EQ(100u, st.accum_ms);
     // ACROSS THE WRAP.  Unsigned subtraction is exact modulo 2^32, so this needs no
     // special case - but it needs a test, because a signed or float clock would give a
     // 49-day interval here and fault the axis instantly.
-    EXPECT_TRUE(TestBackend::track_error_fault(0.0f, radians(5.0f), true, TOL, 200,
+    EXPECT_TRUE(TestBackend::track_error_fault(0.0f, radians(5.0f), true, 3, TOL, 200,
                                                near_top + 350, st));
     EXPECT_EQ(350u, st.accum_ms) << "250 ms more, not 4.29e9";
 }
@@ -914,31 +932,56 @@ TEST(PNUGimbalC2BTrack, T9_TheMillisecondCounterWrapping)
 TEST(PNUGimbalC2BTrack, T10_TheSameInstantTwiceAddsNothing)
 {
     TestBackend::TrackState st;
-    TestBackend::track_error_fault(0.0f, radians(5.0f), true, TOL, 200, 1000, st);
+    TestBackend::track_error_fault(0.0f, radians(5.0f), true, 1, TOL, 200, 1000, st);
     for (uint8_t i = 0; i < 50; i++) {
         // the driver can tick more than once inside one millisecond
-        EXPECT_FALSE(TestBackend::track_error_fault(0.0f, radians(5.0f), true, TOL, 200,
-                                                     1000, st));
+        EXPECT_FALSE(TestBackend::track_error_fault(0.0f, radians(5.0f), true, 1, TOL,
+                                                     200, 1000, st));
     }
     EXPECT_EQ(0u, st.accum_ms) << "no time passed, so no time may be charged";
 }
 
-TEST(PNUGimbalC2BTrack, T11_TheDwellCountsTicksNotDistinctSamples)
+TEST(PNUGimbalC2BTrack, T11_OneSampleCannotCompleteADwellHoweverOftenItIsRead)
 {
-    // AN HONEST LIMIT, PINNED SO IT CANNOT BE FORGOTTEN.  The helper is given a verdict
-    // on freshness, not the sample's identity, so a dwell shorter than the freshness
-    // bound can be completed while ONE measurement is re-read.  Here the same sample
-    // stays fresh for 50 ms and a 30 ms dwell duly completes.
+    // THE STAGE 2 LIMITATION, NOW CLOSED.  A sample stays fresh for as long as the
+    // freshness bound allows, so the driver re-reads it on several consecutive ticks.
+    // Until the frame counter was passed in, each of those ticks was charged, and ONE
+    // measurement could complete any dwell shorter than the freshness bound.
     //
-    // The production dwell is 200 ms against a 50 ms freshness bound, so at least four
-    // distinct samples are always involved - but that is a property of the chosen
-    // numbers, not of this function, and both numbers are provisional.
+    // Here the clock advances through a 30 ms dwell while frame_cnt never does.
     TestBackend::TrackState st;
     bool faulted = false;
-    for (uint32_t t = 0; t <= 50; t += 10) {
-        faulted |= TestBackend::track_error_fault(0.0f, radians(5.0f), true, TOL, 30, t, st);
+    for (uint32_t t = 0; t <= 500; t += 10) {
+        faulted |= TestBackend::track_error_fault(0.0f, radians(5.0f), true, 7, TOL, 30,
+                                                   t, st);
     }
-    EXPECT_TRUE(faulted);
+    EXPECT_FALSE(faulted) << "half a second of ticks, one measurement, no evidence";
+    EXPECT_EQ(0u, st.accum_ms);
+
+    // the very next DISTINCT sample is what lets the interval close
+    EXPECT_TRUE(TestBackend::track_error_fault(0.0f, radians(5.0f), true, 8, TOL, 30,
+                                               510, st));
+}
+
+TEST(PNUGimbalC2BTrack, T12_SlowFeedbackUnderAFastTickAccumulatesOnlyRealEvidence)
+{
+    // 400 Hz of supervision over 100 Hz of feedback: four ticks per sample.  What
+    // accumulates is the elapsed time between DISTINCT samples, so the dwell completes
+    // on the same wall clock as it would at any other tick rate.
+    TestBackend::TrackState st;
+    bool faulted = false;
+    uint32_t fault_at = 0;
+    for (uint32_t t = 0; t <= 400; t += 2.5f) {
+        const uint32_t cnt = t / 10;            // a new sample every 10 ms
+        if (TestBackend::track_error_fault(0.0f, radians(5.0f), true, cnt, TOL, 200, t,
+                                           st) && !faulted) {
+            faulted = true;
+            fault_at = t;
+        }
+    }
+    ASSERT_TRUE(faulted);
+    EXPECT_GE(fault_at, 200u) << "the dwell may not complete early";
+    EXPECT_LE(fault_at, 225u) << "nor unreasonably late";
 }
 
 // ---- 2B unexpected movement ------------------------------------------------
@@ -996,8 +1039,7 @@ TEST(PNUGimbalC2BMove, U5_StaleOrBrokenInputJudgesNothing)
 {
     const float hold = radians(0.5f), dir = radians(0.25f), over = radians(0.5f);
     EXPECT_EQ(TestBackend::MoveVerdict::OK,
-              TestBackend::move_judge(0.0f, 0.0f, radians(90.0f), 0.0f, 0.0f, false,
-                                      hold, dir, over))
+              TestBackend::move_judge(0.0f, 0.0f, radians(90.0f), 0.0f, 0.0f, false, hold, dir, over))
         << "a stale sample is the freshness rule's business, not this one's";
     EXPECT_EQ(TestBackend::MoveVerdict::OK,
               TestBackend::move_judge(0.0f, 0.0f, NAN, 0.0f, 0.0f, true, hold, dir, over));
