@@ -159,6 +159,29 @@
 // thresholds as ARGUMENTS, so a test supplies its own and these are only the defaults the
 // production call sites use.
 #define AP_PNUGIMBAL_C2B_TRACK_TOL_DEG     (1.0f)   // provisional tracking-error bound
+// THE MOVING AXIS HAS ITS OWN BOUND, and this is the split of what used to be one
+// constant.  Until 2026-12-17 the 1.0 deg above was applied to all three axes alike -
+// to the one under a trajectory AND to the two sitting at their stationary targets -
+// so raising it for bench tuning would have raised the sustained-offset bound on the
+// held axes at the same time.  They are now separate numbers: this one is read only
+// where relaxed[axis] is true - the axis of a powered build that is actually executing
+// its trajectory - and every other case keeps 1.0 deg unchanged.
+//
+// WHY 3.0.  Yaw's measured equivalent lag is about 325 ms, and a lag tau produces a
+// peak tracking error of roughly tau*v_peak with no instability whatever - 2.30 deg at
+// SLEW = 10 on the new waveform.  The 1.0 deg bound was therefore measuring the lag and
+// aborting the trial that was meant to measure it: it faulted at SLEW = 5 at 0.44 s,
+// exactly where that arithmetic says it must.  This is an AUTHORISED BENCH TUNING
+// BOUND and nothing else - it is not a tracking acceptance criterion, and a trial that
+// merely avoids faulting has not thereby tracked well.  Evaluate the measured RMS and
+// peak error on their own.
+//
+// IT IS UNREACHABLE IN A PRODUCTION BUILD, AND IN A DRY RUN.  It is selected by
+// relaxed[], which is written only inside #if PNU_GIMBAL_BENCH_MOVE and only while the
+// state is C2B_MOVING - a state a dry run never enters, because its output gate is shut
+// and bench_tick() therefore never asks for it.  Without a bench profile every element is
+// false on every tick and this constant is never the one selected.  RUN is untouched.
+#define AP_PNUGIMBAL_C2B_MOVE_TOL_DEG      (3.0f)   // bench tuning, MOVING axis only
 #define AP_PNUGIMBAL_C2B_TRACK_DWELL_MS    (200U)   // provisional sustained-error dwell
 #define AP_PNUGIMBAL_C2B_HOLD_TOL_DEG      (0.5f)   // provisional C2-B stationary bound
 #define AP_PNUGIMBAL_C2B_DIR_TOL_DEG       (0.25f)  // provisional wrong-direction margin
@@ -613,7 +636,14 @@ protected:
     // moving[] marks the axes following a trajectory.  During C2B_MOVING exactly one is
     // set; in C2B_READY none is, and the inactive axes of a move are supervised against
     // their approved stationary targets exactly as they are in READY.
-    bool c2b_supervise(uint32_t now_ms, const bool moving[AP_PNUGIMBAL_NUM_AXES]);
+    // moving[]  - the axis is under trajectory supervision: a profile is running on it
+    //             OR it is in the settle window that follows one.  Suppresses the
+    //             dwell-free hold check, which the settle window would otherwise trip.
+    // relaxed[] - a trajectory is ACTUALLY EXECUTING on the axis.  Selects the wider
+    //             bench tracking bound.  A strict subset of moving[]: it excludes the
+    //             settle window and the whole of a dry run.  See A28.7.
+    bool c2b_supervise(uint32_t now_ms, const bool moving[AP_PNUGIMBAL_NUM_AXES],
+                       const bool relaxed[AP_PNUGIMBAL_NUM_AXES]);
 
 #if PNU_GIMBAL_BENCH_MOVE
     // TEMPORARY, see AP_PNUGimbal_BenchMove.h.  Advances the profile and reports phase

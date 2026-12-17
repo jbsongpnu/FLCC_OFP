@@ -85,9 +85,12 @@ OPERATOR REMARKS
 - **Keep `PVEL` above `SLEW`.** Below it the drive's own limiter becomes the binding
   constraint and the axis lags. That lag is visible as tracking error but does not announce
   its cause, so excluding it in advance is worth more than diagnosing it afterwards.
-- **A transient excursion past 1.0 deg is not automatically a failure.** Roll test 09 did
-  it and completed; the 200 ms dwell exists for exactly that. **Do not widen a threshold to
-  make a trial pass** - the measured error at that rate IS the result.
+- **A transient excursion past the bound is not automatically a failure.** Roll test 09 did
+  it at 1.0 deg and completed; the 200 ms dwell exists for exactly that. **Do not widen a
+  threshold to make a trial pass** - the measured error at that rate IS the result. The
+  moving-axis bound was raised to 3.0 deg on 2026-12-17 as an authorised bench tuning
+  allowance, **not** as an acceptance criterion: a trial that merely avoids faulting has
+  not thereby tracked well, so record RMS and peak error whatever the verdict.
 - **Record a fault as a result.** A faulted trial at a known gain set is data; an unrecorded
   one is a gap.
 
@@ -96,6 +99,39 @@ OPERATOR REMARKS
 `SLEW` / `PVEL`: **2/5**, 5/10, 10/20, 20/30, 30/40. The operator chooses the rate per
 trial from the current gains, the previous response and observed mechanical behaviour.
 **There is no automatic progression**, by design.
+
+On the offset cosine of 2026-12-17 each rung means:
+
+| `SLEW` | `T` (s) | per axis, 1 cycle | peak rate (deg/s) | peak accel (deg/s2) |
+|---:|---:|---:|---:|---:|
+| 2 | 22.214 | 22.21 | 1.414 | 0.4 |
+| 5 | 8.886 | 8.89 | 3.536 | 2.5 |
+| 10 | 4.443 | 4.44 | 7.071 | 10.0 |
+| 20 | 2.221 | 2.22 | 14.142 | 40.0 |
+| 30 | 1.481 | 1.48 | 21.213 | 90.0 |
+
+**Peak rate is `0.7071*SLEW`, not `SLEW`** - `SLEW` sets the period, and the period is
+chosen to hold peak acceleration at `SLEW^2/10`, which is what the old centred sine
+produced at the same setting.
+
+For an axis whose equivalent lag is `tau`, expect a peak tracking error of roughly
+`tau * 0.7071 * SLEW`. At Yaw's measured `tau` of about 325 ms that is 0.46 deg at
+`SLEW 2`, 1.15 at 5 and 2.30 at 10.
+
+**But the tracking bound is not what stops you first.** The **overrun** rule, unchanged at
+0.5 deg, fires at the command reversal, where lag error has collapsed to zero and what
+remains is the acceleration residual of roughly `tau^2 * alpha`. Setting that below
+0.5 deg gives a ceiling of `sqrt(0.5 * 10) / tau` in `SLEW`:
+
+| axis | measured `tau` | overrun ceiling | tracking ceiling at 3.0 deg | **binds first** |
+|---|---:|---:|---:|---|
+| Roll | 34.4 ms | `SLEW` 65 | `SLEW` 123 | overrun, far above the ladder |
+| Yaw at the tuning gains | 325 ms | **`SLEW` 6.9** | `SLEW` 13.1 | **overrun** |
+
+So at those Yaw gains **`SLEW 5` is the top of the ladder, not 10** - and the next rung
+needs **less lag**, not a wider bound. `tau^2 * alpha` is a first-order estimate; check it
+against the measured error at the turning point of the last good run before trusting it
+for a rate you have not yet tried.
 
 ## Sequence
 

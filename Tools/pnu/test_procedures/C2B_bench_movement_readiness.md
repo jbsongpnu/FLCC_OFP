@@ -23,19 +23,30 @@ envelope violation.** That is a simulated drive and says nothing about this hard
 
 ## 1. The profile
 
+> **REVISED 2026-12-17.** The centred sine is replaced by an offset cosine, and the
+> moving-axis tracking bound by a separate 3.0 deg. See section 19; the figures in this
+> section are the revised ones.
+
 | | |
 |---|---|
-| Amplitude | **+/-10 deg**, fixed in `AP_PNUGimbal_BenchMove.h`, not a parameter |
-| Cycles | **2** per axis |
+| Waveform | `theta(t) = DIR * 5.0 * (1 - cos(2*pi*t/T))`, travelling `0 -> +/-10 -> 0` |
+| Travel | **+/-10 deg** peak, one side of zero only, fixed in `AP_PNUGimbal_BenchMove.h` |
+| Cycles | **2** per axis (**1** in a single-axis build) |
 | Order | **Roll -> Yaw -> Pitch**, one axis at a time, the other two held at zero |
-| `SLEW` | **2 deg/s** -> `T = 2*pi*A/SLEW` = **31.4159 s**, per axis **62.83 s** |
+| `SLEW` | **2 deg/s** -> `T = 2*pi*sqrt(10*5)/SLEW` = **22.2144 s**, per axis **44.43 s** |
 | `PVEL` | **5 deg/s** candidate - see section 3, it is not free of constraints |
 | Inter-axis | **2000 ms** stationary settle, fixed, not a parameter |
-| Sequence | 3 x (62.83 + 2.00) = **194.50 s** of C2-B, plus **~16.1 s** pre-RUN at `GDLY 14000` |
+| Sequence | 3 x (44.43 + 2.00) = **139.29 s** of C2-B, plus **~16.1 s** pre-RUN at `GDLY 14000` |
 | End state | all three axes stationary at the session-local zero, `C2B_READY`, no restart |
 
-Peak commanded rate is `SLEW` itself, by construction of `T`. Mean absolute rate is
-`2*SLEW/pi` = **1.27 deg/s**.
+Peak commanded rate is **`0.70710678 * SLEW`** = 1.414 deg/s at `SLEW 2`. Peak commanded
+acceleration is `SLEW^2/10` = **0.4 deg/s2**, which is **identical to the old waveform's**
+at the same `SLEW` - that is what fixes the period.
+
+**The waveform is stationary at both ends.** The old centred sine was at its fastest
+wherever it was at zero, so it started at full commanded rate and ended with a step from
+`SLEW` to nothing. This one starts and finishes with the axis already at rest, so the
+handover to the stationary zero command is continuous in position **and** in rate.
 
 ---
 
@@ -220,16 +231,16 @@ simulated drive.
   16.2   C2 hold <axis> tx/rx, gap, age, final, max            x3
   16.2   HOLD -> RUN (initial hold complete)
   16.2   RUN -> C2B_READY (C2B reference valid)
-  16.2   C2B bench sine A=10 deg x2, SLEW 2, T 31.42 s
+  16.2   C2B bench cos 0..+10 deg x2, SLEW 2.0, T 22.21 s
   16.2   C2B bench PVEL 5, MVENV 12, order roll-yaw-pitch
   16.2   C2B bench roll start
   16.2   C2B_READY -> C2B_MOVING (C2B trajectory start)
-  79.0   C2B_MOVING -> C2B_READY (C2B trajectory complete)
-  81.0   C2B bench roll profile complete, settled|NOT settled at zero
-  81.0   C2B bench yaw start               <- STARTS EITHER WAY, see 13.5
-  81.0   C2B_READY -> C2B_MOVING (C2B trajectory start)
- 143.9   C2B_MOVING -> C2B_READY (C2B trajectory complete)
- 145.9   C2B bench yaw profile complete, ... at zero
+  60.6   C2B_MOVING -> C2B_READY (C2B trajectory complete)
+  62.6   C2B bench roll profile complete, settled at zero
+  62.6   C2B bench yaw start               <- ONLY IF ROLL SETTLED, see 13.5
+  62.6   C2B_READY -> C2B_MOVING (C2B trajectory start)
+ 107.1   C2B_MOVING -> C2B_READY (C2B trajectory complete)
+ 109.1   C2B bench yaw profile complete, ... at zero
  145.9   C2B bench pitch start
  145.9   C2B_READY -> C2B_MOVING (C2B trajectory start)
  208.7   C2B_MOVING -> C2B_READY (C2B trajectory complete)
@@ -318,11 +329,14 @@ is known, **not so they can be worked through on the day.**
 
 | Step | `SLEW` | `PVEL` | `T` | per axis | 3-axis sequence | Gate before running it |
 |---|---|---|---|---|---|---|
-| 1 | **2** | 5 | 31.416 s | 62.83 s | **194.5 s** | section 9 resolved; Roll-only first, section 11 |
-| 2 | 5 | 10 | 12.566 s | 25.13 s | 81.4 s | step 1 complete on all three axes, peak tracking error **and its margin to 1.0 deg** measured and accepted |
-| 3 | 10 | 20 | 6.283 s | 12.57 s | 43.7 s | step 2 as above, **and** the measured error has been shown to scale no worse than linearly with rate |
-| 4 | 20 | 30 | 3.142 s | 6.28 s | 24.8 s | step 3 as above; **thermal behaviour observed**, which nothing has yet measured |
-| 5 | 30 | 40 | 2.094 s | 4.19 s | 18.6 s | step 4 as above |
+| 1 | **2** | 5 | 22.214 s | 44.43 s | **139.3 s** | section 9 resolved; Roll-only first, section 11 |
+| 2 | 5 | 10 | 8.886 s | 17.77 s | 59.3 s | step 1 complete on all three axes, peak tracking error **and its margin to 3.0 deg** measured and accepted |
+| 3 | 10 | 20 | 4.443 s | 8.89 s | 32.7 s | step 2 as above, **and** the measured error has been shown to scale no worse than linearly with rate |
+| 4 | 20 | 30 | 2.221 s | 4.44 s | 19.3 s | step 3 as above; **thermal behaviour observed**, which nothing has yet measured |
+| 5 | 30 | 40 | 1.481 s | 2.96 s | 14.9 s | step 4 as above |
+
+Peak commanded rate at each step is `0.7071*SLEW`, not `SLEW`; peak commanded acceleration
+is `SLEW^2/10`, unchanged from the waveform these gates were originally written against.
 
 **`PVEL` must stay above `SLEW`.** Below it the motor becomes the binding limit and lags the
 command. **The lag is observable** as `GIMB.Pos - GIMB.Cmd`; what is not observable is that
@@ -347,7 +361,8 @@ stationary, so no tracking lag was ever exercised.**
 
 | Rule | Threshold | Response |
 |---|---|---|
-| Tracking error | **1.0 deg sustained 200 ms** | **FAULT** |
+| Tracking error, **axis executing a trajectory, powered build** | **3.0 deg sustained 200 ms** (was 1.0; see section 19) | **FAULT** |
+| Tracking error, **every other case** - held axis, non-driven axis, settle window, **and every axis of a dry run** | **1.0 deg sustained 200 ms** - unchanged | **FAULT** |
 | Stationary displacement, C2-B | 0.5 deg from the approved target, no dwell | **FAULT** |
 | Wrong-way | 0.25 deg against a moving command, with error increasing | **FAULT** |
 | Overrun | 0.5 deg past the requested angle | **FAULT** |
@@ -357,8 +372,13 @@ stationary, so no tracking lag was ever exercised.**
 | Effort / stall | - | **not connected to anything** |
 
 > **The tracking rule is the one that decides whether this test completes.** Pitch and Yaw
-> carry a position KP of 8.04 and have never tracked a moving command. If either lags more than
-> 1.0 deg for 200 ms, the session faults - and a C2-B fault **disables all three drives**.
+> carry a position KP of 8.04 and have never tracked a moving command at their original gains.
+> If either lags more than the moving-axis bound for 200 ms, the session faults - and a C2-B
+> fault **disables all three drives**. The bound was raised to 3.0 deg on 2026-12-17 because
+> at Yaw's measured 325 ms lag the 1.0 deg bound was aborting the trial that was meant to
+> measure the lag; **3.0 deg is an authorised bench tuning bound and not a tracking acceptance
+> criterion.** A run that merely avoids faulting has not thereby tracked well - read the
+> measured RMS and peak error, which section 19 requires to be reported separately.
 
 ---
 
@@ -1421,12 +1441,22 @@ commanded to hold at zero.  It cost nothing here (worst excursion 0.04091 deg,
 evidence of stationary-grade supervision.**  No change made: the behaviour is
 correct for the open-gate case it was written for.
 
+> **A DRY RUN IS UNAFFECTED BY THE 2026-12-17 BOUND CHANGE.** The wider 3.0 deg bound
+> was briefly selected by the profile phase, which would have applied it to a dry run's
+> nominally-moving axis; that was corrected the same day. It is now selected by
+> `_state == State::C2B_MOVING`, a state a dry run never enters because its output gate
+> is shut, so **every axis of a dry run is supervised at 1.0 deg exactly as before.**
+> The caveat above still stands on its own terms: read a dry run for sequencing, timing
+> and reporting rather than as stationary-grade supervision.
+
 ---
 
 ## 17. Final physical-test readiness - the three remaining items
 
 **Scope: the Roll-only preliminary run and nothing else.**  Roll, one cycle,
-`SLEW 2`, `PVEL 5`, existing gains and supervision, **33.41 s** of profile.
+`SLEW 2`, `PVEL 5`, existing gains and supervision, **24.21 s** of profile
+(22.214 s of trajectory plus the 2 s settle; it was 33.41 s on the centred sine
+this replaces - see section 19).
 Software preparation is complete and closed.  What follows is the minimum
 practical evidence for the three physical items - deliberately scoped to this
 test, not to general operation.
@@ -1507,7 +1537,7 @@ Then confirm, once, before the run:
   termination procedure already relies on exactly this;
 - the support is positioned for an axis released **anywhere in the sweep**, not
   only at zero;
-- the travel envelope is clear of hands and instruments for the whole 33.41 s.
+- the travel envelope is clear of hands and instruments for the whole 24.21 s.
 
 **This is also how the run ends.**  `GIMBAL-010` is open: there is no operator
 shutdown from a healthy RUN, so the exit is removing motor power with the FC
@@ -1689,3 +1719,161 @@ Yaw and Pitch dynamic performance are **unmeasured**. `GIMBAL-006` is untouched:
 Roll movement establishes no continuous torque or stall protection** - nine runs that never
 met an obstruction say nothing about the case where one is met. Production flight readiness
 is **not** established.
+
+---
+
+## 19. The offset cosine and the moving-axis tracking bound - 2026-12-17
+
+**Why.** During Yaw gain tuning a trial at `SLEW 5` / `PVEL 10` faulted 0.44 s into the
+movement on `C2B tracking error`, reported error -1.23 deg, and **all three drives were
+disabled.** The same gain set had completed at `SLEW 2`. Yaw's equivalent lag at those
+gains is about **325 ms**.
+
+**The fault was the threshold measuring the lag, not detecting a defect.** For an
+equivalent lag `tau`, a sine of peak rate `v` produces a tracking error of about
+`tau*v`, rising as `tau*v*(1 - exp(-t/tau))` from rest. At `tau = 325 ms` and the old
+waveform's peak rate of `SLEW`:
+
+| | predicted | observed |
+|---|---|---|
+| error crosses 1.0 deg | 0.311 s | - |
+| **+ 200 ms dwell -> FAULT** | **0.511 s** | **0.44 s** |
+| **error at 0.44 s** | **1.205 deg** | **-1.23 deg** |
+
+The same model reproduces the nine Roll hardware runs' RMS to within 1-6 % across a 15x
+range of rate. **A 325 ms lag at `SLEW 5` could not have done anything else.**
+
+### 19.1 Two changes, and what each is for
+
+**The waveform**, `theta(t) = DIR*5*(1 - cos(2*pi*t/T))`, `T = 2*pi*sqrt(50)/SLEW`.
+
+Peak rate falls to `0.7071*SLEW` while **peak acceleration is held at `SLEW^2/10`,
+identical to the old waveform at the same setting** - acceleration is what the position
+loop must find torque for, so it is the quantity worth holding fixed. The sweep is 29 %
+quicker and 29 % gentler in rate.
+
+**It is stationary at both ends**, which is the larger change. The centred sine was at
+its fastest wherever it was at zero, so every profile started at full commanded rate and
+ended with a step from `SLEW` to nothing - the source of the stopping transient measured
+on Roll at up to 0.918 deg.
+
+**The tracking bound**, split into two constants. It was **one** constant applied to all
+three axes alike, so raising it for tuning would have raised the held axes' bound too.
+Now: **moving axis 3.0 deg, held axis 1.0 deg unchanged, dwell 200 ms unchanged for
+both.**
+
+The 3.0 deg bound applies **only while a trajectory is actually executing on that axis**
+- selected by `_state == State::C2B_MOVING`, which is reachable only on a build whose
+output gate is open. Everything else keeps 1.0 deg:
+
+| situation | tracking bound |
+|---|---|
+| **dry run**, whatever the profile is doing | **1.0 deg** |
+| powered, executing trajectory, **active axis** | **3.0 deg** |
+| powered, executing trajectory, other two axes | 1.0 deg |
+| powered, **settle window** | 1.0 deg |
+| READY before and after the sequence | 1.0 deg |
+| production build | 1.0 deg (C2-B not entered at all) |
+
+It reads the **state**, not the commanded rate, so the allowance does not evaporate at the
+trajectory's momentarily-stationary reversal - which is where a lagging axis is furthest
+behind. A change of bound **re-arms the 200 ms dwell** rather than inheriting it.
+
+> **3.0 deg is an authorised bench tuning bound. It is not a tracking acceptance
+> criterion.** A trial that merely avoids faulting has not thereby tracked well. Record
+> measured RMS and peak error whatever the verdict.
+
+Nothing else moved: stationary displacement 0.5 deg, wrong-way 0.25 deg, overrun
+0.5 deg, measured envelope `MVENV + 0.5`, freshness 50 ms, oscillation, the C2-A
+watchdog, and **the settling interlock at 0.5 deg with a continuous 200 ms dwell** are
+all exactly as they were.
+
+### 19.2 SITL, five rates, three axes, `MVENV 12`, `PMAX 12.5`
+
+| `SLEW` | `PVEL` | Outcome | per-axis window vs 2T | err RMS R/P/Y | err peak R/P/Y | lag |
+|---|---|---|---|---|---|---|
+| **2** | 5 | **COMPLETE**, all 3 settled | 44.44 / 44.64 / 44.45 vs 44.429 | 0.114 / 0.115 / 0.115 | 0.250 / 0.226 / 0.298 | 110 ms |
+| **5** | 10 | **COMPLETE**, all 3 settled | 17.80 / 17.78 / 17.84 vs 17.772 | 0.286 / 0.286 / 0.287 | 0.524 / 0.580 / 0.607 | 110 ms |
+| **10** | 20 | **COMPLETE**, all 3 settled | 8.87 / 8.88 / 8.87 vs 8.886 | 0.563 / 0.572 / 0.584 | 1.166 / 1.011 / 1.533 | 110 ms |
+| **20** | 30 | **COMPLETE**, all 3 settled | 4.42 / 4.43 / 4.43 vs 4.443 | 1.102 / 1.108 / 1.099 | 1.890 / 1.837 / 1.851 | 110 ms |
+| **30** | 40 | **INTERRUPTED** - `roll overran, err -0.75 deg`, 0.739 s in | 0.73 of 1.481 | *1.596* | *2.316* | *80* |
+
+Against the same five rates on the old waveform (A24.11): `SLEW 2` RMS 0.150/0.155/0.155,
+`SLEW 5` RMS 0.376/0.384/0.384, and **10, 20 and 30 all interrupted by the 1.0 deg
+tracking rule** at 6.34 s, 0.25 s and 0.24 s. The new waveform's RMS is about **25 %
+lower at the same `SLEW`** on the same plant - the 0.7071 rate factor acting on an
+unchanged lag.
+
+**The stopping transient is gone.** Maximum measured excursion after the command reached
+zero, every axis, every window from +0.1 s to +2.0 s, at both `SLEW 2` and `SLEW 5`:
+**0.0109 deg**, which is the resting noise floor. The last nonzero command before the
+snap to zero was 0.00000-0.00069 deg.
+
+**Only the selected axis moved.** Measured excursion of an axis while its own command was
+exactly zero: 0.0109 deg at `SLEW 2` and `5`, 0.0984 at `10`, 0.4044 at `20`.
+
+**Waveform fit.** Residual of the emitted samples against `5*(1-cos(w*t))` with the
+theoretical `w`: RMS 0.006-0.125 deg on a 10 deg sweep. Rising crossings of half
+amplitude: **2 per axis**, the configured cycle count, at every rate.
+
+> **Discrete sampling, measured not assumed.** The per-axis command interval in SITL is
+> **bimodal - about 6-7 ms and 12-13 ms, mean 10.36 ms** - so a single-tick difference
+> divided by its own timestamp gap reads anywhere from half to double the true rate, and
+> **peak commanded velocity and acceleration cannot be measured from the capture.**
+> Windowed over 0.5 s the peak rate comes out 1.01-1.20x theory, the spread being
+> timestamp jitter. The exact verification is in the unit tests, where the clock is
+> exact: `B1a` holds peak acceleration to 1e-4 of `SLEW^2/10` at six rates, and `B2`
+> holds the generated peak rate to 2 % of `0.7071*SLEW` at five.
+
+### 19.3 The `SLEW 30` interruption is the overrun rule working, not a false positive
+
+`C2B roll overran, err -0.75 deg` fired at **t = 0.739 s = T/2**, the command peak.
+
+A lagging axis is behind a *rising* command, and the overrun branch for a rising command
+asks whether the measurement is **past** it - it is not, so nothing fires on the way up.
+The rule can only fire after the command **reverses**. And **lag alone does not survive a
+reversal**: the error is proportional to command velocity, which goes to zero at the
+turning point, so a purely lagging axis has caught up by the time the command turns. What
+remains there is the **acceleration**-following residual, about `tau^2 * alpha`:
+
+| `SLEW` | `alpha` | `tau^2*alpha` at 110 ms | vs 0.5 deg | SITL observed at the turn |
+|---:|---:|---:|---|---|
+| 10 | 10 | 0.121 | ok | - |
+| 20 | 40 | **0.484** | ok, barely | -0.34 to -0.41 |
+| 30 | 90 | **1.089** | **OVERRUN** | **-0.85** |
+
+**So the overrun rule bounds `tau^2*alpha < 0.5 deg`, and that is the binding constraint
+on every axis - not the tracking bound.**
+
+| axis | `tau` | overrun ceiling | tracking ceiling at 3.0 deg | binds first |
+|---|---|---|---|---|
+| Roll, hardware | 34.4 ms | `SLEW` **65** | `SLEW` 123 | overrun, far above the ladder |
+| SITL plant | 110 ms | `SLEW` **20.3** | `SLEW` 38.6 | overrun - and 30 duly failed |
+| Yaw, hardware at the tuning gains | 325 ms | `SLEW` **6.9** | `SLEW` 13.1 | **overrun** |
+
+> **Raising the tracking bound to 3.0 does NOT open the ladder to `SLEW 10` for Yaw.**
+> The tracking arithmetic alone says 13; the overrun rule says **6.9**, so at those gains
+> `SLEW 5` is the top of Yaw's ladder and the next rung needs **less lag**, not a wider
+> bound. `tau^2*alpha` is a first-order-plant estimate, checkable against the measured
+> error at the turning point - it is not an identified model of these drives.
+
+This also answers the obvious worry about widening a bound: **the 3.0 deg tracking rule
+is not the only thing standing between a badly-following axis and a completed run.** An
+independent rule, untouched by this change, binds first on all three axes.
+
+### 19.4 `GMOV = 0` regression, in the same binary
+
+`STANDBY -> INIT -> ALIGN -> HOLD -> RUN`, and it stops at RUN. **Zero** C2-B or bench
+statustexts. **11519 Pos-Vel commands, every one at `p_des` exactly 0.0**; 9 universals,
+being CLEAR, ENABLE and SET_ZERO per axis; measured excursion 0.0109 deg. The C2-A path
+is unchanged by a binary that contains the whole bench facility.
+
+### 19.5 What this does not establish
+
+**No hardware has run this waveform.** Every number in 19.2 and 19.3 is a simulated
+first-order plant that is **not** these drives - it lags 110 ms where Roll lags 34. The
+hardware predictions in 19.3 are arithmetic from the measured Roll and Yaw lags, not
+measurements. `GIMBAL-006` is untouched: **nothing here establishes a continuous torque
+or stall limit**, and a wider tracking bound permits a larger position error, which a
+position loop converts into a larger torque demand. The 3.0 deg bound is authorised for
+supervised bench tuning and is not an acceptance criterion.

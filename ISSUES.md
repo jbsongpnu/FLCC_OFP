@@ -5270,6 +5270,147 @@ aircraft.
 
 ---
 
+### A28 - the offset cosine and the moving-axis tracking bound, 2026-12-17
+
+**Trigger.** A Yaw gain-tuning trial at `SLEW 5` / `PVEL 10` faulted 0.44 s into the movement on
+`C2B tracking error`, error -1.23 deg, **all three drives disabled.** The same gains completed at
+`SLEW 2`. Yaw's equivalent lag at those gains is about **325 ms**.
+
+**It was the threshold measuring the lag.** For an equivalent lag `tau` the tracking error rises as
+`tau*v_peak*(1 - exp(-t/tau))`. At `tau = 325 ms` and the old waveform's peak rate of `SLEW`, that
+predicts the 1.0 deg crossing at 0.311 s, the fault 200 ms later at **0.511 s** against **0.44 s
+observed**, and an error at 0.44 s of **1.205 deg** against **-1.23 observed.** The same model
+reproduces the nine Roll hardware runs' RMS to 1-6 % across a 15x range of rate. **A 325 ms lag at
+`SLEW 5` could not have done anything else.**
+
+**A28.1 The waveform.** `theta(t) = DIR*5*(1 - cos(2*pi*t/T))`, `T = 2*pi*sqrt(A_pk*A_half)/SLEW`,
+travelling `0 -> +/-10 -> 0` on one side of zero only.
+
+    w     = SLEW/sqrt(A_pk*A_half)
+    alpha = A_half*w^2 = SLEW^2/A_pk      <- IDENTICAL to the old centred sine
+    v_pk  = A_half*w   = 0.7071*SLEW
+    T     = 0.7071*T_old
+
+**Acceleration is held fixed, not velocity**, because acceleration is what the position loop must
+find torque for; matching peak velocity would have made a waveform covering the same 10 deg in half
+a cycle accelerate harder than anything the drives have been shown to follow.
+
+**The endpoints are the larger change.** A centred sine is fastest where it is at zero, so every
+profile began at full commanded rate and ended with a step from `SLEW` to nothing - the source of
+the stopping transient measured on Roll at up to 0.918 deg. This one is **stationary at both ends.**
+
+`PNU_GIMBAL_BENCH_NEGATIVE`, default 0, selects the negative sweep. Compile time, like the axis.
+
+**A28.2 One tolerance became two, and that is the whole of the relaxation.**
+`AP_PNUGIMBAL_C2B_TRACK_TOL_DEG` was applied to all three axes alike - to the axis under a
+trajectory **and** to the two sitting at their stationary targets - so raising it for tuning would
+have raised the held axes' sustained-offset bound at the same time. Now
+`AP_PNUGIMBAL_C2B_MOVE_TOL_DEG` **3.0 deg** is read only where `moving[axis]` is true; held axes
+keep **1.0 deg**; the **200 ms dwell is unchanged for both.** `moving[]` is written only inside
+`#if PNU_GIMBAL_BENCH_MOVE`, so **in a production build the 3.0 branch is unreachable.**
+
+> **3.0 deg is an authorised bench tuning bound, NOT a tracking acceptance criterion.** A trial
+> that merely avoids faulting has not thereby tracked well.
+
+Untouched: stationary displacement 0.5, wrong-way 0.25, overrun 0.5, measured envelope
+`MVENV + 0.5`, freshness 50 ms, oscillation, the C2-A watchdog, and **the settling interlock at
+0.5 deg with a continuous 200 ms dwell.**
+
+**A28.3 SITL, five rates, three axes.** `MVENV 12`, `PMAX 12.5`, 100 Hz commands.
+
+| `SLEW` | Outcome | window vs 2T | RMS R/P/Y | peak R/P/Y |
+|---|---|---|---|---|
+| **2** | **COMPLETE**, all settled | 44.44 / 44.64 / 44.45 vs 44.429 | 0.114 / 0.115 / 0.115 | 0.250 / 0.226 / 0.298 |
+| **5** | **COMPLETE**, all settled | 17.80 / 17.78 / 17.84 vs 17.772 | 0.286 / 0.286 / 0.287 | 0.524 / 0.580 / 0.607 |
+| **10** | **COMPLETE**, all settled | 8.87 / 8.88 / 8.87 vs 8.886 | 0.563 / 0.572 / 0.584 | 1.166 / 1.011 / 1.533 |
+| **20** | **COMPLETE**, all settled | 4.42 / 4.43 / 4.43 vs 4.443 | 1.102 / 1.108 / 1.099 | 1.890 / 1.837 / 1.851 |
+| **30** | **INTERRUPTED**, `roll overran -0.75 deg` at 0.739 s | 0.73 of 1.481 | *1.596* | *2.316* |
+
+The old waveform on the same plant (A24.11) interrupted at **10, 20 AND 30**, at 6.34 s, 0.25 s and
+0.24 s. RMS is about **25 % lower at the same `SLEW`** - the 0.7071 rate factor on an unchanged lag.
+
+**The stopping transient is gone:** 0.0109 deg, the resting noise floor, on every axis at every
+window from +0.1 s to +2.0 s at both `SLEW 2` and `5`. The last nonzero command before the snap to
+zero was 0.00000-0.00069 deg. **Only the selected axis moved:** an axis commanded exactly zero
+reached 0.0109 deg at `SLEW 2` and `5`. Negative direction verified in SITL: command range
+**-10.0000 to +0.0000**, never crossing zero.
+
+**A28.4 The `SLEW 30` interruption is the overrun rule working.** It fired at **t = T/2**, the
+command peak. The overrun branch for a RISING command asks whether the measurement is PAST it,
+which a lagging axis never is - so it can only fire after the command REVERSES. And **lag does not
+survive a reversal**: tracking error is proportional to command velocity, which is zero at the
+turning point. What remains is the acceleration residual, about `tau^2*alpha`:
+
+| `SLEW` | `alpha` | `tau^2*alpha` at 110 ms | observed at the turn |
+|---:|---:|---:|---|
+| 20 | 40 | **0.484** vs 0.5 - passes, barely | -0.34 to -0.41 |
+| 30 | 90 | **1.089** vs 0.5 - **OVERRUN** | **-0.85** |
+
+**So the overrun rule bounds `tau^2*alpha < 0.5 deg`, and it - not the tracking bound - is the
+binding constraint on every axis:**
+
+| axis | `tau` | overrun ceiling | tracking ceiling at 3.0 | binds |
+|---|---|---|---|---|
+| Roll, hardware | 34.4 ms | `SLEW` **65** | 123 | overrun, far above the ladder |
+| SITL plant | 110 ms | `SLEW` **20.3** | 38.6 | overrun - and 30 duly failed |
+| Yaw, hardware at the tuning gains | 325 ms | `SLEW` **6.9** | 13.1 | **overrun** |
+
+> **Raising the tracking bound does NOT open `SLEW 10` for Yaw.** At those gains `SLEW 5` is the top
+> of its ladder and the next rung needs **less lag**, not a wider bound. `tau^2*alpha` is a
+> first-order estimate checkable against the error at the turning point, not an identified model.
+
+It also answers the worry about widening a bound: **an independent rule, untouched here, binds
+first on all three axes.**
+
+**A28.5 `GMOV = 0`, in the same binary.** `STANDBY -> INIT -> ALIGN -> HOLD -> RUN`, stopping at
+RUN. **Zero** C2-B or bench statustexts. **11519 Pos-Vel commands, every one `p_des` exactly 0.0;**
+9 universals; excursion 0.0109 deg. Unit tests **150**, every profile built fresh and verified.
+
+**A28.6 Not established.** **No hardware has run this waveform.** The SITL plant lags 110 ms where
+Roll lags 34; the hardware ceilings above are arithmetic from measured lags, not measurements.
+`GIMBAL-006` is untouched - **nothing here establishes a continuous torque or stall limit**, and a
+wider tracking bound permits a larger position error, which a position loop turns into a larger
+torque demand.
+
+**A28.7 A dry run's supervision of the active axis got looser - RESOLVED the same day.**
+
+The first cut selected the relaxed bound with `axis_moving[]`, the flag that suppresses the
+dwell-free hold check. That flag is wrong for the job in two ways: it covers the **settle window**
+as well as the move - it has to, because the command snaps to zero while the axis is still
+travelling - and it is set from the profile phase **without consulting the output gate**, so a
+**dry run** got the 3.0 deg bound while commanding its nominally-moving axis to hold exactly zero,
+73x the worst excursion the 2026-12-16 dry run produced.
+
+**The two intervals are now separate flags.** `moving[]` is unchanged - trajectory *or* settle -
+and still drives the hold-check suppression. A new `relaxed[]` selects the tracking bound and is
+set only where **`_state == State::C2B_MOVING`**:
+
+| situation | `moving[]` | `relaxed[]` | tracking bound |
+|---|---|---|---|
+| production build, RUN | false | false | n/a - C2-B not entered |
+| `GMOV = 0` | false | false | n/a - C2-B not entered |
+| **dry run**, profile "moving" | true | **false** | **1.0 deg** |
+| powered, executing trajectory, active axis | true | **true** | **3.0 deg** |
+| powered, executing trajectory, other two axes | false | false | 1.0 deg |
+| powered, **settle window** | true | **false** | **1.0 deg** |
+| powered, READY before/after the sequence | false | false | 1.0 deg |
+
+`C2B_MOVING` is reachable only where `bench_tick()` reports `Phase::MOVING` **and** the output gate
+is open, so one test covers every case the allowance is meant for and none that it is not.
+
+**It reads the STATE, not the commanded rate**, deliberately: an offset cosine is momentarily
+stationary at its reversal, which is exactly where a lagging axis is furthest behind and the last
+moment at which the allowance should evaporate (`T16`).
+
+**The dwell does not carry across a change of bound** (`T17`). Narrowing 3.0 -> 1.0 with a standing
+2.0 deg error re-arms and serves a fresh 200 ms before faulting; widening 1.0 -> 3.0 clears a
+partial dwell, because the error is then inside tolerance. Neither direction inherits credit.
+
+Tests `T15` (settle is inside `moving[]`, outside `relaxed[]`), `T16` (reversal), `T17` (dwell
+transition). **153 unit tests**, all six profiles.
+
+---
+
 ### A27 - the stale build artifact, diagnosed and defended against, 2026-12-16
 
 **This is a verification-integrity defect, not an inconvenience.** It has now produced a wrong

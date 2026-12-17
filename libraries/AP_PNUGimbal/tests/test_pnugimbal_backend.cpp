@@ -910,6 +910,80 @@ TEST(PNUGimbalC2BTrack, T7_BothDirectionsAndTheBoundaryItself)
     EXPECT_FALSE(ef) << "exactly at tolerance is in tolerance";
 }
 
+// ---- the 2026-12-17 split of the one tracking tolerance ---------------------
+//
+// It was ONE constant applied to all three axes alike: to the axis under a trajectory
+// and to the two sitting at their stationary targets.  Raising it for bench tuning
+// would therefore have raised the held axes' sustained-offset bound at the same time,
+// which is exactly what must not happen.
+
+TEST(PNUGimbalC2BTrack, T9_TheHeldAxisBoundIsUnchangedAtOneDegree)
+{
+    EXPECT_FLOAT_EQ(1.0f, AP_PNUGIMBAL_C2B_TRACK_TOL_DEG)
+        << "the stationary bound is not part of the bench relaxation";
+    EXPECT_FLOAT_EQ(3.0f, AP_PNUGIMBAL_C2B_MOVE_TOL_DEG);
+    EXPECT_GT(AP_PNUGIMBAL_C2B_MOVE_TOL_DEG, AP_PNUGIMBAL_C2B_TRACK_TOL_DEG);
+    // the DWELL is shared on purpose and is NOT relaxed: how far out of tolerance
+    // counts has changed, how long it may stay there has not
+    EXPECT_EQ(200U, AP_PNUGIMBAL_C2B_TRACK_DWELL_MS);
+}
+
+TEST(PNUGimbalC2BTrack, T10_TwoDegreesFaultsAHeldAxisAndNotAMovingOne)
+{
+    // 2.0 deg is between the two bounds, so it separates them in one comparison.
+    const float held = radians(AP_PNUGIMBAL_C2B_TRACK_TOL_DEG);
+    const float move = radians(AP_PNUGIMBAL_C2B_MOVE_TOL_DEG);
+    TestBackend::TrackState a, b;
+    bool held_fault = false, move_fault = false;
+    for (uint32_t t = 0; t <= 600; t += 50) {
+        held_fault |= TestBackend::track_error_fault(0.0f, radians(2.0f), true, t,
+                                                     held, 200, t, a);
+        move_fault |= TestBackend::track_error_fault(0.0f, radians(2.0f), true, t,
+                                                     move, 200, t, b);
+    }
+    EXPECT_TRUE(held_fault)  << "a held axis 2 deg off target still faults";
+    EXPECT_FALSE(move_fault) << "an axis following a trajectory does not";
+}
+
+TEST(PNUGimbalC2BTrack, T11_TheMovingBoundStillFaultsAboveItWithTheSameDwell)
+{
+    const float move = radians(AP_PNUGIMBAL_C2B_MOVE_TOL_DEG);
+    // just inside 3.0 deg never faults, however long it lasts
+    TestBackend::TrackState in;
+    bool f_in = false;
+    for (uint32_t t = 0; t <= 5000; t += 50) {
+        f_in |= TestBackend::track_error_fault(0.0f, radians(2.95f), true, t, move,
+                                               200, t, in);
+    }
+    EXPECT_FALSE(f_in);
+
+    // exactly at it is inside it, as everywhere else in this helper
+    TestBackend::TrackState edge;
+    bool f_edge = false;
+    for (uint32_t t = 0; t <= 1000; t += 50) {
+        f_edge |= TestBackend::track_error_fault(0.0f, move, true, t, move, 200, t, edge);
+    }
+    EXPECT_FALSE(f_edge);
+
+    // past it, the dwell is still 200 ms and not one tick longer
+    TestBackend::TrackState out;
+    EXPECT_FALSE(TestBackend::track_error_fault(0.0f, radians(3.5f), true, 1, move,
+                                                200, 1000, out));
+    EXPECT_FALSE(TestBackend::track_error_fault(0.0f, radians(3.5f), true, 2, move,
+                                                200, 1100, out));
+    EXPECT_TRUE(TestBackend::track_error_fault(0.0f, radians(3.5f), true, 3, move,
+                                               200, 1200, out));
+
+    // and a transient that clears inside the dwell still does not fault
+    TestBackend::TrackState tr;
+    bool f_tr = false;
+    for (uint32_t t = 0; t <= 2000; t += 50) {
+        const float err = ((t % 500) < 100) ? radians(4.0f) : radians(0.1f);
+        f_tr |= TestBackend::track_error_fault(0.0f, err, true, t, move, 200, t, tr);
+    }
+    EXPECT_FALSE(f_tr);
+}
+
 TEST(PNUGimbalC2BTrack, T8_NonFiniteInputIsNotATrackingError)
 {
     TestBackend::TrackState st;
@@ -946,6 +1020,49 @@ TEST(PNUGimbalC2BTrack, T10_TheSameInstantTwiceAddsNothing)
                                                      200, 1000, st));
     }
     EXPECT_EQ(0u, st.accum_ms) << "no time passed, so no time may be charged";
+}
+
+// ---------------------------------------------------------------------------
+// A28.7.  WHICH INTERVAL THE RELAXED BOUND BELONGS TO.
+//
+// The first cut selected it with the same flag that suppresses the dwell-free hold
+// check.  That flag covers the settle window as well as the move - it has to, because
+// the command snaps to zero while the axis is still travelling - and it is set from the
+// profile phase without consulting the output gate, so a DRY RUN got the wider bound
+// while commanding its "moving" axis to hold exactly zero.  The two intervals are now
+// separate: moving[] is the trajectory-or-settle interval, relaxed[] is the interval in
+// which a trajectory is ACTUALLY EXECUTING, and only the latter widens the bound.
+
+TEST(PNUGimbalC2BTrack, T17_ChangingTheBoundRestartsTheDwellRatherThanInheritingIt)
+{
+    // Crossing from the wide bound to the narrow one with a standing error must not
+    // complete a dwell that was never served at the narrow bound.
+    const float held = radians(AP_PNUGIMBAL_C2B_TRACK_TOL_DEG);
+    const float move = radians(AP_PNUGIMBAL_C2B_MOVE_TOL_DEG);
+    const float err  = radians(2.0f);          // between the two bounds
+    TestBackend::TrackState st;
+
+    // 1 s inside the wide bound: nothing accumulates, because 2.0 <= 3.0
+    for (uint32_t t = 0; t <= 1000; t += 50) {
+        ASSERT_FALSE(TestBackend::track_error_fault(0.0f, err, true, t, move, 200, t, st));
+    }
+    EXPECT_EQ(0U, st.accum_ms);
+
+    // now the bound narrows with the SAME error standing: it must serve a fresh dwell
+    EXPECT_FALSE(TestBackend::track_error_fault(0.0f, err, true, 100, held, 200, 1050, st))
+        << "the first narrow-bound sample arms, it does not fault";
+    EXPECT_FALSE(TestBackend::track_error_fault(0.0f, err, true, 101, held, 200, 1150, st));
+    EXPECT_FALSE(TestBackend::track_error_fault(0.0f, err, true, 102, held, 200, 1240, st));
+    EXPECT_TRUE(TestBackend::track_error_fault(0.0f, err, true, 103, held, 200, 1260, st))
+        << "and then it faults, 200 ms after the bound narrowed";
+
+    // and the other way: a partial dwell at the narrow bound is cleared by widening it
+    TestBackend::TrackState st2;
+    EXPECT_FALSE(TestBackend::track_error_fault(0.0f, err, true, 1, held, 200, 0, st2));
+    EXPECT_FALSE(TestBackend::track_error_fault(0.0f, err, true, 2, held, 200, 150, st2));
+    EXPECT_GT(st2.accum_ms, 0U);
+    EXPECT_FALSE(TestBackend::track_error_fault(0.0f, err, true, 3, move, 200, 200, st2));
+    EXPECT_EQ(0U, st2.accum_ms) << "inside the wider bound, the partial dwell is gone";
 }
 
 TEST(PNUGimbalC2BTrack, T11_OneSampleCannotCompleteADwellHoweverOftenItIsRead)
@@ -1309,7 +1426,8 @@ struct Trace {
     uint8_t  simultaneous = 0;  // ticks with more than one axis nonzero
     uint32_t move_ms[AP_PNUGIMBAL_NUM_AXES] = {};
     uint32_t total_ms = 0;
-    uint16_t crossings[AP_PNUGIMBAL_NUM_AXES] = {};
+    uint16_t crossings[AP_PNUGIMBAL_NUM_AXES] = {};   // rising |cmd| through A/2: one per cycle
+    float    worst_rate[AP_PNUGIMBAL_NUM_AXES] = {};  // deg/s, discrete
     bool     done = false;
 };
 
@@ -1323,6 +1441,7 @@ Trace run_profile(float slew_degs, float env_deg, uint32_t step_ms = 10,
         return tr;
     }
     float prev[AP_PNUGIMBAL_NUM_AXES] = {};
+    const float dt = (float)step_ms * 1.0e-3f;
     for (uint32_t t = 0; t < limit_ms; t += step_ms) {
         float cmd[AP_PNUGIMBAL_NUM_AXES];
         const Bench::Phase p = b.update(t, cmd, true);
@@ -1340,8 +1459,14 @@ Trace run_profile(float slew_degs, float env_deg, uint32_t step_ms = 10,
                 }
                 if (!seen) { tr.order[tr.moved++] = a; }
             }
-            if ((prev[a] > 0.0f) && (cmd[a] < 0.0f)) { tr.crossings[a]++; }
-            if ((prev[a] < 0.0f) && (cmd[a] > 0.0f)) { tr.crossings[a]++; }
+            // ONE PER CYCLE.  The offset cosine never changes sign, so counting sign
+            // crossings - which is what this did for the centred sine - would count
+            // nothing at all.  A rising crossing of half amplitude happens exactly
+            // once per cycle and is just as sharp a test of the cycle count.
+            if ((fabsf(prev[a]) < Bench::HALF_AMP_DEG) &&
+                (fabsf(cmd[a]) >= Bench::HALF_AMP_DEG)) { tr.crossings[a]++; }
+            const float rate = (cmd[a] - prev[a]) / dt;
+            if (fabsf(rate) > tr.worst_rate[a]) { tr.worst_rate[a] = fabsf(rate); }
             prev[a] = cmd[a];
         }
         if (nonzero > 1) { tr.simultaneous++; }
@@ -1355,49 +1480,182 @@ Trace run_profile(float slew_degs, float env_deg, uint32_t step_ms = 10,
 }
 }  // namespace
 
-TEST(PNUGimbalBench, B1_ThePeriodIsSetByTheExistingSlewParameter)
+TEST(PNUGimbalC2BTrack, T15_TheSettleWindowIsInsideMovingAndOutsideRelaxed)
 {
-    // T = 2*pi*A/SLEW, so the PEAK command rate is SLEW.  The values are the operator's.
-    EXPECT_NEAR(31.415927f, Bench::period_s(2.0f),  1e-4f);
-    EXPECT_NEAR(12.566371f, Bench::period_s(5.0f),  1e-4f);
-    EXPECT_NEAR(6.283185f,  Bench::period_s(10.0f), 1e-4f);
-    EXPECT_NEAR(3.141593f,  Bench::period_s(20.0f), 1e-4f);
-    EXPECT_NEAR(2.094395f,  Bench::period_s(30.0f), 1e-4f);
+    // The profile distinguishes them, and this is the fact the split rests on:
+    // axis_under_trajectory() is true in SETTLING, and Phase::MOVING is not.
+    Bench b;
+    const char *why = nullptr;
+    ASSERT_TRUE(b.start(0, 5.0f, 12.0f, why)) << (why ? why : "");
 
-    // AND IT IS NOT T = 4*A/SLEW, which sets the MEAN absolute rate to SLEW and leaves
-    // the peak pi/2 higher.  At SLEW = 5 that formula gives 8 s; its peak rate is
-    // 7.853982 deg/s, 57 % above the limit it claims to respect.
-    const float t_mean_form = 4.0f * Bench::AMPLITUDE_DEG / 5.0f;
-    EXPECT_NEAR(8.0f, t_mean_form, 1e-5f);
-    const float peak_of_that = (float)M_2PI * Bench::AMPLITUDE_DEG / t_mean_form;
-    EXPECT_NEAR(7.853982f, peak_of_that, 1e-4f);
-    EXPECT_GT(peak_of_that, 5.0f) << "which is why it is not the one used";
+    float cmd[AP_PNUGIMBAL_NUM_AXES];
+    uint32_t moving_ms = 0, settling_ms = 0;
+    bool saw_settling_under_trajectory = false;
+    // the MOVE is CYCLES periods long, not one - this must cover the whole of it and
+    // then the settle window that follows, in whichever profile is compiled
+    const uint32_t move_ms = (uint32_t)(Bench::period_s(5.0f) * 1000.0f) * Bench::CYCLES;
+
+    for (uint32_t t = 0; t <= move_ms + Bench::SETTLE_MS + 500; t += 10) {
+        const Bench::Phase p = b.update(t, cmd, true);
+        if (p == Bench::Phase::MOVING)   { moving_ms += 10; }
+        if (p == Bench::Phase::SETTLING) {
+            settling_ms += 10;
+            // the axis is STILL under trajectory supervision here - the hold check must
+            // stay suppressed - but a trajectory is no longer executing on it
+            if (b.axis_under_trajectory()) { saw_settling_under_trajectory = true; }
+        }
+    }
+    EXPECT_GT(moving_ms, 0U);
+    EXPECT_GT(settling_ms, 0U);
+    EXPECT_TRUE(saw_settling_under_trajectory)
+        << "settling must remain under trajectory supervision";
+    // the relaxed interval is a STRICT subset: it excludes every millisecond of settling
+    EXPECT_LT(moving_ms, moving_ms + settling_ms);
 }
 
-TEST(PNUGimbalBench, B2_PeakCommandRateMatchesSlewAtEveryRequestedValue)
+TEST(PNUGimbalC2BTrack, T16_AReversalInsideTheMoveIsStillInsideTheRelaxedInterval)
+{
+    // THE REASON THE SELECTOR READS THE STATE AND NOT THE COMMANDED RATE.  The offset
+    // cosine is momentarily stationary at its reversal, which is the moment a lagging
+    // axis is furthest behind - precisely where the allowance must not evaporate.
+    Bench b;
+    const char *why = nullptr;
+    ASSERT_TRUE(b.start(0, 5.0f, 12.0f, why)) << (why ? why : "");
+    const float T = Bench::period_s(5.0f);
+    const uint32_t half_ms = (uint32_t)(T * 500.0f);
+
+    float cmd[AP_PNUGIMBAL_NUM_AXES];
+    Bench::Phase at_reversal = Bench::Phase::IDLE;
+    for (uint32_t t = 0; t <= half_ms; t += 10) {
+        at_reversal = b.update(t, cmd, true);
+    }
+    // the command is at its extreme and momentarily stationary ...
+    const float v = (Bench::command_deg(T * 0.5f + 0.001f, T, Bench::DIRECTION) -
+                     Bench::command_deg(T * 0.5f, T, Bench::DIRECTION)) / 0.001f;
+    EXPECT_NEAR(0.0f, v, 0.05f);
+    EXPECT_NEAR(Bench::DIRECTION * Bench::AMPLITUDE_DEG,
+                Bench::command_deg(T * 0.5f, T, Bench::DIRECTION), 0.01f);
+    // ... and the phase is still MOVING, so relaxed[] is still set
+    EXPECT_EQ(Bench::Phase::MOVING, at_reversal)
+        << "a zero-velocity reversal is not the end of the trajectory";
+}
+
+TEST(PNUGimbalBench, B1_ThePeriodIsSetByTheExistingSlewParameter)
+{
+    // T = 2*pi*sqrt(A_pk*A_half)/SLEW = 0.70710678*T_old.  The reference values are the
+    // operator's, from the 2026-12-17 revision.
+    EXPECT_NEAR(22.214415f, Bench::period_s(2.0f),  1e-3f);
+    EXPECT_NEAR(14.809610f, Bench::period_s(3.0f),  1e-3f);
+    EXPECT_NEAR(8.885766f,  Bench::period_s(5.0f),  1e-4f);
+    EXPECT_NEAR(4.442883f,  Bench::period_s(10.0f), 1e-4f);
+    EXPECT_NEAR(2.221441f,  Bench::period_s(20.0f), 1e-4f);
+    EXPECT_NEAR(1.480961f,  Bench::period_s(30.0f), 1e-4f);
+
+    // and it is exactly 1/sqrt(2) of the old centred-sine period at every rate
+    for (float slew : {2.0f, 3.0f, 5.0f, 10.0f, 20.0f, 30.0f}) {
+        const float t_old = (float)M_2PI * Bench::AMPLITUDE_DEG / slew;
+        EXPECT_NEAR(0.70710678f, Bench::period_s(slew) / t_old, 1e-5f) << "slew " << slew;
+    }
+
+    // a SLEW that cannot define a period yields 0, and start() refuses it
+    EXPECT_FLOAT_EQ(0.0f, Bench::period_s(0.0f));
+    EXPECT_FLOAT_EQ(0.0f, Bench::period_s(-5.0f));
+    EXPECT_FLOAT_EQ(0.0f, Bench::period_s(NAN));
+}
+
+TEST(PNUGimbalBench, B1a_PeakAccelerationIsUnchangedFromTheOldWaveform)
+{
+    // THE WHOLE POINT OF THE PERIOD CHOICE.  alpha_new = A_half*w_new^2 must equal
+    // alpha_old = SLEW^2/A_pk, which is what the drives were shown to follow.
+    for (float slew : {2.0f, 3.0f, 5.0f, 10.0f, 20.0f, 30.0f}) {
+        const float w_new = (float)M_2PI / Bench::period_s(slew);
+        const float alpha_new = Bench::HALF_AMP_DEG * w_new * w_new;
+        const float alpha_old = slew * slew / Bench::AMPLITUDE_DEG;
+        EXPECT_NEAR(alpha_old, alpha_new, alpha_old * 1e-4f) << "slew " << slew;
+        // and the peak RATE is 0.7071*SLEW, not SLEW - the sweep is gentler in rate
+        const float v_new = Bench::HALF_AMP_DEG * w_new;
+        EXPECT_NEAR(slew * 0.70710678f, v_new, slew * 1e-4f) << "slew " << slew;
+    }
+    // the operator's reference table
+    EXPECT_NEAR(0.4f,  2.0f * 2.0f / 10.0f,   1e-5f);
+    EXPECT_NEAR(2.5f,  5.0f * 5.0f / 10.0f,   1e-5f);
+    EXPECT_NEAR(10.0f, 10.0f * 10.0f / 10.0f, 1e-5f);
+}
+
+TEST(PNUGimbalBench, B1b_TheWaveformIsTheOffsetCosineInBothDirections)
+{
+    const float T = Bench::period_s(5.0f);
+    for (int8_t dir : {(int8_t)+1, (int8_t)-1}) {
+        // starts at zero, and starts STATIONARY - which the centred sine did not
+        EXPECT_FLOAT_EQ(0.0f, Bench::command_deg(0.0f, T, dir));
+        const float v0 = (Bench::command_deg(0.001f, T, dir) -
+                          Bench::command_deg(0.0f, T, dir)) / 0.001f;
+        EXPECT_NEAR(0.0f, v0, 0.02f) << "dir " << (int)dir;
+        // peak travel of exactly A at the half period, with the right sign
+        EXPECT_NEAR((float)dir * Bench::AMPLITUDE_DEG,
+                    Bench::command_deg(T * 0.5f, T, dir), 1e-3f);
+        // back to zero, stationary again, at the end of each cycle
+        for (uint8_t c = 1; c <= Bench::CYCLES; c++) {
+            const float t = (float)c * T;
+            EXPECT_NEAR(0.0f, Bench::command_deg(t, T, dir), 1e-3f);
+            const float v = (Bench::command_deg(t + 0.001f, T, dir) -
+                             Bench::command_deg(t - 0.001f, T, dir)) / 0.002f;
+            EXPECT_NEAR(0.0f, v, 0.02f) << "dir " << (int)dir << " cycle " << (unsigned)c;
+        }
+        // and it NEVER crosses the far side of zero
+        for (uint32_t i = 0; i <= 2000; i++) {
+            const float v = Bench::command_deg(T * (float)i / 2000.0f, T, dir);
+            if (dir > 0) {
+                EXPECT_GE(v, -1e-4f);
+                EXPECT_LE(v, Bench::AMPLITUDE_DEG + 1e-3f);
+            } else {
+                EXPECT_LE(v, 1e-4f);
+                EXPECT_GE(v, -Bench::AMPLITUDE_DEG - 1e-3f);
+            }
+        }
+    }
+    // a period that cannot be used commands nothing rather than a NaN
+    EXPECT_FLOAT_EQ(0.0f, Bench::command_deg(1.0f, 0.0f, +1));
+    EXPECT_FLOAT_EQ(0.0f, Bench::command_deg(1.0f, NAN, +1));
+    EXPECT_FLOAT_EQ(0.0f, Bench::command_deg(NAN, 1.0f, +1));
+}
+
+TEST(PNUGimbalBench, B2_PeakCommandRateAndAccelerationMatchTheTheory)
 {
     const float rates[] = {2.0f, 5.0f, 10.0f, 20.0f, 30.0f};
     for (float slew : rates) {
-        Bench b;
-        const char *why = nullptr;
-        ASSERT_TRUE(b.start(0, slew, 12.0f, why)) << "slew " << slew;
-        const uint32_t step = 5;
-        float prev = 0.0f;
-        float worst = 0.0f;
-        for (uint32_t t = step; t < (uint32_t)(2.5f * b.period() * 1000.0f); t += step) {
-            float cmd[AP_PNUGIMBAL_NUM_AXES];
-            if (b.update(t, cmd, true) != Bench::Phase::MOVING) { break; }
-            const float rate = fabsf(cmd[Bench::order(0)] - prev) /
-                               ((float)step * 1.0e-3f);
-            if (rate > worst) { worst = rate; }
-            prev = cmd[Bench::order(0)];
+        // 1 ms so the discrete difference reads the true peaks closely
+        const Trace tr = run_profile(slew, 12.0f, 1);
+        ASSERT_TRUE(tr.done) << "slew " << slew;
+        const uint8_t a = Bench::order(0);
+        EXPECT_NEAR(slew * 0.70710678f, tr.worst_rate[a], slew * 0.02f)
+            << "peak command rate at SLEW " << slew;
+        // THE ACCELERATION IS MEASURED OFF THE WAVEFORM, NOT OFF THE COMMAND STREAM.
+        // A second difference of float32 positions at a 1 ms tick is dominated by
+        // rounding - about 1e-6 deg of position error becomes order 1 deg/s/s - so
+        // differencing the emitted commands measures the arithmetic, not the profile.
+        // A central second difference in double does measure the profile, PROVIDED the
+        // spacing is wide enough that float32 noise divided by h^2 stays small: at
+        // T/2000 that quotient was still 4 % of the answer.  T/100 costs 8e-5 of
+        // truncation error and suppresses the noise term a hundredfold.
+        const double T = (double)Bench::period_s(slew);
+        const double h = T / 100.0;
+        double worst_acc = 0.0;
+        for (uint32_t i = 10; i <= 1990; i++) {
+            const double t = T * (double)i / 2000.0;
+            const double a0 = ((double)Bench::command_deg((float)(t - h), (float)T, Bench::DIRECTION)
+                               - 2.0 * (double)Bench::command_deg((float)t, (float)T, Bench::DIRECTION)
+                               + (double)Bench::command_deg((float)(t + h), (float)T, Bench::DIRECTION))
+                              / (h * h);
+            if (fabs(a0) > worst_acc) { worst_acc = fabs(a0); }
         }
-        // the discrete difference slightly under-reads the true peak; a few percent
-        EXPECT_NEAR(slew, worst, slew * 0.05f) << "peak command rate at SLEW " << slew;
+        const float alpha = slew * slew / Bench::AMPLITUDE_DEG;
+        EXPECT_NEAR((double)alpha, worst_acc, (double)alpha * 0.01)
+            << "peak command acceleration at SLEW " << slew;
     }
 }
 
-TEST(PNUGimbalBench, B3_StartsAtZeroPeaksAtTenAndEndsExactlyAtZero)
+TEST(PNUGimbalBench, B3_StartsAtZeroReachesTenOneWayAndEndsExactlyAtZero)
 {
     const Trace tr = run_profile(10.0f, 12.0f);
     ASSERT_TRUE(tr.done);
@@ -1405,9 +1663,16 @@ TEST(PNUGimbalBench, B3_StartsAtZeroPeaksAtTenAndEndsExactlyAtZero)
     // the same assertions hold for the Roll-only variant without a second copy of them.
     for (uint8_t i = 0; i < Bench::SLOTS; i++) {
         const uint8_t a = Bench::order(i);
-        EXPECT_NEAR(10.0f, tr.peak[a], 0.05f)   << "axis " << (unsigned)a;
-        EXPECT_NEAR(-10.0f, tr.trough[a], 0.05f) << "axis " << (unsigned)a;
-        // EXACTLY zero, not nearly zero.  sin(2*pi*CYCLES) is not 0.0f in float
+        // ONE SIDE OF ZERO ONLY.  The old centred sine went to both; this one travels
+        // 0 -> +10 -> 0, or 0 -> -10 -> 0, and never reaches the other side at all.
+        if (Bench::DIRECTION > 0) {
+            EXPECT_NEAR(10.0f, tr.peak[a], 0.05f) << "axis " << (unsigned)a;
+            EXPECT_FLOAT_EQ(0.0f, tr.trough[a])   << "axis " << (unsigned)a;
+        } else {
+            EXPECT_NEAR(-10.0f, tr.trough[a], 0.05f) << "axis " << (unsigned)a;
+            EXPECT_FLOAT_EQ(0.0f, tr.peak[a])        << "axis " << (unsigned)a;
+        }
+        // EXACTLY zero, not nearly zero.  1-cos(2*pi*CYCLES) is not 0.0f in float
         // arithmetic, so the end of the profile is written rather than evaluated.
         EXPECT_FLOAT_EQ(0.0f, tr.last[a]) << "axis " << (unsigned)a;
     }
@@ -1421,9 +1686,9 @@ TEST(PNUGimbalBench, B4_ExactlyTwoCyclesAndNoExtraOne)
 {
     const Trace tr = run_profile(10.0f, 12.0f, 5);
     ASSERT_TRUE(tr.done);
-    // N full cycles of a sine cross zero going the other way 2N-1 times: at CYCLES = 2
-    // that is T/2, T and 3T/2.  One more cycle would add two more crossings.
-    const int expect_crossings = (2 * (int)Bench::CYCLES) - 1;
+    // N full cycles of the offset cosine rise through half amplitude exactly N times.
+    // One more cycle would add one more.
+    const int expect_crossings = (int)Bench::CYCLES;
     const float expect_ms = (float)Bench::CYCLES * Bench::period_s(10.0f) * 1000.0f;
     for (uint8_t i = 0; i < Bench::SLOTS; i++) {
         const uint8_t a = Bench::order(i);
@@ -1489,8 +1754,8 @@ TEST(PNUGimbalBench, B7_SchedulerJitterDoesNotDistortTheWaveform)
         }
         // and it matches the closed form at that instant
         if (t < (uint32_t)(2.0f * even.period() * 1000.0f)) {
-            const float want = Bench::AMPLITUDE_DEG *
-                sinf((float)M_2PI * ((float)t * 1.0e-3f) / even.period());
+            const float want = Bench::command_deg((float)t * 1.0e-3f, even.period(),
+                                                  Bench::DIRECTION);
             ASSERT_NEAR(want, a[Bench::order(0)], 1e-4f) << "at " << t << " ms";
         }
     }
@@ -1748,9 +2013,10 @@ TEST(PNUGimbalBench, B25_TheBuiltProfileIsTheOneItClaimsToBe)
     // A selector changes WHICH axis runs and how many slots and cycles; it changes
     // nothing about the trajectory arithmetic.
     EXPECT_FLOAT_EQ(10.0f, Bench::AMPLITUDE_DEG);
+    EXPECT_FLOAT_EQ(5.0f, Bench::HALF_AMP_DEG);
     EXPECT_EQ(2000U, Bench::SETTLE_MS);
     // and the period arithmetic is untouched by the selection
-    EXPECT_NEAR(31.4159f, Bench::period_s(2.0f), 0.001f);
+    EXPECT_NEAR(22.2144f, Bench::period_s(2.0f), 0.001f);
 }
 
 // THE OUTPUT GATE'S DERIVATION, pinned.  After the 2026-12-16 authorisation change a

@@ -26,6 +26,7 @@ movement interface, and documented here.
 | `PNU_GIMBAL_BENCH_ROLL_ONLY` | **0** | single axis: Roll, one cycle |
 | `PNU_GIMBAL_BENCH_YAW_ONLY` | **0** | single axis: Yaw, one cycle |
 | `PNU_GIMBAL_BENCH_PITCH_ONLY` | **0** | single axis: Pitch, one cycle |
+| `PNU_GIMBAL_BENCH_NEGATIVE` | **0** | sweep goes `0 -> -10 -> 0` instead of `0 -> +10 -> 0` |
 
 `PNU_GIMBAL_BENCH_OUTPUT` is **derived** and defining it externally is a compile error.
 `PNU_GIMBAL_BENCH_SINGLE` is derived as the sum of the three selectors.
@@ -33,6 +34,43 @@ movement interface, and documented here.
 **The three selectors are mutually exclusive**: asking for two is a configuration mistake,
 not a two-axis profile, so it **stops the build**. Verified for all four combinations.
 With none set, the default three-axis profile runs unchanged.
+
+## The waveform, revised 2026-12-17
+
+    theta(t) = DIR * 5.0 * (1 - cos(2*pi*t/T))      DIR = +1, or -1 with _NEGATIVE
+    T        = 2*pi*sqrt(10*5)/SLEW                 = 0.70710678 * the old period
+
+It travels `0 -> +/-10 -> 0` and is **stationary at both ends**, which the centred sine
+it replaces was not: that one was at its fastest wherever it was at zero, so it both
+started and finished at full commanded rate and the finish was a step of up to 30 deg/s.
+
+The period is chosen to hold the **peak commanded acceleration** at what the old waveform
+produced at the same `SLEW`, because acceleration is what the position loop has to find
+torque for. Matching peak velocity instead would have made the new sweep, which covers the
+same 10 deg in half a cycle, accelerate harder than anything the drives have been shown to
+follow.
+
+| `SLEW` | `T` (s) | peak rate (deg/s) | peak accel (deg/s2) |
+|---:|---:|---:|---:|
+| 2 | 22.2144 | 1.4142 | 0.4 |
+| 3 | 14.8096 | 2.1213 | 0.9 |
+| 5 | 8.8858 | 3.5355 | 2.5 |
+| 10 | 4.4429 | 7.0711 | 10.0 |
+| 20 | 2.2214 | 14.1421 | 40.0 |
+| 30 | 1.4810 | 21.2132 | 90.0 |
+
+`SLEW` keeps its meaning everywhere else in the driver. This is the bench profile's own
+reading of it; the general slew limiter is untouched.
+
+**The moving-axis tracking bound is 3.0 deg** as of the same date, against 1.0 deg for an
+axis holding its stationary target; the 200 ms dwell is unchanged for both. It applies only
+while a trajectory is **actually executing** on that axis in a build whose output gate is
+open - so a **dry run keeps 1.0 deg on every axis**, as does the settle window. It is an
+authorised bench tuning bound, **not** a tracking acceptance criterion, and it is
+unreachable in a production build. Note that the **overrun** rule - unchanged at 0.5 deg -
+binds before it on every axis measured so far: it bounds roughly `tau^2 * alpha` at the
+command reversal, which puts a ceiling near `SLEW 6.9` on an axis lagging 325 ms. See
+section 19 of `C2B_bench_movement_readiness.md`.
 
 ## The six supported configurations
 

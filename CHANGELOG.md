@@ -4,6 +4,69 @@ Version history and verification record for the PNU-KAL FLCC OFP development bra
 newest first. The active status and plan are in `README.md`; the issue register is in
 `ISSUES.md`.
 
+## AP_PNUGimbal, 2026-12-17 - the C2-B bench waveform is an offset cosine; the moving-axis tracking bound is its own constant
+
+A Yaw gain-tuning trial at SLEW 5 faulted 0.44 s into the movement on C2B tracking error at
+-1.23 deg and disabled all three drives, having completed at SLEW 2 on the same gains. The
+threshold was measuring the lag, not detecting a defect: at Yaw's 325 ms equivalent lag the
+arithmetic predicts the fault at 0.511 s with an error of 1.205 deg, against 0.44 s and
+-1.23 observed, and the same model reproduces the nine Roll hardware runs' RMS to within
+1-6 % across a 15x range of rate.
+
+The bench trajectory is now theta = DIR*5*(1 - cos(2*pi*t/T)) with T = 2*pi*sqrt(50)/SLEW,
+travelling 0 -> +/-10 -> 0 on one side of zero. Peak rate falls to 0.7071*SLEW while peak
+acceleration is held at SLEW^2/10, identical to the centred sine it replaces, because
+acceleration is what the position loop must find torque for. The larger change is the
+endpoints: a centred sine is fastest where it is at zero, so every profile used to begin at
+full commanded rate and end with a step from SLEW to nothing, which is where the stopping
+transient measured on Roll at up to 0.918 deg came from. In SITL that transient is now gone -
+0.0109 deg, the resting noise floor, on every axis at every window from +0.1 s to +2.0 s.
+PNU_GIMBAL_BENCH_NEGATIVE, default 0, selects the negative sweep at compile time.
+
+The one tracking tolerance became two, and that split is the whole of the relaxation. The
+1.0 deg bound was applied to all three axes alike - to the axis under a trajectory and to the
+two holding their stationary targets - so widening it for tuning would have widened the held
+axes' bound too. The moving axis now has its own 3.0 deg; held axes keep 1.0 deg; the 200 ms
+dwell is unchanged for both. The new constant is read only where a trajectory is actually
+executing on the axis - selected by _state == State::C2B_MOVING, which is reachable only
+inside #if PNU_GIMBAL_BENCH_MOVE and only on a build whose output gate is open. So it is
+unreachable in a production build, and a dry run keeps 1.0 deg on every axis, as does the
+settle window and every axis not currently being driven. The selector reads the state
+rather than the commanded rate on purpose: an offset cosine is momentarily stationary at
+its reversal, which is where a lagging axis is furthest behind. A change of bound re-arms
+the 200 ms dwell rather than inheriting it.
+3.0 deg is an authorised bench tuning bound and not a tracking acceptance criterion. Nothing
+else moved: stationary displacement, wrong-way, overrun, measured envelope, freshness,
+oscillation, the C2-A watchdog and the 0.5 deg settling interlock are all as they were.
+
+Five rates in SITL: 2, 5, 10 and 20 deg/s now complete all three axes and settle, where the
+old waveform interrupted at 10, 20 and 30. RMS error is about 25 % lower at the same SLEW.
+SLEW 30 is INTERRUPTED, and the cause is worth more than the result - the overrun rule fired
+at exactly T/2, the command reversal. That rule cannot fire while the command rises, and lag
+does not survive a reversal because tracking error is proportional to command velocity, which
+is zero at the turning point. What remains there is the acceleration residual, about
+tau^2*alpha, which predicts 0.484 deg at SLEW 20 against a 0.5 deg bound and 1.089 at SLEW 30:
+passes barely, then fails, exactly as observed. The overrun rule therefore bounds
+tau^2*alpha < 0.5 deg and IT, not the tracking bound, is the binding constraint on every axis.
+Yaw's ceiling at the tuning gains is SLEW 6.9, not the 13.1 the tracking arithmetic alone
+suggests, so raising the tracking bound does not open SLEW 10 for Yaw - the next rung needs
+less lag, not a wider bound. An independent rule, untouched by this change, binds first on all
+three axes.
+
+GMOV = 0 in the same binary still gives STANDBY -> INIT -> ALIGN -> HOLD -> RUN, stopping at
+RUN, with zero C2-B statustexts and all 11519 Pos-Vel commands at p_des exactly 0.0. 153 unit
+tests pass on all six profiles, each built fresh and verified from the artifact.
+
+No hardware has run this waveform. The SITL plant lags 110 ms where Roll lags 34, so the
+hardware ceilings above are arithmetic from measured lags rather than measurements.
+GIMBAL-006 remains OPEN: nothing here establishes a continuous torque or stall limit, and a
+wider tracking bound permits a larger position error, which a position loop turns into a
+larger torque demand. The wider bound was briefly selected by the profile phase, which
+would have applied it to a dry run's nominally-moving axis; that was corrected before
+commit and is recorded as A28.7.
+
+---
+
 ## AP_PNUGimbal, 2026-12-16 - Yaw-only and Pitch-only bench profiles; the facility is now RETAINED
 
 Roll powered dynamic response is COMPLETE and PASSED - nine runs, operator-supplied and

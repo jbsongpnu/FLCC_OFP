@@ -64,6 +64,16 @@
 #define PNU_GIMBAL_BENCH_PITCH_ONLY 0
 #endif
 
+// WHICH WAY THE OFFSET COSINE TRAVELS, default positive (0 -> +10 -> 0).  Set to 1 for
+// the negative sweep (0 -> -10 -> 0).  Compile time and not a parameter, for the same
+// reason the axis is: an operator choosing at runtime which way a bench axis travels is
+// the thing this architecture exists to avoid.  It selects WHICH profile runs and
+// authorises nothing - PNU_GIMBAL_BENCH_OUTPUT below still decides whether any of it
+// reaches a motor.
+#ifndef PNU_GIMBAL_BENCH_NEGATIVE
+#define PNU_GIMBAL_BENCH_NEGATIVE 0
+#endif
+
 // EXACTLY ONE AXIS, OR ALL THREE.  The selectors pick WHICH axis the single-axis profile
 // moves; they are not additive and asking for two is a configuration mistake, not a
 // two-axis profile, so it stops the build rather than silently running one of them.
@@ -151,7 +161,15 @@ public:
     // invited to choose, and nobody has a basis for choosing any of these - they are the
     // profile this one bench test runs, and they are written here so that reading the
     // log tells you exactly what was commanded.
+    // AMPLITUDE_DEG is the PEAK TRAVEL from the session zero - the furthest the command
+    // ever gets - and it is what the MVENV check below is written against.  HALF_AMP_DEG
+    // is the offset cosine's own amplitude, which is half of it, because the waveform is
+    // lifted so that it starts and ends AT zero rather than passing through it.
     static constexpr float    AMPLITUDE_DEG = 10.0f;
+    static constexpr float    HALF_AMP_DEG  = AMPLITUDE_DEG * 0.5f;
+
+    // +1 travels 0 -> +10 -> 0; -1 travels 0 -> -10 -> 0.
+    static constexpr int8_t   DIRECTION     = PNU_GIMBAL_BENCH_NEGATIVE ? -1 : +1;
 
     // THE ROLL-ONLY PRELIMINARY RUN, selected at COMPILE TIME and off by default, so the
     // committed three-axis profile is what a bench build produces unless somebody edits
@@ -193,7 +211,7 @@ public:
 
     enum class Phase : uint8_t {
         IDLE     = 0,   // not started
-        MOVING   = 1,   // the active axis is following its sinusoid
+        MOVING   = 1,   // the active axis is following its offset cosine
         SETTLING = 2,   // the active axis is commanded to zero and being watched
         DONE     = 3,   // all three complete; everything commanded to zero
         REFUSED  = 4,   // the configuration could not run the profile
@@ -222,6 +240,14 @@ public:
 #endif
     }
 
+    // Which way the sweep goes, so the log says that too and not only which axis.
+    // A sign rather than a word, because the start message is already near the 50-char
+    // statustext chunk boundary and "0..+10 deg" says it in one character.
+    static const char *dir_str(void)
+    {
+        return PNU_GIMBAL_BENCH_NEGATIVE ? "-" : "+";
+    }
+
     // Roll, then Yaw, then Pitch.  One axis moves at a time; the other two are held at
     // the session-local zero throughout.  Slot 0 is Roll, so the Roll-only variant is
     // this same table stopped after one slot - no reordering and no second code path.
@@ -244,18 +270,50 @@ public:
 #endif
     }
 
-    // T = 2*pi*A/SLEW, so the PEAK rate of the sinusoid is exactly SLEW.
+    // T = 2*pi*sqrt(A_pk*A_half)/SLEW, which holds the PEAK COMMANDED ACCELERATION at
+    // exactly what the old centred sine produced at the same SLEW.
     //
-    // NOT T = 4*A/SLEW, which would make the MEAN absolute rate SLEW and the peak
-    // pi/2 times higher - for A = 10 deg and SLEW = 5 deg/s that is 7.854 deg/s of peak
-    // command rate against a 5 deg/s limit. The two differ by 57 % and only one of them
-    // can be called "consistent with SLEW".
+    // WHY ACCELERATION AND NOT VELOCITY.  The old profile was theta = A*sin(w*t) with
+    // T = 2*pi*A/SLEW, so its peak rate was exactly SLEW and its peak acceleration was
+    // A*w^2 = SLEW^2/A.  Matching the peak VELOCITY instead would have made the new
+    // waveform, which travels the same 10 deg in half the sweep, accelerate harder than
+    // anything the drives have been shown to follow - and acceleration is what the
+    // position loop has to find torque for.  Holding alpha fixed instead:
+    //
+    //     w_new   = SLEW / sqrt(A_pk*A_half)
+    //     alpha   = A_half*w_new^2 = SLEW^2/A_pk     <- identical to the old waveform
+    //     v_peak  = A_half*w_new   = SLEW*sqrt(A_half/A_pk) = 0.7071*SLEW
+    //     T_new   = 2*pi*sqrt(A_pk*A_half)/SLEW      = 0.7071*T_old
+    //
+    // So the sweep is 29 % quicker and 29 % gentler in peak rate, at the same peak
+    // acceleration.  SLEW keeps its meaning everywhere else in the driver: this is the
+    // bench profile's own reading of it and the general slew limiter is untouched.
     static float period_s(float slew_degs)
     {
         if (!isfinite(slew_degs) || !is_positive(slew_degs)) {
             return 0.0f;
         }
-        return (float)M_2PI * AMPLITUDE_DEG / slew_degs;
+        return (float)M_2PI * sqrtf(AMPLITUDE_DEG * HALF_AMP_DEG) / slew_degs;
+    }
+
+    // theta(t) = DIR * A_half * (1 - cos(2*pi*t/T)).
+    //
+    // THE POINT OF THE OFFSET IS THE ENDPOINTS.  A centred sine is at its FASTEST where
+    // it is at zero, so the old profile both started and finished at full commanded rate
+    // and the finish was a step from SLEW to nothing - up to 30 deg/s of commanded
+    // velocity discontinuity, which is where the stopping transient measured on Roll came
+    // from.  This waveform has zero velocity at t = 0 and at t = n*T, so the trajectory
+    // starts and ends with the axis already stationary and the handover to the stationary
+    // zero command is continuous in position AND in rate.
+    //
+    // A pure function of (t, T, dir) so that both directions are testable in one build.
+    static float command_deg(float t_s, float period, int8_t dir)
+    {
+        if (!isfinite(t_s) || !isfinite(period) || !is_positive(period)) {
+            return 0.0f;
+        }
+        return (float)dir * HALF_AMP_DEG *
+               (1.0f - cosf((float)M_2PI * t_s / period));
     }
 
     // Returns false and sets reason if this configuration cannot run the profile.  The
@@ -304,16 +362,17 @@ public:
             const float t_s = (float)(now_ms - _phase_ms) * 1.0e-3f;
             const float end_s = (float)CYCLES * _period_s;
             if (!is_positive(_period_s) || (t_s >= end_s)) {
-                // EXACTLY ZERO, WRITTEN RATHER THAN EVALUATED.  sin(2*pi*CYCLES) is not
-                // 0.0f in float arithmetic - at CYCLES = 2 it is about -1.7e-7 rad of
-                // argument error, which is small but is not zero, and the end of a
-                // profile is precisely where an exact number matters.
+                // EXACTLY ZERO, WRITTEN RATHER THAN EVALUATED.  1-cos(2*pi*CYCLES) is not
+                // 0.0f in float arithmetic - the argument error is small but it is not
+                // zero, and the end of a profile is precisely where an exact number
+                // matters.  Unlike the old centred sine this is no longer a discontinuity
+                // in RATE as well: the waveform is already stationary when it gets here,
+                // so writing zero rather than 4e-7 deg is now the only thing this does.
                 _phase = Phase::SETTLING;
                 _phase_ms = now_ms;
                 break;
             }
-            target_deg[order(_slot)] =
-                AMPLITUDE_DEG * sinf((float)M_2PI * t_s / _period_s);
+            target_deg[order(_slot)] = command_deg(t_s, _period_s, DIRECTION);
             break;
         }
         case Phase::SETTLING:

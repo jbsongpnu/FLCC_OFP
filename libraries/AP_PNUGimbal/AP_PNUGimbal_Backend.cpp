@@ -751,6 +751,16 @@ void AP_PNUGimbal_Backend::run_state_machine(void)
             // STAGE 2 SUPERVISION.  It runs here, against a stationary command, because
             // that is the only command stage 2 can produce.
             bool axis_moving[AP_PNUGIMBAL_NUM_AXES] = {};
+            // THE RELAXED TRACKING BOUND IS NOT THE SAME FLAG, and this is the fix for
+            // A28.7.  axis_moving covers the settle window as well as the move, because
+            // that is what the dwell-free hold check has to stay off for.  The wider
+            // tracking bound must NOT: it is an allowance for following a trajectory, so
+            // it belongs to the interval in which a trajectory is actually executing and
+            // to no other.  In a DRY RUN the profile sequences and reports while every
+            // command is forced to zero, so the axis is genuinely holding a stationary
+            // target and is judged at the stationary bound, exactly as it was before the
+            // bound was split.
+            bool axis_relaxed[AP_PNUGIMBAL_NUM_AXES] = {};
 #if PNU_GIMBAL_BENCH_MOVE
             // EXACTLY ONE AXIS AT A TIME.  The other two are supervised against their
             // approved stationary targets here just as they are in READY - a held axis
@@ -762,16 +772,28 @@ void AP_PNUGimbal_Backend::run_state_machine(void)
             // 0.53 deg at SLEW = 5, which the 0.5 deg hold rule faulted INSTANTLY,
             // because the hold rule is the one check with no dwell. The settle window is
             // precisely the interval in which that is expected, so for its duration the
-            // axis stays under trajectory supervision: tracking error still applies with
-            // its 1.0 deg tolerance and 200 ms dwell, the envelope and freshness rules
-            // still apply, and an axis that is genuinely stuck still faults. What does
+            // axis stays under trajectory supervision: tracking error still applies - at
+            // the STATIONARY 1.0 deg bound, because by then the command is stationary and
+            // the trajectory allowance has ended with it - as do the envelope and
+            // freshness rules, and an axis that is genuinely stuck still faults. What does
             // not apply is a dwell-free hold check against an axis that was told to be
             // somewhere else a few milliseconds ago.
             if (_bench.axis_under_trajectory()) {
                 axis_moving[_bench.active_axis()] = true;
             }
+            // THE EXECUTION STATE, NOT THE PROFILE PHASE AND NOT THE COMMANDED VELOCITY.
+            // C2B_MOVING is entered only where bench_tick() reports Phase::MOVING on a
+            // build whose output gate is open - a dry run never reaches it, and SETTLING
+            // has already left it - so this one test covers every case the bound is meant
+            // for and none that it is not.  Reading the STATE rather than the commanded
+            // rate is deliberate: an offset cosine is momentarily stationary at its
+            // reversal, which is where a lagging axis is furthest behind, and that is the
+            // last moment at which the allowance should evaporate.
+            if (_state == State::C2B_MOVING) {
+                axis_relaxed[_bench.active_axis()] = true;
+            }
 #endif
-            if (!c2b_supervise(now_ms, axis_moving)) {
+            if (!c2b_supervise(now_ms, axis_moving, axis_relaxed)) {
                 return;     // already faulted
             }
 
@@ -800,8 +822,10 @@ void AP_PNUGimbal_Backend::run_state_machine(void)
                 const float slew_degs = _frontend.get_slew_rate_degs();
                 if (_bench.start(now_ms, slew_degs, env_deg, why)) {
                     GCS_SEND_TEXT(MAV_SEVERITY_INFO,
-                                  "PNUGimbal: C2B bench sine A=%.0f deg x%u, SLEW %.0f, "
-                                  "T %.2f s", (double)AP_PNUGimbal_BenchProfile::AMPLITUDE_DEG,
+                                  "PNUGimbal: C2B bench cos 0..%s%.0f deg x%u, SLEW %.1f, "
+                                  "T %.2f s",
+                                  AP_PNUGimbal_BenchProfile::dir_str(),
+                                  (double)AP_PNUGimbal_BenchProfile::AMPLITUDE_DEG,
                                   (unsigned)AP_PNUGimbal_BenchProfile::CYCLES,
                                   (double)slew_degs, (double)_bench.period());
                     GCS_SEND_TEXT(MAV_SEVERITY_INFO,
@@ -2218,7 +2242,8 @@ bool AP_PNUGimbal_Backend::bench_tick(uint32_t now_ms,
 #endif  // PNU_GIMBAL_BENCH_MOVE
 
 bool AP_PNUGimbal_Backend::c2b_supervise(uint32_t now_ms,
-                                         const bool moving[AP_PNUGIMBAL_NUM_AXES])
+                                         const bool moving[AP_PNUGIMBAL_NUM_AXES],
+                                         const bool relaxed[AP_PNUGIMBAL_NUM_AXES])
 {
     // STAGE 2 INTEGRATION.  Everything here runs with a STATIONARY command, because that
     // is the only kind stage 1 and 2 can produce - c2b_movement_permitted() is false, so
@@ -2267,13 +2292,24 @@ bool AP_PNUGimbal_Backend::c2b_supervise(uint32_t now_ms,
 
         // 2A.  With a stationary command this is a sustained-offset check; the dwell is
         // what keeps a transient from faulting the session.
+        //
+        // TWO BOUNDS, SELECTED BY WHETHER A TRAJECTORY IS ACTUALLY EXECUTING ON THIS
+        // AXIS.  A held axis, a non-driven axis, an axis in the settle window and every
+        // axis of a dry run are judged at 1.0 deg exactly as before; only the axis of a
+        // powered build that is executing its profile gets the wider bench tuning bound,
+        // because only it can be lagging a moving command.  Note this is relaxed[], not
+        // moving[]: see the call site for why they are not the same interval.  The DWELL
+        // is the same 200 ms for both - what changed is how far out of tolerance counts,
+        // not how long it may stay there.
+        const float track_tol_deg = relaxed[axis] ? AP_PNUGIMBAL_C2B_MOVE_TOL_DEG
+                                                  : AP_PNUGIMBAL_C2B_TRACK_TOL_DEG;
         if (track_error_fault(cmd_rad, meas_rad, fresh, fb.frame_cnt,
-                              radians(AP_PNUGIMBAL_C2B_TRACK_TOL_DEG),
+                              radians(track_tol_deg),
                               AP_PNUGIMBAL_C2B_TRACK_DWELL_MS, now_ms, _c2b_track[axis])) {
             GCS_SEND_TEXT(MAV_SEVERITY_CRITICAL,
-                          "PNUGimbal: C2B %s tracking error %.2f deg for %u ms",
+                          "PNUGimbal: C2B %s tracking error %.2f deg for %u ms (bound %.1f)",
                           axis_name(axis), (double)degrees(err_rad),
-                          (unsigned)_c2b_track[axis].accum_ms);
+                          (unsigned)_c2b_track[axis].accum_ms, (double)track_tol_deg);
             report_axis_fault(axis, "C2B tracking error");
             return false;
         }
