@@ -23,8 +23,47 @@ void AP_Mount_PNUGimbal::update()
 
     update_mnt_target();
 
+    // GIMBAL-005a stage 5.  THE STOCK NEUTRAL ANGLES DO NOT REACH THIS MOUNT.
+    //
+    // MNT1_NEUTRAL_X/Y/Z are an ANGLE TARGET in stock AP_Mount - the position the mount
+    // goes to in NEUTRAL mode, and on RC failsafe if MNT1_OPTIONS asks for it.  PNU's trim
+    // is a different thing entirely: an offset added to whatever is being pointed at, in
+    // every mode.  Letting one parameter be read as both would mean a trim that was
+    // absolute in one mode and relative in every other, and double-counted in NEUTRAL,
+    // where the stock angle would arrive as a target and the trim would be added to it.
+    //
+    // So neutral for THIS mount is its own homed midpoint - zero in the mount frame, which
+    // is the middle of the measured mechanical travel - and CAN_Dn_PNU_TRRL/TRPT/TRYW
+    // offset it downstream in set_target() like any other target.  The stock parameters
+    // are left alone, still readable, still meaning what they mean for every other
+    // backend; they are simply not consulted here.
+    //
+    // SUBSTITUTED HERE rather than in send_target_angles(), because the RC-failsafe path
+    // has already relabelled its neutral angles as an ordinary ANGLE target by then and
+    // the two would be indistinguishable.
+    if (uses_stock_neutral()) {
+        mnt_target.angle_rad.set(Vector3f{}, false);
+        mnt_target.target_type = MountTargetType::ANGLE;
+    }
+
     // have our base class call send_target_angles to command the gimbal
     send_target_to_gimbal();
+}
+
+// True when stock AP_Mount is about to point this mount with MNT1_NEUTRAL_X/Y/Z.  Two
+// paths reach them: NEUTRAL mode itself, and the RC-failsafe option, which copies them
+// into an ANGLE target before this runs - hence the second test, which asks the same
+// question the base class asked rather than trying to recognise the answer.
+bool AP_Mount_PNUGimbal::uses_stock_neutral() const
+{
+    if (mnt_target.target_type == MountTargetType::NEUTRAL) {
+        return true;
+    }
+    if ((get_mode() == MAV_MOUNT_MODE_RC_TARGETING) &&
+        option_set(Options::NEUTRAL_ON_RC_FS) && rc().in_rc_failsafe()) {
+        return true;
+    }
+    return false;
 }
 
 // called by the base class once it has a target for us

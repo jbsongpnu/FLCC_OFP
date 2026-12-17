@@ -58,6 +58,10 @@ public:
 
     // AP_Mount_Backend
     void init() override;
+
+    // GIMBAL-005a stage 5.  True when stock AP_Mount would point this mount with
+    // MNT1_NEUTRAL_X/Y/Z, which this backend substitutes away - see the .cpp.
+    bool uses_stock_neutral() const;
     void update() override;
     bool healthy() const override;
 

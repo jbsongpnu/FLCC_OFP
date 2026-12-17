@@ -215,6 +215,60 @@ public:
     }
     void clear_feedback(uint8_t axis) { _axis[axis].feedback.valid = false; }
 
+    // ---- GIMBAL-005a stage 5 ---------------------------------------------------------
+    // Torque and frame_cnt, which the older helpers never had to set.  frame_cnt is what
+    // makes a sample DISTINCT, so a test that does not move it is testing the duplicate
+    // path whether it meant to or not.
+    // AGE, not an absolute stamp: torque_confirmed() reads the clock itself, so a fixed
+    // timestamp would drift into "stale" as the suite runs.
+    void set_fb_torque(uint8_t axis, float torque_nm, uint32_t frame_cnt,
+                       uint32_t age_ms = 0, bool valid = true, uint8_t status = 1)
+    {
+        _axis[axis].feedback.torque_nm = torque_nm;
+        _axis[axis].feedback.frame_cnt = frame_cnt;
+        _axis[axis].feedback.last_update_ms = AP_HAL::millis() - age_ms;
+        _axis[axis].feedback.valid = valid;
+        _axis[axis].feedback.status = status;
+    }
+
+    // A29.14: the frame transforms are protected statics.  Exposed through the harness
+    // rather than loosened in production - the tests need them, the vehicle does not.
+    static float m2motor(float mount_rad, float dir, float off_rad, float mech_rad)
+    {
+        return mount_to_motor(mount_rad, dir, off_rad, mech_rad);
+    }
+    static float m2mount(float motor_rad, float dir, float off_rad)
+    {
+        return motor_to_mount(motor_rad, dir, off_rad);
+    }
+
+    // A29.14: the reversed-direction tests need a rate alongside the torque, because the
+    // offset must reach NEITHER of them - only the sign does.
+    void set_fb_vel(uint8_t axis, float vel_rads) { _axis[axis].feedback.velocity_rads = vel_rads; }
+
+    bool confirm_torque(uint8_t axis, float threshold_nm)
+    {
+        return torque_confirmed(axis, threshold_nm);
+    }
+    void reset_torque(uint8_t axis) { torque_confirm_reset(axis); }
+    uint8_t torque_count(uint8_t axis) const { return _torque_cnt[axis]; }
+
+    // the leashed ramp, and the knobs it reads
+    void set_posvel_homing(bool on) { _homing_posvel_mode = on; }
+    bool posvel_homing(void) const { return homing_posvel(); }
+    void set_homing_vel(float degs) { _homing_vel_rads = radians(degs); }
+    void ramp_reset(uint8_t axis) { homing_ramp_reset(axis); }
+    void ramp(uint8_t axis, bool positive) { homing_ramp(axis, positive); }
+    float ramp_cmd_deg(void) const { return degrees(_homing_ramp_rad); }
+    float cmd_vel_degs(uint8_t axis) const
+    {
+        return degrees(_axis[axis].commanded.velocity_rads);
+    }
+
+    // trim
+    void set_trim_rad(uint8_t axis, float deg) { _trim_rad[axis] = radians(deg); }
+    float trim_deg(uint8_t axis) const { return degrees(_trim_rad[axis]); }
+
     bool fresh(uint32_t now_ms, const char *&reason) const
     {
         return align_fresh(now_ms, reason);
@@ -3220,4 +3274,523 @@ TEST(PNUGimbalGzro, Z5_HoldSeedsFromFeedbackWhenGzroOff)
         EXPECT_NEAR(0.0f, b.motor_target_vel_degs(axis), 1e-6)
             << "Pos-Vel takes its speed from PVEL; this field must stay zero";
     }
+}
+
+// ---------------------------------------------------------------------------
+// GIMBAL-005a stage 5: Pos-Vel homing, torque supervision and operator trim
+//
+// WHAT IS REACHABLE HERE, and it is the same boundary the rest of this file works to:
+// torque_confirmed() and homing_ramp() are pure, so they run.  homing_endpoint_reached(),
+// run_torque_watch() and the phase machine all report to a GCS that does not exist in this
+// binary, so they do NOT run here and are exercised in SITL instead.  A helper passing is
+// not the integration passing - see ISSUES.md.
+// ---------------------------------------------------------------------------
+
+// The backend is the file's shared instance - it needs a frontend and there is one - so
+// SetUp() puts every piece of state this suite touches back to a known value rather than
+// relying on a fresh object.
+class PNUGimbalStage5 : public ::testing::Test {
+protected:
+    void SetUp(void) override
+    {
+        for (uint8_t axis = 0; axis < AP_PNUGIMBAL_NUM_AXES; axis++) {
+            b.configure(axis, 30.0f, 1.0f);
+            b.set_fb_torque(axis, 0.0f, 1);
+            b.reset_torque(axis);
+            b.set_trim_rad(axis, 0.0f);
+        }
+        b.set_posvel_homing(true);
+        b.set_homing_vel(2.0f);
+        b.set_run_probe(false);
+    }
+    TestBackend &b = gimbal();
+};
+
+// ---- the five-sample torque confirmation ---------------------------------------------
+
+TEST_F(PNUGimbalStage5, S5_1_FourQualifyingSamplesDoNotConfirmAndTheFifthDoes)
+{
+    for (uint32_t i = 1; i <= 4; i++) {
+        b.set_fb_torque(0, 0.25f, i);
+        EXPECT_FALSE(b.confirm_torque(0, 0.2f))
+            << "sample " << i << " of 5 must not confirm - four is not five";
+    }
+    EXPECT_EQ(4, b.torque_count(0));
+
+    b.set_fb_torque(0, 0.25f, 5);
+    EXPECT_TRUE(b.confirm_torque(0, 0.2f)) << "the fifth distinct qualifying sample confirms";
+}
+
+TEST_F(PNUGimbalStage5, S5_2_ARepeatedFrameIsNotASecondSample)
+{
+    // one frame, read ten times.  If ticks counted rather than frames this would confirm
+    // twice over, which is the bias homing_stalled() was written to avoid.
+    for (int i = 0; i < 10; i++) {
+        b.set_fb_torque(0, 0.9f, 7);
+        EXPECT_FALSE(b.confirm_torque(0, 0.2f)) << "re-reading frame 7 is not new evidence";
+    }
+    EXPECT_EQ(1, b.torque_count(0)) << "ten ticks, one frame, one sample";
+}
+
+TEST_F(PNUGimbalStage5, S5_3_ASampleUnderThresholdResetsTheRun)
+{
+    for (uint32_t i = 1; i <= 4; i++) {
+        b.set_fb_torque(0, 0.25f, i);
+        b.confirm_torque(0, 0.2f);
+    }
+    EXPECT_EQ(4, b.torque_count(0));
+
+    b.set_fb_torque(0, 0.05f, 5);     // one sample back under
+    EXPECT_FALSE(b.confirm_torque(0, 0.2f));
+    EXPECT_EQ(0, b.torque_count(0)) << "consecutive, not cumulative";
+
+    // and the run has to start again from one
+    for (uint32_t i = 6; i <= 9; i++) {
+        b.set_fb_torque(0, 0.25f, i);
+        EXPECT_FALSE(b.confirm_torque(0, 0.2f));
+    }
+    b.set_fb_torque(0, 0.25f, 10);
+    EXPECT_TRUE(b.confirm_torque(0, 0.2f));
+}
+
+TEST_F(PNUGimbalStage5, S5_4_StaleAndInvalidSamplesDoNotContribute)
+{
+    for (uint32_t i = 1; i <= 4; i++) {
+        b.set_fb_torque(0, 0.25f, i);
+        b.confirm_torque(0, 0.2f);
+    }
+
+    // a stale sample: over threshold, but older than the freshness bound
+    b.set_fb_torque(0, 0.9f, 5, AP_PNUGIMBAL_C2B_FB_MAX_AGE_MS + 50);
+    EXPECT_FALSE(b.confirm_torque(0, 0.2f));
+    EXPECT_EQ(0, b.torque_count(0)) << "an axis nobody can see is not an axis under load";
+
+    // an invalid one does the same
+    for (uint32_t i = 6; i <= 9; i++) {
+        b.set_fb_torque(0, 0.25f, i);
+        b.confirm_torque(0, 0.2f);
+    }
+    b.set_fb_torque(0, 0.9f, 10, 0, false);
+    EXPECT_FALSE(b.confirm_torque(0, 0.2f));
+    EXPECT_EQ(0, b.torque_count(0));
+}
+
+TEST_F(PNUGimbalStage5, S5_5_ADisabledThresholdNeverConfirmsAndHoldsNoEvidence)
+{
+    for (uint32_t i = 1; i <= 9; i++) {
+        b.set_fb_torque(0, 5.0f, i);
+        EXPECT_FALSE(b.confirm_torque(0, 0.0f)) << "RTRQ 0 disables the check outright";
+    }
+    EXPECT_EQ(0, b.torque_count(0))
+        << "a disabled check must not sit at four waiting to be re-enabled";
+}
+
+TEST_F(PNUGimbalStage5, S5_6_AxesAreSupervisedIndependently)
+{
+    for (uint32_t i = 1; i <= 5; i++) {
+        b.set_fb_torque(AP_PNUGIMBAL_AXIS_ROLL, 0.25f, i);
+        b.confirm_torque(AP_PNUGIMBAL_AXIS_ROLL, 0.2f);
+        b.set_fb_torque(AP_PNUGIMBAL_AXIS_PITCH, 0.01f, i);
+        b.confirm_torque(AP_PNUGIMBAL_AXIS_PITCH, 0.2f);
+    }
+    EXPECT_EQ(5, b.torque_count(AP_PNUGIMBAL_AXIS_ROLL));
+    EXPECT_EQ(0, b.torque_count(AP_PNUGIMBAL_AXIS_PITCH))
+        << "a loaded roll must not confirm anything about pitch";
+}
+
+TEST_F(PNUGimbalStage5, S5_7_TheMagnitudeIsWhatCountsNotTheSign)
+{
+    for (uint32_t i = 1; i <= 5; i++) {
+        b.set_fb_torque(0, -0.25f, i);    // pushing the other way
+        b.confirm_torque(0, 0.2f);
+    }
+    EXPECT_EQ(5, b.torque_count(0)) << "a stop reached CCW loads the drive just as hard";
+}
+
+// ---- the leash ------------------------------------------------------------------------
+
+TEST_F(PNUGimbalStage5, S5_8_TheCommandNeverLeadsTheMeasurementByMoreThanTheLeash)
+{
+    b.set_fb_torque(0, 0.0f, 1);
+    b.ramp_reset(0);
+
+    // the axis is jammed: feedback keeps arriving, the angle never changes
+    for (uint32_t i = 2; i <= 200; i++) {
+        b.set_fb_torque(0, 0.3f, i);
+        b.set_feedback_at(0, 0.0f, 1, AP_HAL::millis());
+        b.set_fb_torque(0, 0.3f, i);
+        b.ramp(0, true);
+        EXPECT_LE(b.ramp_cmd_deg(), AP_PNUGIMBAL_HOMING_LEAD_DEG + 1e-3)
+            << "frame " << i << ": a blocked axis must not drag the command away with it";
+    }
+    EXPECT_NEAR(AP_PNUGIMBAL_HOMING_LEAD_DEG, b.ramp_cmd_deg(), 1e-3)
+        << "it should settle exactly one leash ahead, which is what bounds the torque";
+}
+
+TEST_F(PNUGimbalStage5, S5_9_TheRampAdvancesOnNewFramesAndNotOnTicks)
+{
+    b.set_feedback_at(0, 0.0f, 1, AP_HAL::millis());
+    b.set_fb_torque(0, 0.0f, 1);
+    b.ramp_reset(0);
+
+    for (int i = 0; i < 50; i++) {
+        b.ramp(0, true);                        // same frame, fifty ticks
+    }
+    EXPECT_NEAR(0.0f, b.ramp_cmd_deg(), 1e-6)
+        << "with no new feedback the command must not move at all";
+}
+
+TEST_F(PNUGimbalStage5, S5_10_AMovingAxisIsFollowedRatherThanOutrun)
+{
+    b.set_feedback_at(0, 0.0f, 1, AP_HAL::millis());
+    b.set_fb_torque(0, 0.0f, 1);
+    b.ramp_reset(0);
+
+    // the axis tracks nicely: each new frame it has moved most of a leash
+    float measured = 0.0f;
+    for (uint32_t i = 2; i <= 60; i++) {
+        measured += AP_PNUGIMBAL_HOMING_LEAD_DEG * 0.9f;
+        b.set_feedback_at(0, measured, 1, AP_HAL::millis());
+        b.set_fb_torque(0, 0.02f, i);
+        b.ramp(0, true);
+        EXPECT_LE(b.ramp_cmd_deg() - measured, AP_PNUGIMBAL_HOMING_LEAD_DEG + 1e-3);
+    }
+    EXPECT_GT(b.ramp_cmd_deg(), 40.0f) << "a moving axis must actually get somewhere";
+}
+
+TEST_F(PNUGimbalStage5, S5_11_AnOverrunReSeatsTheCommandRatherThanFightingIt)
+{
+    b.set_feedback_at(0, 0.0f, 1, AP_HAL::millis());
+    b.set_fb_torque(0, 0.0f, 1);
+    b.ramp_reset(0);
+
+    // gravity takes the axis well past the command
+    b.set_feedback_at(0, 20.0f, 1, AP_HAL::millis());
+    b.set_fb_torque(0, 0.0f, 2);
+    b.ramp(0, true);
+
+    EXPECT_NEAR(20.0f, b.ramp_cmd_deg(), AP_PNUGIMBAL_HOMING_LEAD_DEG + 1e-3)
+        << "the command must re-seat on the measurement, not drag back against the payload";
+}
+
+TEST_F(PNUGimbalStage5, S5_12_TheLeashWorksInBothDirections)
+{
+    b.set_feedback_at(0, 0.0f, 1, AP_HAL::millis());
+    b.set_fb_torque(0, 0.0f, 1);
+    b.ramp_reset(0);
+
+    for (uint32_t i = 2; i <= 200; i++) {
+        b.set_feedback_at(0, 0.0f, 1, AP_HAL::millis());
+        b.set_fb_torque(0, 0.3f, i);
+        b.ramp(0, false);
+        EXPECT_GE(b.ramp_cmd_deg(), -AP_PNUGIMBAL_HOMING_LEAD_DEG - 1e-3);
+    }
+    EXPECT_NEAR(-AP_PNUGIMBAL_HOMING_LEAD_DEG, b.ramp_cmd_deg(), 1e-3);
+}
+
+TEST_F(PNUGimbalStage5, S5_13_TheRampCarriesTheApproachSpeedAsItsLimit)
+{
+    b.set_feedback_at(0, 0.0f, 1, AP_HAL::millis());
+    b.set_fb_torque(0, 0.0f, 2);
+    b.ramp_reset(0);
+    b.ramp(0, true);
+
+    EXPECT_NEAR(2.0f, b.cmd_vel_degs(0), 1e-3)
+        << "Pos-Vel reads the velocity field as the speed limit; HVEL is what belongs there";
+}
+
+TEST_F(PNUGimbalStage5, S5_19_TheSpeedLimitFollowsHVELAndIsNotAConstant)
+{
+    // A29.12.  The ramp must put the CONFIGURED approach speed in the velocity field, not a
+    // fixed number: send_motion() now forwards a positive field as the Pos-Vel speed limit,
+    // so a constant here would silently pin every homing run to one speed - which is exactly
+    // the defect this test exists to catch.
+    for (const float hvel_degs : {1.0f, 2.0f, 7.5f}) {
+        b.set_homing_vel(hvel_degs);
+        b.set_feedback_at(0, 0.0f, 1, AP_HAL::millis());
+        b.set_fb_torque(0, 0.0f, 2);
+        b.ramp_reset(0);
+        b.ramp(0, true);
+
+        EXPECT_NEAR(hvel_degs, b.cmd_vel_degs(0), 1e-3)
+            << "the speed limit on the wire must be HVEL, here " << hvel_degs << " deg/s";
+    }
+}
+
+
+// ---------------------------------------------------------------------------------------
+// GIMBAL-005a stage 5, A29.14: DIRECTION ACROSS ALL EIGHT COMBINATIONS.
+//
+// DRLL/DPIT/DYAW are 0:Normal and 1:Reversed, and AP_PNU_CAN::get_axis_direction() turns
+// that into the +-1 this layer multiplies by.  The reversed case is the one nobody can
+// check by eye, and the mount is still undergoing mechanical change - so every axis is
+// exercised in both senses, together, with an ASYMMETRIC non-zero midpoint offset per axis
+// so that a transform which only happens to work at offset 0 cannot pass.
+// ---------------------------------------------------------------------------------------
+
+class PNUGimbalDirection : public ::testing::Test
+{
+protected:
+    TestBackend &b = gimbal();
+
+    static float offset_deg_for(uint8_t axis)
+    {
+        // deliberately different per axis, none zero, not symmetric about zero
+        const float v[AP_PNUGIMBAL_NUM_AXES] = {7.5f, -4.25f, 11.0f};
+        return v[axis];
+    }
+    static constexpr float MECH_DEG = 30.0f;
+
+    void setup_combo(uint8_t combo)
+    {
+        for (uint8_t axis = 0; axis < AP_PNUGIMBAL_NUM_AXES; axis++) {
+            b.configure(axis, MECH_DEG, (combo & (1U << axis)) ? -1.0f : 1.0f);
+            b.inject_offset(axis, offset_deg_for(axis));
+            b.set_trim_rad(axis, 0.0f);
+        }
+    }
+};
+
+TEST_F(PNUGimbalDirection, D1_RoundTripIsIdentityInAllEightCombinations)
+{
+    for (uint8_t combo = 0; combo < 8; combo++) {
+        setup_combo(combo);
+        for (uint8_t axis = 0; axis < AP_PNUGIMBAL_NUM_AXES; axis++) {
+            const float dir = (combo & (1U << axis)) ? -1.0f : 1.0f;
+            const float off = radians(offset_deg_for(axis));
+
+            for (const float mount_deg : {-29.0f, -12.5f, 0.0f, 3.75f, 28.0f}) {
+                const float motor = TestBackend::m2motor(
+                    radians(mount_deg), dir, off, radians(MECH_DEG));
+                const float back = TestBackend::m2mount(motor, dir, off);
+                EXPECT_NEAR(mount_deg, degrees(back), 1e-3)
+                    << "combo " << int(combo) << " axis " << int(axis)
+                    << ": the two frames must be exact inverses";
+            }
+        }
+    }
+}
+
+TEST_F(PNUGimbalDirection, D2_ReversedInvertsAboutTheMidpointNotAboutZero)
+{
+    const float off = radians(offset_deg_for(0));
+    const float fwd = TestBackend::m2motor(radians(10.0f), 1.0f, off,
+                                                           radians(MECH_DEG));
+    const float rev = TestBackend::m2motor(radians(10.0f), -1.0f, off,
+                                                           radians(MECH_DEG));
+    EXPECT_NEAR(10.0f, degrees(fwd - off), 1e-3);
+    EXPECT_NEAR(-10.0f, degrees(rev - off), 1e-3);
+    EXPECT_NEAR(degrees(off), degrees((fwd + rev) * 0.5f), 1e-3)
+        << "the two senses straddle the MIDPOINT; straddling zero would mean the offset "
+           "was lost";
+}
+
+TEST_F(PNUGimbalDirection, D3_TheMotorIntervalTravelsWithTheOffsetInBothSenses)
+{
+    for (const float dir : {1.0f, -1.0f}) {
+        for (uint8_t axis = 0; axis < AP_PNUGIMBAL_NUM_AXES; axis++) {
+            const float off = radians(offset_deg_for(axis));
+            const float hi = TestBackend::m2motor(radians(500.0f), dir, off,
+                                                                  radians(MECH_DEG));
+            const float lo = TestBackend::m2motor(radians(-500.0f), dir, off,
+                                                                  radians(MECH_DEG));
+            EXPECT_NEAR(offset_deg_for(axis) + dir * MECH_DEG, degrees(hi), 1e-3);
+            EXPECT_NEAR(offset_deg_for(axis) - dir * MECH_DEG, degrees(lo), 1e-3);
+            EXPECT_NEAR(offset_deg_for(axis), degrees((hi + lo) * 0.5f), 1e-3)
+                << "the permitted motor interval is centred on the midpoint either way";
+        }
+    }
+}
+
+TEST_F(PNUGimbalDirection, D4_RateAndTorqueCarryTheSignButNeverTheOffset)
+{
+    for (uint8_t combo = 0; combo < 8; combo++) {
+        setup_combo(combo);
+        for (uint8_t axis = 0; axis < AP_PNUGIMBAL_NUM_AXES; axis++) {
+            const float dir = (combo & (1U << axis)) ? -1.0f : 1.0f;
+
+            b.set_feedback(axis, 0.0f, 1);
+            b.set_fb_vel(axis, radians(4.0f));
+            b.set_fb_torque(axis, 0.25f, axis + 1);
+
+            AP_PNUGimbal_Feedback fb{};
+            ASSERT_TRUE(b.get_feedback(axis, fb));
+
+            EXPECT_NEAR(4.0f * dir, degrees(fb.velocity_rads), 1e-3)
+                << "combo " << int(combo) << ": a rate is translation invariant";
+            EXPECT_NEAR(0.25f * dir, fb.torque_nm, 1e-4)
+                << "combo " << int(combo) << ": so is a torque";
+        }
+    }
+}
+
+TEST_F(PNUGimbalDirection, D5_FeedbackPositionBacksOutTheMidpointInBothSenses)
+{
+    for (uint8_t combo = 0; combo < 8; combo++) {
+        setup_combo(combo);
+        for (uint8_t axis = 0; axis < AP_PNUGIMBAL_NUM_AXES; axis++) {
+            const float dir = (combo & (1U << axis)) ? -1.0f : 1.0f;
+            const float off = offset_deg_for(axis);
+
+            // an encoder sitting exactly on the measured midpoint is 0 deg of MOUNT angle,
+            // whichever way the axis is wired
+            b.set_feedback(axis, off, 1);
+            AP_PNUGimbal_Feedback fb{};
+            ASSERT_TRUE(b.get_feedback(axis, fb));
+            EXPECT_NEAR(0.0f, degrees(fb.position_rad), 1e-3)
+                << "combo " << int(combo) << ": the midpoint IS mount zero";
+
+            // and 6 deg of motor travel off the midpoint is +-6 deg of mount angle
+            b.set_feedback(axis, off + 6.0f, 1);
+            ASSERT_TRUE(b.get_feedback(axis, fb));
+            EXPECT_NEAR(6.0f * dir, degrees(fb.position_rad), 1e-3);
+        }
+    }
+}
+
+TEST_F(PNUGimbalDirection, D6_TrimIsAMountAngleAppliedOnceInBothSenses)
+{
+    // +2 deg of trim must move the PAYLOAD the same way however the motor is wired, which
+    // means the motor target moves the opposite way on a reversed axis.
+    for (const float dir : {1.0f, -1.0f}) {
+        b.configure(AP_PNUGIMBAL_AXIS_ROLL, MECH_DEG, dir);
+        b.inject_offset(AP_PNUGIMBAL_AXIS_ROLL, offset_deg_for(0));
+        b.set_trim_rad(AP_PNUGIMBAL_AXIS_ROLL, 2.0f);   // the setter takes DEGREES
+
+        AP_PNUGimbal_Target t{};
+        t.position_rad = radians(5.0f);
+        b.set_target(AP_PNUGIMBAL_AXIS_ROLL, t);
+
+        EXPECT_NEAR(offset_deg_for(0) + dir * 7.0f,
+                    b.motor_target_deg(AP_PNUGIMBAL_AXIS_ROLL), 1e-3)
+            << "5 + 2 deg of mount angle, rotated and translated - applied exactly once";
+    }
+}
+
+TEST_F(PNUGimbalDirection, D7_TrimCannotPushTheTargetPastTheMechanicalLimit)
+{
+    for (const float dir : {1.0f, -1.0f}) {
+        b.configure(AP_PNUGIMBAL_AXIS_ROLL, MECH_DEG, dir);
+        b.inject_offset(AP_PNUGIMBAL_AXIS_ROLL, offset_deg_for(0));
+        b.set_trim_rad(AP_PNUGIMBAL_AXIS_ROLL, 25.0f);  // the setter takes DEGREES
+
+        AP_PNUGimbal_Target t{};
+        t.position_rad = radians(20.0f);   // 45 deg of demand against a 30 deg limit
+        b.set_target(AP_PNUGIMBAL_AXIS_ROLL, t);
+
+        EXPECT_NEAR(offset_deg_for(0) + dir * MECH_DEG,
+                    b.motor_target_deg(AP_PNUGIMBAL_AXIS_ROLL), 1e-3)
+            << "the clamp is DOWNSTREAM of trim, so no trim value can command past a stop";
+    }
+}
+
+TEST_F(PNUGimbalDirection, D8_TheMidpointIsEncoderFrameAndTheSearchIgnoresDirection)
+{
+    // Homing measures PHYSICAL stops through the encoder, so the midpoint of the two
+    // measured endpoints is the same MOTOR angle whichever way the axis is wired.
+    // Direction enters only afterwards, mapping mount targets onto that midpoint.
+    for (const float dir : {1.0f, -1.0f}) {
+        b.configure(AP_PNUGIMBAL_AXIS_ROLL, MECH_DEG, dir);
+        b.force_state(AP_PNUGimbal_Backend::State::HOMING);
+        b.set_feedback(AP_PNUGIMBAL_AXIS_ROLL, 1.0f, 1);
+        b.set_fb_torque(AP_PNUGIMBAL_AXIS_ROLL, 0.0f, 9, 0);
+
+        const char *reason = nullptr;
+        ASSERT_TRUE(b.try_latch(AP_PNUGIMBAL_AXIS_ROLL, 1.0f, reason)) << reason;
+        EXPECT_NEAR(1.0f, b.offset_deg(AP_PNUGIMBAL_AXIS_ROLL), 1e-3)
+            << "the latched midpoint is an encoder-frame quantity; dir must not touch it";
+        EXPECT_TRUE(b.offset_valid(AP_PNUGIMBAL_AXIS_ROLL));
+    }
+}
+
+TEST_F(PNUGimbalDirection, D9_TheMidpointLatchRefusesOutsideHomingInEitherSense)
+{
+    // the guards are not direction-dependent either, and a midpoint latched from the wrong
+    // state or a stale frame is a midpoint measured from nothing
+    for (const float dir : {1.0f, -1.0f}) {
+        b.configure(AP_PNUGIMBAL_AXIS_ROLL, MECH_DEG, dir);
+        b.force_state(AP_PNUGimbal_Backend::State::RUN);
+        b.set_feedback(AP_PNUGIMBAL_AXIS_ROLL, 1.0f, 1);
+        b.set_fb_torque(AP_PNUGIMBAL_AXIS_ROLL, 0.0f, 9, 0);
+
+        const char *reason = nullptr;
+        EXPECT_FALSE(b.try_latch(AP_PNUGIMBAL_AXIS_ROLL, 1.0f, reason))
+            << "a midpoint must only be latched by the search that measured it";
+        EXPECT_FALSE(b.offset_valid(AP_PNUGIMBAL_AXIS_ROLL))
+            << "a refused latch must leave the offset untouched, not half-applied";
+
+        // and INVALID feedback is refused in HOMING too.  Invalid rather than stale on
+        // purpose: an age is measured against AP_HAL::millis(), which is only a few
+        // hundred ms into a test binary, so subtracting a large age UNDERFLOWS and the
+        // frame reads as fresh - the same trap the stage 5 torque tests hit.
+        b.force_state(AP_PNUGimbal_Backend::State::HOMING);
+        b.set_fb_torque(AP_PNUGIMBAL_AXIS_ROLL, 0.0f, 10, 0, /*valid=*/false);
+        EXPECT_FALSE(b.try_latch(AP_PNUGIMBAL_AXIS_ROLL, 1.0f, reason))
+            << "a midpoint cannot be measured from a frame that never arrived";
+    }
+}
+
+// ---- trim ------------------------------------------------------------------------------
+
+TEST_F(PNUGimbalStage5, S5_14_TrimOffsetsTheTargetExactlyOnce)
+{
+    b.set_trim_rad(AP_PNUGIMBAL_AXIS_ROLL, 2.5f);
+
+    AP_PNUGimbal_Target t;
+    t.position_rad = radians(10.0f);
+    b.set_target(AP_PNUGIMBAL_AXIS_ROLL, t);
+
+    EXPECT_NEAR(12.5f, b.motor_target_deg(AP_PNUGIMBAL_AXIS_ROLL), 1e-3)
+        << "once, not twice and not never";
+}
+
+TEST_F(PNUGimbalStage5, S5_15_TrimCannotCommandPastTheMechanicalStop)
+{
+    b.set_trim_rad(AP_PNUGIMBAL_AXIS_ROLL, 25.0f);
+
+    AP_PNUGimbal_Target t;
+    t.position_rad = radians(28.0f);            // 28 + 25 is well outside +-30
+    b.set_target(AP_PNUGIMBAL_AXIS_ROLL, t);
+
+    EXPECT_NEAR(30.0f, b.motor_target_deg(AP_PNUGIMBAL_AXIS_ROLL), 1e-3)
+        << "the mechanical clamp is downstream of the trim, and that is the point";
+}
+
+TEST_F(PNUGimbalStage5, S5_16_TrimDoesNotTouchTheMidpointOffset)
+{
+    b.inject_offset(AP_PNUGIMBAL_AXIS_ROLL, 4.0f);
+    const float before = b.offset_deg(AP_PNUGIMBAL_AXIS_ROLL);
+
+    b.set_trim_rad(AP_PNUGIMBAL_AXIS_ROLL, 3.0f);
+    AP_PNUGimbal_Target t;
+    t.position_rad = radians(5.0f);
+    b.set_target(AP_PNUGIMBAL_AXIS_ROLL, t);
+
+    EXPECT_NEAR(before, b.offset_deg(AP_PNUGIMBAL_AXIS_ROLL), 1e-6)
+        << "a pointing trim is not a mechanical midpoint and must never become one";
+    EXPECT_TRUE(b.offset_valid(AP_PNUGIMBAL_AXIS_ROLL));
+}
+
+TEST_F(PNUGimbalStage5, S5_17_TrimIsPerAxis)
+{
+    b.set_trim_rad(AP_PNUGIMBAL_AXIS_ROLL, 1.0f);
+    b.set_trim_rad(AP_PNUGIMBAL_AXIS_PITCH, -2.0f);
+    b.set_trim_rad(AP_PNUGIMBAL_AXIS_YAW, 3.0f);
+
+    AP_PNUGimbal_Target t;
+    t.position_rad = 0.0f;
+    for (uint8_t axis = 0; axis < AP_PNUGIMBAL_NUM_AXES; axis++) {
+        b.set_target(axis, t);
+    }
+    EXPECT_NEAR(1.0f, b.motor_target_deg(AP_PNUGIMBAL_AXIS_ROLL), 1e-3);
+    EXPECT_NEAR(-2.0f, b.motor_target_deg(AP_PNUGIMBAL_AXIS_PITCH), 1e-3);
+    EXPECT_NEAR(3.0f, b.motor_target_deg(AP_PNUGIMBAL_AXIS_YAW), 1e-3);
+}
+
+TEST_F(PNUGimbalStage5, S5_18_MITHomingStillUsesTheAngleOnlyTestAlone)
+{
+    b.set_posvel_homing(false);
+    EXPECT_FALSE(b.posvel_homing()) << "MIT must keep Appendix 1 item 4 unchanged";
+    b.set_posvel_homing(true);
+    EXPECT_TRUE(b.posvel_homing());
 }

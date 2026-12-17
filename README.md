@@ -625,10 +625,33 @@ live. Twenty-eight of them are gimbal parameters.
 
 **Homing, ICD Appendix 1.** All provisional and unmeasured - `GIMBAL-002`.
 
+**Two searches, selected by `PNU_MODE`, and they bound stall torque differently.** In **MIT**
+the seek carries `kp = 0`, so at a stop the measured velocity is zero and the impedance torque
+settles at `HKD` x `HVEL` - an analytic bound, independent of how long the axis stays jammed.
+**Pos-Vel has no such term**: the drive runs its own cascaded loop and the host cannot cap it
+from the frame. What bounds it there is the **leashed ramp** - the commanded angle may never
+lead the last valid feedback by more than 1.0 deg, and it advances only when a NEW feedback
+frame arrives, so a blocked axis pins one lead ahead and the position error, and with it the
+torque, settles there. Advancing on evidence rather than on a timer is deliberate: a
+time-based ramp would keep walking away from an axis nobody can see during a feedback outage.
+
+**The endpoint test is one condition in MIT and two in Pos-Vel.** MIT uses the angle-only
+stall test alone. Pos-Vel additionally requires `HTRQ` to be confirmed over five consecutive
+distinct feedback frames AND the axis to be stationary - both, because a ramp dragging a
+payload up against gravity loads up without having touched anything. On confirmation the
+contact-producing command stops immediately and the leash is re-seated on the measured angle;
+it does not keep pressing for the remaining `HSTL` dwell.
+
+**The midpoint is an encoder-frame quantity.** The search measures physical stops through the
+encoder, so `DRLL`/`DPIT`/`DYAW` take no part in it; direction enters only afterwards, mapping
+mount targets onto the measured midpoint. See the coordinate transform below.
+
 | Parameter | Default | What it does |
 |---|---|---|
 | `HOME` | **0, disabled** | Run the endpoint search at every boot to find the mechanical centre. The drives use a relative encoder whose zero is assumed not to persist |
-| `HVEL` | 10 deg/s | Approach speed toward a mechanical stop |
+| `HVEL` | 10 deg/s | Approach speed toward a mechanical stop. In Pos-Vel this is transmitted as the frame's **speed limit**; before `A29.10` it was not, and the approach ran at `PVEL` |
+| `HTRQ` | 0.2 N.m | Pos-Vel endpoint **detection** threshold, confirmed over five distinct frames. **NOT a torque limit** - nothing here bounds what the drive applies, only how long the FC keeps asking. `GIMBAL-006` |
+| `RTRQ` | 0.6 N.m | Abnormal-load threshold outside an endpoint seek. A confirmed exceedance faults and disables **every** axis, which releases a gravity-loaded one. `0` disables the check |
 | `HKD` | 0.5 | Damping throughout homing. **Stall torque is `HKD` multiplied by `HVEL` in rad/s** - the only thing bounding how hard the payload pushes into a hard stop |
 | `HKP` | 5.0 | Stiffness holding an axis in position during homing. Deliberately low |
 | `HSTL` | 1000 ms | How long an axis must move less than `HDLT`, while motion is still commanded, before it counts as having reached its stop |
@@ -636,11 +659,41 @@ live. Twenty-eight of them are gimbal parameters.
 | `HTOL` | 3.0 deg | How far measured stop-to-stop travel may differ from twice the mechanical limit before homing fails |
 | `HRTOL` | 0.5 deg | How closely two approaches to the same stop must agree. Answers "was that a real endpoint", where `HTOL` answers "is the axis obstructed" |
 
+**The coordinate transform, mount frame to motor frame.** Two functions, exact inverses,
+applied in exactly two places - `set_target()` on the way in, `get_feedback()` on the way out:
+
+```text
+motor = offset + dir * clamp(mount + trim, +-mech)      mount_to_motor()
+mount = dir * (motor - offset)                          motor_to_mount()
+
+  dir     +1 normal, -1 reversed            DRLL / DPIT / DYAW
+  offset  the homed mechanical midpoint     measured, encoder frame, 0 until homing latches it
+  mech    the hard-stop limit               MRLL / MPIT / MYAW
+  trim    operator pointing trim            TRRL / TRPT / TRYW, re-read at 2 Hz
+```
+
+Four things follow, and each is a test:
+
+- **The clamp happens in the MOUNT frame**, so the permitted motor interval is
+  `[offset - mech, offset + mech]` and travels with the midpoint. Clamping to `+-mech` in the
+  motor frame instead - which this driver did until stage 4 - is correct only while the
+  encoder zero *is* the midpoint.
+- **Trim is applied exactly once, upstream of the clamp**, so no trim value can command past
+  a stop, and the slew limiter still shapes the result because it acts on `commanded`, not
+  on `target`.
+- **The offset is a position translation and reaches nothing else.** A rate and a torque are
+  translation invariant, so only `dir` applies to them; writing the offset into either would
+  be a units error, not merely a frame error.
+- **`dir` is +-1, which maps a symmetric interval onto itself**, so the mechanical bound holds
+  identically in both senses. All eight direction combinations are exercised with asymmetric
+  non-zero midpoint offsets - `A29.14`.
+
 **Direction and service**
 
 | Parameter | Default | What it does |
 |---|---|---|
-| `DRLL` `DPIT` `DYAW` | 0 | Per-axis rotation direction: 0 if a positive commanded angle increases the reported encoder position, 1 if it decreases it |
+| `DRLL` `DPIT` `DYAW` | 0 | Per-axis rotation direction, `0:Normal` and `1:Reversed`: 0 if a positive commanded angle increases the reported encoder position, 1 if it decreases it. Applied in exactly two places - `set_target()` on the way in and `get_feedback()` on the way out |
+| `TRRL` `TRPT` `TRYW` | 0 deg | Operator pointing trim per axis, added to whatever is being pointed at in **every** mode. Re-read at **2 Hz**, so a change acts without a reboot. A value outside the mechanical limit is ignored, not clamped. **The stock `MNT1_NEUTRAL_X/Y/Z` do not reach this backend at all** - neutral here is the homed midpoint |
 | `MAINT` | 0 | `1` takes the FC completely off the CAN bus for the gimbal so a PC can reach a motor's UART for the vendor utility. Motors disabled, nothing transmitted. **Live, no reboot** |
 
 #### Mount - `MNTn_*`, 20 parameters per instance
@@ -658,6 +711,7 @@ Only instance 1 is used on this aircraft.
 | `MNT1_PITCH_MIN` `_MAX` | -90, **+20** deg | The default suits neither payload - see the pitch-limit row above |
 | `MNT1_YAW_MIN` `_MAX` | -180, +180 deg | **Set explicitly for Gremsy** - `GCS-003` |
 | `MNT1_RETRACT_X/Y/Z` | 0 | Roll, pitch and yaw in the retracted position |
+| `MNT1_NEUTRAL_X/Y/Z` | 0 | **No effect on PNUGimbal.** Stock AP_Mount treats these as the NEUTRAL-mode angle target; this backend substitutes its own homed midpoint instead, in NEUTRAL mode and on the RC-failsafe path. Use `CAN_D1_PNU_TRRL/TRPT/TRYW` for trim. Other backends are unchanged |
 | `MNT1_NEUTRAL_X/Y/Z` | 0 | Roll, pitch and yaw in the neutral position - `TILT`, `BANK`, `PAN` in that order, see the axis convention below |
 | `MNT1_LEAD_RLL` `_LEAD_PTCH` | 0.0 s | Stabilisation lead time |
 | `MNT1_SYSID_DFLT` | 0 | Target sysID for SysID Target mode |

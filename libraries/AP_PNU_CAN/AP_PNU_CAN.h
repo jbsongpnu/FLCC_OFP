@@ -215,6 +215,17 @@ public:
     // mechanical range protection - see the parameter description.
     float    get_gimbal_move_env_deg(void) const { return _gimbal_move_env_deg.get(); }
 
+    // GIMBAL-005a stage 5.  Torque supervision thresholds, in Nm.  DETECTION, NOT LIMITS -
+    // see the parameter documentation and GIMBAL-006.
+    float    get_homing_torque_nm(void) const { return _homing_torque_nm.get(); }
+    float    get_run_torque_nm(void) const { return _run_torque_nm.get(); }
+
+    // GIMBAL-005a stage 5.  Operator pointing trim, in degrees, per axis.  Read live so a
+    // change takes effect without a reboot; the backend re-reads at about 2 Hz.
+    float    get_trim_deg(uint8_t axis) const {
+        return (axis < AP_PNUGIMBAL_NUM_AXES) ? _trim_deg[axis].get() : 0.0f;
+    }
+
     // ---- CAN interface health, for backends that must stop when the bus is not working -
     // How many times send_frame() has been refused by the interface, bus-wide.  Pairs with
     // get_last_tx_error(): that says WHY the most recent one failed, this says how many.
@@ -330,6 +341,9 @@ private:
     AP_Int8  _gimbal_zero_diag;
     AP_Int8  _gimbal_move;
     AP_Float _gimbal_move_env_deg;
+    AP_Float _homing_torque_nm;
+    AP_Float _run_torque_nm;
+    AP_Float _trim_deg[AP_PNUGIMBAL_NUM_AXES];
 };
 
 namespace AP {

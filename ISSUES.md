@@ -5270,6 +5270,264 @@ aircraft.
 
 ---
 
+### A29 - GIMBAL-005a stage 5: Pos-Vel homing, torque supervision and trim, 2026-12-17
+
+**What landed.** The five things stage 5 needed, built on the existing machinery rather than
+beside it. Implementation and SITL only - **no hardware has run any of this.**
+
+**A29.1 Pos-Vel homing.** `homing_supported()` accepted MIT alone, because MIT is the only mode
+in which the host bounds the push into a stop: the seek carries `kp = 0`, so at stall the torque
+settles at `HKD * HVEL` and stays there however long the axis is jammed. Pos-Vel has no such
+bound - the cascaded loop is the drive's and the CAN frame cannot cap its output - so it needed
+a different one before it could be allowed to home at all.
+
+**THE LEASH IS THAT BOUND, and it is the substantive part of this change.** The commanded angle
+may never lead the last valid feedback by more than `AP_PNUGIMBAL_HOMING_LEAD_DEG`, and it
+advances only when a NEW frame says the axis moved. Blocked, the command stops one lead ahead,
+the position error settles there, and the torque settles with it. Advancing on evidence rather
+than on time is deliberate: a time-based ramp would walk away from an axis nobody could see
+during a feedback outage.
+
+**Why one degree.** Two hardware numbers from different axes, so an ORDER-OF-MAGNITUDE ESTIMATE
+and not a measurement: C2-B roll at `SLEW 2` peaked at **0.2014 deg** of tracking error, and
+reported pitch torque across 18 movement tests peaked near **0.042 Nm**. That puts the drive near
+**0.2 Nm per degree** of position error, so a one-degree leash settles blocked torque in the
+region of the 0.2 Nm `HTRQ` default - leash and detector arrive at the same place. It is also ten
+times `HDLT`, so a leashed command still produces motion the stall detector can resolve.
+**CONFIRM ON THE BENCH BEFORE ANY POWERED STOP.**
+
+**The phase machine is untouched** - same six sweep phases, same backoff, same independent
+reconfirm, same `HTOL` travel validation, same midpoint latch. Only the command and the endpoint
+test changed.
+
+**A29.2 The endpoint test is two tests in Pos-Vel and one in MIT.** Angle-only stall detection is
+Appendix 1 item 4 and still always runs; in MIT it remains the whole test, unchanged. In Pos-Vel
+it is joined by `HTRQ` confirmed on five distinct samples **AND** the axis not moving. The
+conjunction matters: torque alone is not an endpoint, because a leashed ramp dragging a payload
+up against gravity loads up without having hit anything. Requiring both separates "this is hard
+work" from "this has stopped going anywhere".
+
+**Appendix 1 item 4 is not overruled.** It says the overcurrent, undervoltage and overload STATUS
+CODES are emergency stop conditions rather than endpoint criteria, and that is honoured exactly
+as before - any fault status still aborts. A reported torque MAGNITUDE under a bounded command is
+a different measurement from a drive-raised fault flag.
+
+**A29.3 Five distinct samples, not a timer.** `TORQUE_CONFIRM_SAMPLES = 5`, a fixed constant per
+PNU. The counter advances only when `frame_cnt` moves, so re-reading one frame on a later tick is
+not a second piece of evidence - the same rule `homing_stalled()` already runs on. Evidence must
+be CONSECUTIVE: anything under threshold, stale, invalid or non-finite returns the count to zero.
+At ~100 Hz five samples is about 50 ms; against the 0.183 Nm/s rise rate from the one recorded
+blocked-axis event that is under 0.01 Nm of overshoot. **The 1000 ms `HSTL` dwell is deliberately
+NOT used for this** - a second of continued contact at that rate would add 0.183 Nm.
+
+**A29.4 Contact release is verified, not assumed.** On detection the command re-seats on the
+measurement on that tick, dropping the position error and the drive's reason to push. Backoff
+then checks it: still over `HTRQ` after `AP_PNUGIMBAL_RELEASE_MS`, and the sequence aborts rather
+than driving the next approach into a payload already pressing on something.
+
+**A29.5 `RTRQ` supervision.** Confirmed abnormal torque on any axis faults the mount. It applies
+in every state except an endpoint seek, where contact is the point - so the two axes being held
+out of the way during someone else's sweep are supervised throughout, which is the collision the
+mechanical limits exist to prevent. `RTRQ = 0` disables it.
+
+**WHAT IT IS NOT.** Detection, not limitation. Nothing here bounds what the drive applies, and
+the FAULT it raises **disables every motor** - on a gravity-loaded roll or pitch axis that
+RELEASES the payload rather than holding it. That is existing fault behaviour and this change
+does not alter it, but it is why `RTRQ` defaults well above anything the bench has measured in
+normal movement. **GIMBAL-006 stays OPEN.**
+
+**A29.6 Trim.** `TRRL`/`TRPT`/`TRYW`, indices 41-43, added once in `set_target()` - in the mount
+frame, in front of the mechanical clamp and in front of the slew limiter, so a trim cannot
+command past a hard stop and a trim CHANGE arrives slew-limited rather than as a step. Re-read at
+2 Hz. **Homing never sees it**: the search writes `commanded` directly, so "no trim during the
+endpoint search" is structural rather than a flag.
+
+**A29.7 The stock neutral angles are blocked for this backend.** `MNT1_NEUTRAL_X/Y/Z` are an
+ANGLE TARGET in stock AP_Mount - where the mount goes in NEUTRAL mode, and on RC failsafe if
+`MNT1_OPTIONS` asks. PNU trim is an offset added to whatever is being pointed at, in every mode.
+One parameter cannot honestly be both: it would be absolute in one mode, relative in every other,
+and double-counted in NEUTRAL. So neutral for this mount is its own homed midpoint, and the stock
+parameters are left alone - still readable, still meaning what they mean for every other backend,
+simply not consulted here. Substituted in `update()` rather than `send_target_angles()`, because
+the RC-failsafe path has relabelled its neutral angles as an ordinary ANGLE target by then.
+
+**A29.8 The C2-B tracking checks needed no exclusion.** `c2b_supervise()` runs only in
+`C2B_READY`/`C2B_MOVING`, states reachable only with `GRUN = 1` and `GMOV = 1`. The stage 5 path
+runs at `GRUN = 0` and never enters them. Nothing was removed or weakened.
+
+**A29.9 What was verified, and what was not.**
+
+| | |
+|---|---|
+| Unit tests | **171 pass**, 153 existing + 18 new. The new ones cover the five-sample logic (four do not confirm, the fifth does, duplicates do not count, stale and invalid reset, disabled holds nothing, axes independent, sign-blind), the leash (bounded both directions, advances on frames not ticks, follows a moving axis, re-seats on overrun, carries HVEL) and trim (once, clamped, per-axis, midpoint untouched) |
+| Python | **146 pass**, unchanged |
+| SITL Pos-Vel homing | **PASS**, `HVEL` 10, `HTRQ` 0.2, fake stall torque 0.35 Nm, feedback 100 Hz. Three axes, both endpoints each, **every one found by the TORQUE branch** at 0.349 Nm, every one reconfirmed by the second approach, travel 62.0/62.0/42.0 deg against nominal 60/60/40 within `HTOL`, midpoint -0.0 on all three, `HOMING -> ALIGN -> RUN` in **35.0 s**, **no fault** |
+| SITL MIT homing | **PASS, UNCHANGED.** Stock parameters: travel 60.6/60.6/40.5, mids -0.1, homed in 39.9 s - **identical to the 2026-12-06 stage 0 reference**, which is what says this change did not disturb the MIT path |
+
+**NOT VERIFIED.** No hardware has run Pos-Vel homing, `RTRQ`, trim or the neutral block. The
+leash constant is an order-of-magnitude estimate, not a measurement. The SITL plant reports a
+knob value at a stop with no time constant and has no position loop, velocity PI or integrator -
+a run against it is evidence about the FC's logic only, **never about drive behaviour**.
+
+**A29.10 `HVEL` NEVER REACHED THE WIRE IN POS-VEL, AND THIS ENTRY PREVIOUSLY BLAMED THE WRONG
+THING.** The first `HVEL = 2` attempts faulted on `backoff did not move`, and this entry recorded
+the cause as the pre-existing angle-only stall detector mistaking slow motion for a stop. **That
+explanation was wrong and is withdrawn.** `homing_stalled()` compares against `_stall_ref_angle_rad`,
+a reference that only advances once displacement exceeds `HDLT`, so it measures ACCUMULATED travel
+since the last reset, not per-sample increments: at 2 deg/s it accumulates 0.1 deg in 50 ms, far
+inside the 1000 ms `HSTL` dwell. It does not false-stall, and `HDLT`/`HSTL` need no retuning.
+
+**The real defect was in the send path.** `send_motion()` encoded every Pos-Vel frame as
+`encode_pos_vel(target.position_rad, _posvel_speed_rads, data)` - the speed limit came from
+`CAN_Dn_PNU_PVEL` unconditionally, so the homing approach speed `HVEL` was never transmitted.
+Homing therefore ran at whatever the leash produced against the drive's position loop, capped by
+`PVEL` (default **60 deg/s**): measured at ~8.9 deg/s, identically at `HVEL = 2` and `HVEL = 10`.
+**The approach-speed parameter had no effect on the approach speed.** On hardware that would have
+driven the payload at the normal-operation speed into its own mechanical stops.
+
+**The fix** makes a POSITIVE velocity field the frame's speed limit and keeps zero meaning `PVEL`.
+Homing is the only producer of a positive field; `AP_Mount_PNUGimbal` emits no rate and the slew
+limiter passes that zero through, so every mount target still takes `PVEL` exactly as before - the
+contract the existing "Pos-Vel takes its speed from PVEL; this field must stay zero" test guards.
+Locked in by S5_19, which sweeps `HVEL` and requires the field to follow it rather than a constant.
+
+**Measured, clean serialized run:** 1.92 / 1.91 / 1.91 deg/s on roll / pitch / yaw against
+`HVEL = 2.00` commanded; full three-axis homing in 176.8 s where the unlimited path took 35.0 s.
+
+**A note on how this was nearly missed.** The earlier contradictory measurements came from
+overlapping SITL runs sharing `/tmp/pnu_all3` and the same ports - the same stale/concurrent
+artefact hazard recorded for the bench builds. Serialize these runs and clear the directory
+between them; a timing number from a contaminated run is not evidence.
+
+**A29.13 MIT HOMING STILL FAILS AT `HVEL = 2`, AND THAT IS A PRE-EXISTING LEGACY-PATH LIMIT.**
+With the A29.10 fix in place, a clean serialized run shows the two modes diverging at the same
+2 deg/s: **Pos-Vel completes all three axes; MIT faults at 73.8 s on `backoff did not move`.**
+
+It is not a stage 5 regression. `homing_seek()` routes MIT to `homing_command_velocity(axis,
++/-HVEL)`, byte-for-byte the pre-existing command, and MIT at its own default `HVEL = 10` still
+homes in 39.9 s - identical to the 2026-12-06 stage 0 reference. The new torque watch cannot be
+the trigger either: it skips the homing axis throughout `homing_in_seek()`, which includes both
+backoff phases, and MIT's backoff impedance torque is ~0.017 Nm against an `RTRQ` of 0.6.
+
+**I did not root-cause it, and I did not bisect it against the baseline commit** - that would mean
+building the pre-stage-5 tree, and the directive preserves the MIT implementation rather than
+changing a path that is hardware-referenced. What is established is the boundary: MIT is sound at
+its default speed and unsound at 2 deg/s, by a mechanism that lives in the legacy path.
+
+**Why this does not block stage 5.** The approved production mode is Pos-Vel for both homing and
+RUN, MIT homing is retained only as legacy, and no MIT run is planned on hardware. Should MIT ever
+be wanted at low speed, this needs root-causing first.
+
+**A29.14 DIRECTION, ALL EIGHT COMBINATIONS.** `DRLL`/`DPIT`/`DYAW` are `0:Normal` and
+`1:Reversed` and the frontend turns that into the +-1 this layer multiplies by. Nine unit tests
+exercise every combination with an **asymmetric non-zero midpoint offset per axis**
+(+7.5 / -4.25 / +11.0 deg), so a transform that only works at offset 0 cannot pass: round-trip
+identity, reversal straddling the MIDPOINT rather than zero, the motor interval travelling with
+the offset, rate and torque taking the sign but never the translation, feedback backing the
+midpoint out, trim applied once upstream of the clamp, trim unable to command past a stop, and
+the midpoint latch refusing outside HOMING or on invalid feedback.
+
+**End to end with all three reversed:** travel 62.0 / 62.0 / 42.0 deg, mid -0.0 on every axis,
+HOMING -> ALIGN -> RUN at 176.9 s, zero faults - identical to the normal-direction run, which is
+the expected result and the point: **the endpoint search is encoder-frame and direction takes no
+part in it.** Direction enters afterwards, mapping mount targets onto the measured midpoint.
+
+**A29.15 TRIM ACTS, AND THE STOCK NEUTRAL ANGLES DO NOT - MEASURED.** From the fake gimbal's own
+console rather than over MAVLink, because `GIMBAL_DEVICE_ATTITUDE_STATUS` is not in a stream this
+scenario can rely on and the fake is ground truth for what the FC commanded:
+
+| step | roll held |
+|---|---|
+| baseline, homed | -0.11 deg |
+| `MNT1_NEUTRAL_X/Y/Z = 20 deg` | -0.07 deg |
+| NEUTRAL mode itself | -0.08 deg |
+| `CAN_D1_PNU_TRRL = 4.0` | **3.92 deg** |
+
+The stock neutral angles move nothing, **including in NEUTRAL mode**, where stock AP_Mount would
+point straight at them - neutral for this backend is its own homed midpoint. The PNU trim acts
+within ~3 s of the parameter write, with no reboot, and no fault or re-zero followed.
+`Tools/pnu/sitl_can/check_stage5_trim.py`.
+
+**The refresh is 2 Hz and reads once per cycle.** `refresh_trim()` runs every driver tick and
+reloads when `AP_PNUGIMBAL_TRIM_REFRESH_MS` (500 ms) has elapsed. A non-finite value, or one
+outside the axis's mechanical limit, is **ignored rather than clamped**: clamping would leave the
+mount pointing somewhere the operator never asked for while the parameter claimed otherwise.
+
+**A29.16 RTRQ SUPERVISION, FAULT-INJECTED END TO END.** The fake gimbal was frozen so its
+console owned the reported torque outright, and **-0.90 N.m** was driven onto roll alone while
+the mount was homed and holding in RUN. The FC said:
+
+```text
+PNUGimbal: roll torque 0.901 Nm over 0.600 in RUN
+PNUGimbal: RUN -> FAULT (abnormal torque)
+PNUGimbal: origin lost (motors disabled), homing required
+PNUGimbal: roll disabled (0x0) / pitch disabled (0x0) / yaw disabled (0x0)
+PreArm: Mount: not healthy
+```
+
+Which settles six things at once: the threshold selected was `RTRQ` and not `HTRQ` because the
+state was RUN rather than an endpoint seek; **a NEGATIVE torque tripped it, so the test is on
+magnitude**; the report names the axis, the measured value, the threshold and the state; the
+transition is a FAULT; **every** drive is disabled, not just the offending one; and the
+session-local reference is invalidated so nothing can re-enter without homing again. Nothing
+restarted in the following six seconds, and arming is refused.
+`Tools/pnu/sitl_can/check_stage5_rtrq.py`.
+
+**WHAT IT DOES NOT ESTABLISH, AND THIS IS THE WHOLE OF `GIMBAL-006`.** `RTRQ` bounds **how long
+the FC keeps asking**, not what the drive applies. Nothing here is a torque limit. The response
+itself carries a hazard worth stating plainly: disabling all three axes **releases a
+gravity-loaded one**, and on this mount roll and pitch are only counterweight-balanced. The
+fake reports a knob value at a stop - it has no position loop, no velocity PI and no integrator -
+so this run is evidence about FC logic and about nothing physical.
+
+**A29.17 THE SEARCH OWNS THE COMMANDS, AND HANDS THEM BACK.** A mount target of **+12 deg**
+was commanded by `DO_GIMBAL_MANAGER_PITCHYAW` - the path a GCS uses - repeatedly **while roll was
+mid-search**, and then the run was left alone:
+
+| | |
+|---|---|
+| roll travel, targeted mid-search | **62.0 deg, mid -0.0** |
+| pitch travel, searched after the target arrived | **62.0 deg, mid -0.0** |
+| pitch at RUN entry | **11.91 deg** |
+| a fresh target of -8 deg | 11.91 -> **-8.06 deg** |
+
+Both halves in one run. **During the search the target changed nothing** - a mount angle reaching
+the motors mid-sweep would corrupt the midpoint silently, and travel on both axes came out at the
+undisturbed 62.0 / -0.0. **At handback it took effect**: the standing +12 deg was applied the
+moment RUN began, and a later -8 deg followed within seconds. So the target was never lost, only
+withheld, which is what `advance_commanded()` running in RUN alone buys.
+
+The structural reason, rather than a timing accident: homing writes `_axis[].commanded` directly
+and `advance_commanded()` - the only path a mount target can reach - runs in RUN.
+`Tools/pnu/sitl_can/check_stage5_ownership.py`.
+
+**A29.18 STABILIZATION: VERIFIED BY SOURCE, NOT BY A MOVING VEHICLE.** `update_angle_outputs()`
+in `AP_Mount_PNUGimbal.cpp` is the stock `AP_Mount_Servo` algorithm unchanged - same
+`ahrs_angle_rad.rotate(-yaw_bf_rad)`, same `_angle_bf_output_rad.x -= ahrs_angle_rad.x` and `.y`,
+behind the same `roll_is_ef` / `pitch_is_ef` flags. The sign is a **subtraction**, so a vehicle
+rolling +10 deg drives the gimbal -10 deg in body frame and the sight stays put. No second
+controller was written; the earth-frame semantics are AP_Mount's own.
+
+**NOT exercised against a changing vehicle attitude.** The SITL copter sits level on the ground,
+and tilting it means flying it - which would test the simulator's flight dynamics, not this.
+**Direction is read from the source above and from its identity with the stock backend, and that
+is a weaker claim than a measurement.** It belongs on the hardware commissioning list, where the
+mount can be tilted bodily and the axes watched.
+
+**A29.12 The startup line, so a run says which values it used.** `start_homing()` now reports the
+control mode, approach speed and both torque thresholds. All four are read once at init, so a
+change takes effect at the NEXT boot and never mid-search; without the line the only way to tell
+`HVEL = 2` from `HVEL = 10` was to time the sweeps, which is how A29.10 stayed hidden. The message
+fires before the GCS link is up, so it reaches the DataFlash log rather than a connecting GCS.
+
+**A29.11 Reachability limit, stated rather than glossed.** `homing_endpoint_reached()`,
+`run_torque_watch()` and the phase machine all call `GCS_SEND_TEXT`, which cannot run in the test
+binary. They are exercised in SITL, not in gtest. The unit tests cover the pure halves -
+`torque_confirmed()` and `homing_ramp()` - and **a helper passing is not the integration
+passing**, the same boundary A23 drew for the C2-B supervision helpers.
+
+---
+
 ### A28 - the offset cosine and the moving-axis tracking bound, 2026-12-17
 
 **Trigger.** A Yaw gain-tuning trial at `SLEW 5` / `PVEL 10` faulted 0.44 s into the movement on

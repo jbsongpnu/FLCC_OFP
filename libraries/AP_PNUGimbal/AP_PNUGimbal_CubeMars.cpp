@@ -331,8 +331,23 @@ bool AP_PNUGimbal_CubeMars::axis_pending(uint8_t axis) const
 // believing it has an origin.  Stage 3 only reworded the reason; the refusal is unchanged.
 bool AP_PNUGimbal_CubeMars::homing_supported(const char *&reason) const
 {
-    if (_mode != Mode::MIT) {
-        reason = "MIT mode (PNU_MODE=0)";
+    // GIMBAL-005a stage 5.  BOTH MODES NOW HOME, and they do it by different means.
+    //
+    // MIT bounds the push into a stop from the CAN frame itself: kp = 0 makes the seek
+    // velocity-style, so at stall the torque settles at HKD * HVEL and stays there.  That
+    // is why Appendix 1 item 2 specifies it and why this used to be the only mode allowed.
+    //
+    // Pos-Vel cannot do that - its cascaded loop is the drive's and the host cannot cap its
+    // output - so it bounds the push a different way: the leashed ramp never commands more
+    // than AP_PNUGIMBAL_HOMING_LEAD_DEG beyond the measured angle, which pins the position
+    // error, and HTRQ then ends the approach on five distinct samples of confirmed torque.
+    // Neither of those is a drive-side torque LIMIT; GIMBAL-006 is still open and still
+    // says no verified continuous limit exists for this drive.
+    //
+    // VEL mode cannot home at all: it carries no position field, so there is nothing to
+    // leash and no way to hold a midpoint once found.
+    if ((_mode != Mode::MIT) && (_mode != Mode::POS_VEL)) {
+        reason = "MIT or Pos-Vel (PNU_MODE 0 or 1)";
         return false;
     }
     return true;
@@ -410,9 +425,23 @@ void AP_PNUGimbal_CubeMars::send_motion(uint8_t axis)
         //
         // protocol_init() has already refused to start if it is not positive, so there is
         // no zero to guard against here.
-        encode_pos_vel(target.position_rad, _posvel_speed_rads, data);
+        //
+        // GIMBAL-005a stage 5: A CALLER MAY CARRY ITS OWN LIMIT, and exactly one does.
+        // The Pos-Vel homing search approaches a mechanical stop at CAN_Dn_PNU_HVEL, which
+        // is deliberately far slower than the speed normal operation runs at - sending it
+        // at PVEL would drive the payload into its stops at up to 60 deg/s.  A POSITIVE
+        // velocity field means the caller has a limit in mind and this is it.
+        //
+        // ZERO STILL MEANS PVEL, so nothing else changes: AP_Mount_PNUGimbal produces no
+        // rate, the slew limiter passes that zero straight through, and every mount target
+        // takes PVEL exactly as it did before.
+    {
+        const float speed_rads = is_positive(target.velocity_rads) ? target.velocity_rads
+                                                                   : _posvel_speed_rads;
+        encode_pos_vel(target.position_rad, speed_rads, data);
         dlc = AP_PNUGIMBAL_CUBEMARS_POSVEL_DLC;
         break;
+    }
     case Mode::VEL:
         encode_vel(target.velocity_rads, data);
         dlc = AP_PNUGIMBAL_CUBEMARS_VEL_DLC;

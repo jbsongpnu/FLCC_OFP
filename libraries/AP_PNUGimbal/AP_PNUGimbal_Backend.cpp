@@ -87,6 +87,19 @@ bool AP_PNUGimbal_Backend::init(void)
     }
     _slew_rate_rads = radians(slew_degs);
 
+    // GIMBAL-005a stage 5.  Torque supervision, read once.  RTRQ 0 disables the RUN check
+    // deliberately - a mount whose torque reporting is not trusted should be able to run
+    // without it rather than fault at random - but HTRQ may not be zero when homing is on,
+    // because in Pos-Vel it is half of how an endpoint is recognised at all.
+    _homing_posvel_mode = (_frontend.get_gimbal_mode() == 1);   // CubeMars Mode::POS_VEL
+    _homing_torque_nm = _frontend.get_homing_torque_nm();
+    _run_torque_nm    = _frontend.get_run_torque_nm();
+    if (!isfinite(_homing_torque_nm) || is_negative(_homing_torque_nm) ||
+        !isfinite(_run_torque_nm) || is_negative(_run_torque_nm)) {
+        _frontend.set_init_error("PNU_HTRQ/RTRQ must be >= 0");
+        return false;
+    }
+
     _homing_enabled = _frontend.get_homing_enabled();
     if (_homing_enabled) {
         _homing_vel_rads         = radians(_frontend.get_homing_vel_degs());
@@ -103,6 +116,14 @@ bool AP_PNUGimbal_Backend::init(void)
             !is_positive(_homing_range_tol_rad) ||
             !is_positive(_homing_reconfirm_tol_rad)) {
             _frontend.set_init_error("PNU_H* homing values must all be > 0");
+            return false;
+        }
+
+        // In Pos-Vel the torque threshold is not optional: the leash bounds the push but
+        // HTRQ is what notices the stop, and with it at zero a Pos-Vel search would have
+        // only the HSTL dwell left - which is the slow contact PNU asked to stop making.
+        if (_homing_posvel_mode && !is_positive(_homing_torque_nm)) {
+            _frontend.set_init_error("PNU_HTRQ must be > 0 for Pos-Vel homing");
             return false;
         }
 
@@ -327,9 +348,105 @@ void AP_PNUGimbal_Backend::enter_init(void)
 // Lifecycle
 // ---------------------------------------------------------------------------
 
+// GIMBAL-005a stage 5.  OPERATOR POINTING TRIM, re-read at about 2 Hz per PNU.
+//
+// WHAT IT IS.  A pointing offset added once to the mount-frame target in set_target(),
+// where it sits in front of the mechanical clamp and the slew limiter and therefore gets
+// both for free: a trim cannot command past the hard stops, and a trim CHANGE arrives as a
+// slew-limited move rather than a step.
+//
+// WHAT IT IS NOT, and these are the four things PNU asked be kept apart.  It is not the
+// mechanical midpoint - that is _mid_offset_rad[], latched once by homing from a measured
+// pair of endpoints, and nothing here writes it.  It is not a re-zero - no SET_ZERO is
+// queued when a trim changes, and the drive's own origin is untouched.  It is not
+// stabilisation - AP_Mount has already subtracted the vehicle's lean by the time a target
+// arrives here.  And it is not the stock MNT1_NEUTRAL_X/Y/Z, which AP_Mount_PNUGimbal
+// blocks outright.
+void AP_PNUGimbal_Backend::refresh_trim(uint32_t now_ms)
+{
+    if ((_trim_read_ms != 0) && ((now_ms - _trim_read_ms) < AP_PNUGIMBAL_TRIM_REFRESH_MS)) {
+        return;
+    }
+    _trim_read_ms = now_ms;
+
+    for (uint8_t axis = 0; axis < AP_PNUGIMBAL_NUM_AXES; axis++) {
+        const float trim_deg = _frontend.get_trim_deg(axis);
+
+        // A non-finite or out-of-range trim is IGNORED, not clamped: clamping would leave
+        // the mount pointing somewhere the operator never asked for while the parameter
+        // says otherwise. The mechanical limit is what bounds the result in any case.
+        if (!isfinite(trim_deg) || (fabsf(trim_deg) > degrees(_mech_limit_rad[axis]))) {
+            continue;
+        }
+        _trim_rad[axis] = radians(trim_deg);
+    }
+}
+
+// GIMBAL-005a stage 5.  ABNORMAL-LOAD SUPERVISION.
+//
+// RTRQ is the protection threshold and it applies in every state EXCEPT an endpoint seek,
+// where pressing on a stop is the intended behaviour and HTRQ is the measurement that
+// matters.  The two are not alternatives: RTRQ is the higher number and it still applies
+// during the rest of homing, so a Pos-Vel search that runs away is caught by it.
+//
+// WHAT THIS IS NOT.  It is detection, not limitation.  Nothing here bounds what the drive
+// applies - see GIMBAL-006, which is open for exactly that reason - and the FAULT it
+// raises DISABLES EVERY MOTOR, which on a gravity-loaded roll or pitch axis means the
+// payload is released rather than held.  That is the existing fault behaviour and this
+// change does not alter it, but it is the reason RTRQ defaults well above anything the
+// bench has measured in normal movement, and the reason 0 disables the check.
+bool AP_PNUGimbal_Backend::run_torque_watch(void)
+{
+    if (!is_positive(_run_torque_nm)) {
+        return false;               // disabled by parameter
+    }
+
+    // Already faulted, or not yet commanding anything: nothing to supervise, and the
+    // counters must not carry evidence across the gap.
+    if ((_state == State::FAULT) || (_state == State::MAINTENANCE)) {
+        torque_confirm_reset_all();
+        return false;
+    }
+
+    for (uint8_t axis = 0; axis < AP_PNUGIMBAL_NUM_AXES; axis++) {
+        // The seeking axis is exempt WHILE it is seeking: that is where contact is the
+        // point.  Every other axis, including the two being held out of the way, is
+        // supervised throughout - a held axis loading up during someone else's sweep is
+        // precisely the collision the mechanical limits exist to prevent.
+        if ((_state == State::HOMING) && (axis == _homing_axis) && homing_in_seek()) {
+            continue;
+        }
+
+        if (!torque_confirmed(axis, _run_torque_nm)) {
+            continue;
+        }
+
+        GCS_SEND_TEXT(MAV_SEVERITY_CRITICAL,
+                      "PNUGimbal: %s torque %.3f Nm over %.3f in %s",
+                      axis_name(axis), (double)fabsf(_axis[axis].feedback.torque_nm),
+                      (double)_run_torque_nm, state_str(_state));
+        set_state(State::FAULT, "abnormal torque");
+        torque_confirm_reset_all();
+        return true;
+    }
+    return false;
+}
+
 void AP_PNUGimbal_Backend::update(uint32_t tick)
 {
     check_feedback_timeout();
+
+    // GIMBAL-005a stage 5.  Operator trim, re-read at about 2 Hz.  Before the state machine
+    // so a target built this tick already carries the current value.
+    refresh_trim(AP_HAL::millis());
+
+    // GIMBAL-005a stage 5.  Abnormal-load supervision, ahead of the state machine so a
+    // confirmed overload is acted on before another command is built on top of it.  It
+    // faults and returns true; there is nothing useful to do afterwards on that tick.
+    if (run_torque_watch()) {
+        return;
+    }
+
     run_state_machine();
 
     if (_state == State::RUN) {
@@ -2996,6 +3113,15 @@ void AP_PNUGimbal_Backend::set_target(uint8_t axis, const AP_PNUGimbal_Target &t
 
     _axis[axis].target = target;
 
+    // GIMBAL-005a stage 5.  THE OPERATOR TRIM, APPLIED EXACTLY ONCE, and applied here for
+    // three reasons: it is the mount frame, so the trim means what the operator thinks it
+    // means; it is in front of the mechanical clamp below, so a trim cannot command past a
+    // hard stop; and it is in front of advance_commanded(), so changing a trim arrives as
+    // a slew-limited move rather than a step.
+    //
+    // HOMING DOES NOT COME THROUGH HERE.  The search writes _axis[].commanded directly, so
+    // "no pointing trim during the endpoint search" is structural rather than a flag -
+    // the same isolation that keeps AP_Mount from overriding a sweep.
     // Into the MOTOR frame.  This and get_feedback() are the only two places the mount
     // convention and the motor convention meet.
     //
@@ -3014,7 +3140,8 @@ void AP_PNUGimbal_Backend::set_target(uint8_t axis, const AP_PNUGimbal_Target &t
     const float dir = _axis_dir[axis];
     const float offset_rad = _mid_offset_valid[axis] ? _mid_offset_rad[axis] : 0.0f;
 
-    _axis[axis].target.position_rad = mount_to_motor(target.position_rad, dir, offset_rad,
+    _axis[axis].target.position_rad = mount_to_motor(target.position_rad + _trim_rad[axis],
+                                                     dir, offset_rad,
                                                      _mech_limit_rad[axis]);
 
     // THE OFFSET IS A POSITION TRANSLATION.  A rate and a torque are translation

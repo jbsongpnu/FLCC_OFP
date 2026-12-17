@@ -355,6 +355,51 @@ const AP_Param::GroupInfo AP_PNU_CAN::var_info[] = {
     // @User: Advanced
     AP_GROUPINFO("MVENV", 38, AP_PNU_CAN, _gimbal_move_env_deg, 2.0f),
 
+    // @Param: HTRQ
+    // @DisplayName: PNU gimbal Pos-Vel homing endpoint torque threshold
+    // @Description: GIMBAL-005a stage 5. Reported torque magnitude that, sustained over five consecutive fresh feedback samples while the axis is not moving and a seek phase is active, marks a mechanical endpoint candidate. DETECTION ONLY - THIS IS NOT A TORQUE LIMIT. Nothing in the FC or in this parameter bounds what the drive applies; it bounds only when the FC decides to stop asking. The push into a stop is bounded instead by the leashed ramp, which never commands further than AP_PNUGIMBAL_HOMING_LEAD_DEG beyond the measured angle. See GIMBAL-006, which remains open: no verified continuous torque limit exists for this drive in Pos-Vel mode.
+    // @Units: Nm
+    // @Range: 0.05 1.0
+    // @Increment: 0.01
+    // @User: Advanced
+    AP_GROUPINFO("HTRQ", 39, AP_PNU_CAN, _homing_torque_nm, 0.2f),
+
+    // @Param: RTRQ
+    // @DisplayName: PNU gimbal abnormal torque shutdown threshold
+    // @Description: GIMBAL-005a stage 5. Reported torque magnitude on any axis that, sustained over five consecutive fresh feedback samples outside an endpoint seek, is treated as an abnormal load and faults the mount, disabling every motor. PROVISIONAL VALUE taken from the GL60 II rated torque of 0.6 Nm; it is a supervision candidate, NOT a verified safe in-flight shutdown threshold, and the shutdown it triggers releases a gravity-loaded payload. 0 disables the check.
+    // @Units: Nm
+    // @Range: 0 1.5
+    // @Increment: 0.01
+    // @User: Advanced
+    AP_GROUPINFO("RTRQ", 40, AP_PNU_CAN, _run_torque_nm, 0.6f),
+
+    // @Param: TRRL
+    // @DisplayName: PNU gimbal roll pointing trim
+    // @Description: GIMBAL-005a stage 5. Operator-adjustable roll pointing trim, added once to the mount-frame target before the mechanical clamp and the slew limiter. Takes effect within about half a second without a reboot. This is a POINTING trim and nothing else: it does not move the mechanical midpoint found by homing, it does not re-zero the drive, and it is not applied during the endpoint search. The stock MNT1_NEUTRAL_X/Y/Z have NO effect on this mount.
+    // @Units: deg
+    // @Range: -30 30
+    // @Increment: 0.1
+    // @User: Standard
+    AP_GROUPINFO("TRRL", 41, AP_PNU_CAN, _trim_deg[AP_PNUGIMBAL_AXIS_ROLL], 0.0f),
+
+    // @Param: TRPT
+    // @DisplayName: PNU gimbal pitch pointing trim
+    // @Description: GIMBAL-005a stage 5. Operator-adjustable pitch pointing trim. See CAN_Dn_PNU_TRRL for the semantics, which are identical.
+    // @Units: deg
+    // @Range: -30 30
+    // @Increment: 0.1
+    // @User: Standard
+    AP_GROUPINFO("TRPT", 42, AP_PNU_CAN, _trim_deg[AP_PNUGIMBAL_AXIS_PITCH], 0.0f),
+
+    // @Param: TRYW
+    // @DisplayName: PNU gimbal yaw pointing trim
+    // @Description: GIMBAL-005a stage 5. Operator-adjustable yaw pointing trim. See CAN_Dn_PNU_TRRL for the semantics, which are identical.
+    // @Units: deg
+    // @Range: -20 20
+    // @Increment: 0.1
+    // @User: Standard
+    AP_GROUPINFO("TRYW", 43, AP_PNU_CAN, _trim_deg[AP_PNUGIMBAL_AXIS_YAW], 0.0f),
+
     AP_GROUPEND
 };
 

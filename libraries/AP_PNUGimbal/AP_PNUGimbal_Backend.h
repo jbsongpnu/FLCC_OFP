@@ -266,6 +266,50 @@
 // HOMING: slack added to every derived phase timeout, for the time a drive takes to react.
 #define AP_PNUGIMBAL_HOMING_SLACK_MS     (2000U)
 
+// GIMBAL-005a stage 5.  THE LEASH, and it is what replaces MIT's torque bound.
+//
+// MIT homing could state its worst case in one line: the seek carries kp = 0, so at a stop
+// the torque settles at HKD * HVEL and stays there however long the axis is jammed.  A
+// Pos-Vel seek has no such bound - the drive runs its own cascaded position loop, the
+// commanded angle would keep advancing while the measured angle stopped, and the error, and
+// with it the torque, would grow without limit.  The FC cannot cap the drive's output from
+// the CAN frame in this mode at all.
+//
+// So the ramp is leashed to the measurement: the commanded angle may never lead the last
+// valid feedback by more than this, and it advances only when a NEW feedback frame says the
+// axis actually moved.  Blocked, the command stops where it is, the position error settles
+// at the lead, and the torque settles with it.  That restores a bounded worst case; the
+// HTRQ detector is what then ends the approach, not what makes it safe.
+//
+// WHY ONE DEGREE.  Two hardware numbers, from different axes and so an ORDER OF MAGNITUDE
+// ESTIMATE rather than a measurement: the C2-B roll runs at SLEW 2 peaked at 0.2014 deg of
+// tracking error, and reported pitch torque across 18 movement tests peaked near 0.042 Nm.
+// That puts the drive near 0.2 Nm per degree of position error, so a one degree leash
+// settles blocked torque in the region of the 0.2 Nm HTRQ default - the leash and the
+// detector arrive at the same place, which is the property worth having. It is also ten
+// times HDLT, so a leashed command still produces motion a stall detector can distinguish.
+// CONFIRM ON THE BENCH BEFORE A POWERED STOP: see GIMBAL-006 and the stage 5 hardware list.
+#define AP_PNUGIMBAL_HOMING_LEAD_DEG     (1.0f)
+
+// GIMBAL-005a stage 5.  Five DISTINCT fresh feedback samples confirm a torque threshold,
+// decided by PNU 2026-12-17.  A fixed constant, not a parameter: it is the shape of the
+// evidence, not a tuning knob.  At the roughly 100 Hz the drives answer, five samples is
+// about 50 ms - against the 0.183 Nm/s rise rate seen in the one recorded blocked-axis
+// event, under 0.01 Nm of overshoot past the threshold.  The existing 1000 ms HSTL dwell
+// is NOT used for this: a second of continued contact at that rate would add 0.183 Nm.
+#define AP_PNUGIMBAL_TORQUE_CONFIRM_SAMPLES (5U)
+
+// GIMBAL-005a stage 5.  How long a released contact has to fall back below HTRQ before the
+// release is called failed.  Derived from the confirm count rather than guessed: the same
+// five samples that confirmed the contact, with the slack a drive needs to react.
+#define AP_PNUGIMBAL_RELEASE_MS          (500U)
+
+// GIMBAL-005a stage 5.  Trim is re-read at about 2 Hz, per PNU.  Parameter reads are cheap,
+// but the degree-to-radian conversion and the change detection are not free at the loop
+// rate, and a trim that updated per tick would also sidestep the slew limiter's job of
+// keeping the change gradual.
+#define AP_PNUGIMBAL_TRIM_REFRESH_MS     (500U)
+
 // GIMB LOGGING RATE, as a divisor of the driver tick.  2 gives 50 Hz per axis, which is
 // above the 25 Hz that step 3f's 40 ms ATT_FRESH budget would need and well above any
 // feedback rate the fake has been run at.  It is a CONSTANT and not a parameter by
@@ -555,6 +599,81 @@ protected:
     // set_state(FAULT), whose arm calls invalidate_origin(), whose clear_origin_state()
     // discards every midpoint WHATEVER _homed_this_boot says.
     bool latch_mid_offset(uint8_t axis, float offset_rad, const char *&reason);
+
+    // ---- GIMBAL-005a stage 5 ---------------------------------------------------------
+    // PROTECTED rather than private for the reason the C2-B pure halves are: the gtest
+    // fixture derives from this class, and the leash and the torque confirmation are the
+    // two pieces that can be judged without a GCS to report to.
+    // GIMBAL-005a stage 5, Pos-Vel homing.  homing_seek() and homing_hold() DISPATCH on
+    // CAN_Dn_PNU_MODE so the existing MIT path is reached unchanged; the Pos-Vel halves are
+    // the leashed ramp and a plain Pos-Vel command.
+    void homing_seek(uint8_t axis, bool positive);
+    void homing_hold(uint8_t axis, float position_rad);
+    void homing_command_posvel(uint8_t axis, float position_rad, float speed_rads);
+    void homing_ramp(uint8_t axis, bool positive);
+    void homing_ramp_reset(uint8_t axis);
+    bool homing_posvel(void) const { return _homing_posvel_mode; }
+    bool homing_endpoint_reached(uint8_t axis);
+
+    // True while the active homing axis is approaching a stop - the phases in which
+    // contact is intended, and the only ones RTRQ supervision steps aside for.
+    bool homing_in_seek(void) const {
+        return (_homing_phase == HomingPhase::SEEK_CW) ||
+               (_homing_phase == HomingPhase::RESEEK_CW) ||
+               (_homing_phase == HomingPhase::SEEK_CCW) ||
+               (_homing_phase == HomingPhase::RESEEK_CCW) ||
+               (_homing_phase == HomingPhase::BACKOFF_CW) ||
+               (_homing_phase == HomingPhase::BACKOFF_CCW);
+    }
+
+    // GIMBAL-005a stage 5.  True once @threshold_nm has been met or exceeded on
+    // AP_PNUGIMBAL_TORQUE_CONFIRM_SAMPLES consecutive DISTINCT fresh samples for @axis.  A
+    // sample that is stale, invalid or under the threshold resets the count - the evidence
+    // has to be consecutive, not merely cumulative.
+    bool torque_confirmed(uint8_t axis, float threshold_nm);
+    void torque_confirm_reset(uint8_t axis);
+    void torque_confirm_reset_all(void);
+
+    // GIMBAL-005a stage 5.  RTRQ supervision for every state that is not an endpoint seek.
+    // Returns true when it has faulted the mount.
+    bool run_torque_watch(void);
+
+    // GIMBAL-005a stage 5.  Re-read CAN_Dn_PNU_TRRL/TRPT/TRYW at about 2 Hz.
+    void refresh_trim(uint32_t now_ms);
+
+    // GIMBAL-005a stage 5.  Pos-Vel homing: the leashed ramp's commanded angle, and the
+    // frame counter that gates its advance.  The ramp advances on NEW feedback only, so a
+    // tick that re-reads the same frame cannot walk the command away from a blocked axis.
+    float _homing_ramp_rad = 0.0f;
+    uint32_t _homing_ramp_fb_cnt = 0;
+    bool _homing_ramp_valid = false;
+
+    // GIMBAL-005a stage 5.  Five-distinct-sample torque confirmation, per axis.  The frame
+    // counter is what makes a sample DISTINCT: re-reading one frame on a later tick is not
+    // a second piece of evidence, the same reasoning homing_stalled() already uses.
+    uint8_t _torque_cnt[AP_PNUGIMBAL_NUM_AXES] = {};
+    uint32_t _torque_fb_cnt[AP_PNUGIMBAL_NUM_AXES] = {};
+    bool _torque_fb_seen[AP_PNUGIMBAL_NUM_AXES] = {};
+
+    // GIMBAL-005a stage 5.  Torque supervision thresholds and the operator trim, in the
+    // units the code works in.  The trim is re-read at AP_PNUGIMBAL_TRIM_REFRESH_MS.
+    bool _homing_posvel_mode = false;    // CAN_Dn_PNU_MODE == POS_VEL, read once at init
+    float _homing_torque_nm = 0.0f;
+    float _run_torque_nm = 0.0f;
+    float _trim_rad[AP_PNUGIMBAL_NUM_AXES] = {};
+    uint32_t _trim_read_ms = 0;
+
+    // PROTECTED for the stage 5 gtests, which configure a homing approach the same way
+    // configure() already sets the mechanical limits.  Read once at init in production;
+    // nothing outside this class writes them there.
+    // homing tuning, all read once at init - see the CAN_Dn_PNU_H* parameters
+    float _homing_vel_rads = 0.0f;
+    float _homing_kd = 0.0f;
+    float _homing_kp = 0.0f;
+    uint32_t _homing_stall_ms = 0;
+    float _homing_stall_delta_rad = 0.0f;
+    float _homing_range_tol_rad = 0.0f;
+    float _homing_reconfirm_tol_rad = 0.0f;
 
     // ---- protocol primitives, provided by the derived class -----------------------
     // Validate the protocol's own configuration.  Called by init() once the shared
@@ -1156,6 +1275,7 @@ private:
     void start_homing(void);
     void run_homing(void);
     void homing_set_phase(HomingPhase phase);
+
     void homing_abort(const char *reason);
     bool homing_stalled(void);
     bool homing_phase_elapsed(uint32_t limit_ms) const;
@@ -1318,14 +1438,7 @@ private:
     float _theta_mid_rad = 0.0f;
     float _hold_angle_rad[AP_PNUGIMBAL_NUM_AXES] = {};
 
-    // homing tuning, all read once at init - see the CAN_Dn_PNU_H* parameters
-    float _homing_vel_rads = 0.0f;
-    float _homing_kd = 0.0f;
-    float _homing_kp = 0.0f;
-    uint32_t _homing_stall_ms = 0;
-    float _homing_stall_delta_rad = 0.0f;
-    float _homing_range_tol_rad = 0.0f;
-    float _homing_reconfirm_tol_rad = 0.0f;
+
 
     float _slew_rate_rads = 0.0f;        // 0 means no limit
     uint32_t _slew_last_us = 0;          // advance_commanded()'s previous call

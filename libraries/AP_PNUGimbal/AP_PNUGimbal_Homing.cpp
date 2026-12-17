@@ -84,6 +84,17 @@ void AP_PNUGimbal_Backend::start_homing(void)
 {
     _homing_axis = AP_PNUGIMBAL_AXIS_ROLL;
 
+    // GIMBAL-005a stage 5.  SAY WHAT THIS RUN IS ACTUALLY USING.  Every value below is a
+    // parameter read once at init, so a change to any of them takes effect at the NEXT
+    // boot and not during a search - and an operator who has just changed one needs to be
+    // able to see, from the log of the run itself, which value the run actually used.
+    // Without this the only way to tell HVEL 2 from HVEL 10 is to time the sweeps.
+    GCS_SEND_TEXT(MAV_SEVERITY_INFO,
+                  "PNUGimbal: homing %s at %.1f deg/s, HTRQ %.2f, RTRQ %.2f Nm",
+                  homing_posvel() ? "Pos-Vel" : "MIT",
+                  (double)degrees(_homing_vel_rads),
+                  (double)_homing_torque_nm, (double)_run_torque_nm);
+
     // Hold every axis where it powered up before anything starts moving.  The manual does
     // not define what an enabled motor does with no command outstanding, and a bulky
     // payload swinging on an uncommanded axis while another drives into a stop is exactly
@@ -106,6 +117,13 @@ void AP_PNUGimbal_Backend::homing_set_phase(HomingPhase phase)
     _stall_ref_angle_rad = _phase_start_angle_rad;
     _stall_ref_ms = _phase_entered_ms;
     _stall_last_fb_cnt = _axis[_homing_axis].feedback.frame_cnt;
+
+    // GIMBAL-005a stage 5.  A new phase is a new question: the leash re-seats on the
+    // measurement so the command never starts a phase already leading the axis, and the
+    // torque evidence is dropped so samples gathered while approaching one stop cannot
+    // count towards confirming the next.
+    homing_ramp_reset(_homing_axis);
+    torque_confirm_reset_all();
 }
 
 bool AP_PNUGimbal_Backend::homing_phase_elapsed(uint32_t limit_ms) const
@@ -148,6 +166,58 @@ bool AP_PNUGimbal_Backend::homing_stalled(void)
     return (now_ms - _stall_ref_ms) >= _homing_stall_ms;
 }
 
+// GIMBAL-005a stage 5.  THE ENDPOINT TEST, which is two tests in Pos-Vel and one in MIT.
+//
+// The angle-only stall detector is Appendix 1 item 4 and it always runs: it is what catches
+// an endpoint the torque never reaches, and in MIT it is the whole test, unchanged.
+//
+// In Pos-Vel it is joined by a torque test, and the conjunction matters - HTRQ confirmed on
+// five distinct samples AND the axis not moving. Torque alone is not an endpoint: a leashed
+// ramp accelerating a heavy payload, or dragging it up against gravity, loads up without
+// having hit anything. Requiring the axis to have stopped as well is what separates "this
+// is hard work" from "this has stopped going anywhere", and only the second is a stop.
+//
+// WHY NOT WAIT FOR THE STALL DWELL IN POS-VEL.  It would work - the stall detector would
+// find the same endpoint a second later - but that second is a second of continued contact
+// at a load the drive is still applying, which is exactly what PNU asked this to stop doing.
+// The torque path gets there in about five feedback frames instead.
+bool AP_PNUGimbal_Backend::homing_endpoint_reached(uint8_t axis)
+{
+    const bool stalled = homing_stalled();
+
+    if (!homing_posvel()) {
+        return stalled;             // MIT: angle only, exactly as before
+    }
+
+    if (stalled) {
+        return true;
+    }
+
+    if (!torque_confirmed(axis, _homing_torque_nm)) {
+        return false;
+    }
+
+    // Torque is confirmed; now ask whether the axis is actually stationary.  This reuses
+    // the stall detector's own reference rather than a second opinion about what "not
+    // moving" means, so the two tests cannot disagree about the same axis.
+    const float moved_rad = fabsf(_axis[axis].feedback.position_rad - _stall_ref_angle_rad);
+    if (moved_rad > _homing_stall_delta_rad) {
+        return false;
+    }
+
+    GCS_SEND_TEXT(MAV_SEVERITY_INFO, "PNUGimbal: %s endpoint at %.3f Nm, %.2f deg",
+                  axis_name(axis), (double)fabsf(_axis[axis].feedback.torque_nm),
+                  (double)degrees(_axis[axis].feedback.position_rad));
+
+    // RELEASE THE LEASH IMMEDIATELY.  The endpoint is found; there is no reason to keep
+    // asking for the degree beyond it.  Re-seating the command on the measurement drops the
+    // position error, and with it the drive's reason to keep pushing, on this tick rather
+    // than after the phase change.
+    homing_ramp_reset(axis);
+    homing_command_posvel(axis, _axis[axis].feedback.position_rad, _homing_vel_rads);
+    return true;
+}
+
 // Velocity-style MIT: kp = 0 so position is ignored, kd carries the damping, and the stall
 // torque is kd * v.  See the file header.
 void AP_PNUGimbal_Backend::homing_command_velocity(uint8_t axis, float velocity_rads)
@@ -180,14 +250,196 @@ void AP_PNUGimbal_Backend::homing_command_position(uint8_t axis, float position_
     _axis[axis].target_valid = true;
 }
 
+// ---- GIMBAL-005a stage 5: Pos-Vel homing ---------------------------------------------
+//
+// WHAT CHANGES AND WHAT DOES NOT.  The phase machine below is untouched: the same six
+// sweep phases, the same backoff, the same independent reconfirm, the same HTOL travel
+// validation and the same midpoint latch.  Two things are different, and only two.
+//
+// 1. THE COMMAND.  MIT's velocity seek becomes a LEASHED POSITION RAMP.  See
+//    AP_PNUGIMBAL_HOMING_LEAD_DEG for why the leash is the whole safety argument: it is
+//    what gives the blocked case a bounded torque now that kp = 0 is no longer available.
+//
+// 2. THE ENDPOINT TEST.  Angle-only stall detection stays - it is Appendix 1 item 4 and
+//    it is what catches an endpoint the torque never reaches - but in Pos-Vel it is joined
+//    by a torque test, because a leashed ramp against a stop stops moving AND loads up, and
+//    waiting out the full HSTL second of contact to say so is exactly what PNU asked not to
+//    do.  Either test alone ends the approach; the torque one usually gets there first.
+//
+// APPENDIX 1 ITEM 4 IS NOT BEING OVERRULED.  It says the overcurrent, undervoltage and
+// overload STATUS CODES are emergency stop conditions rather than endpoint criteria, and
+// that is still honoured exactly as before - any fault status aborts.  A reported torque
+// MAGNITUDE under a bounded command is a different measurement from a drive-raised fault
+// flag, and it is the one MIT mode made unnecessary by bounding the push instead.
+void AP_PNUGimbal_Backend::homing_command_posvel(uint8_t axis, float position_rad,
+                                                 float speed_rads)
+{
+    AP_PNUGimbal_Target target;
+    target.position_rad = position_rad;
+    target.velocity_rads = speed_rads;      // Pos-Vel reads this as the SPEED LIMIT
+    target.kp = 0.0f;
+    target.kd = 0.0f;
+    target.torque_nm = 0.0f;
+
+    // Straight to commanded, bypassing the mechanical clamp in set_target() and the slew
+    // limiter in advance_commanded(), exactly as the MIT homing commands do and for the
+    // same reason: before the zero is found the clamp is relative to wherever the mount
+    // powered up and would prevent ever reaching an endpoint.
+    _axis[axis].commanded = target;
+    _axis[axis].target_valid = true;
+}
+
+void AP_PNUGimbal_Backend::homing_ramp_reset(uint8_t axis)
+{
+    _homing_ramp_rad = _axis[axis].feedback.position_rad;
+    _homing_ramp_fb_cnt = _axis[axis].feedback.frame_cnt;
+    _homing_ramp_valid = _axis[axis].feedback.valid;
+}
+
+// THE LEASH.  The commanded angle is pulled along by the measurement and may never get
+// more than AP_PNUGIMBAL_HOMING_LEAD_DEG ahead of it.  Two properties follow, and both
+// matter:
+//
+//   - BLOCKED, THE COMMAND STOPS.  The axis stops moving, so the measurement stops, so the
+//     clamp below pins the command one lead ahead and it stays there.  Position error
+//     settles at the lead and the torque settles with it, instead of ramping until
+//     something inside the drive saturates.
+//   - IT ADVANCES ON EVIDENCE, NOT ON TIME.  A tick that re-reads the same feedback frame
+//     advances nothing.  Were it time-based, a feedback outage would let the command walk
+//     away from an axis nobody could see - which is the failure the whole freshness
+//     apparatus exists to prevent.
+void AP_PNUGimbal_Backend::homing_ramp(uint8_t axis, bool positive)
+{
+    const AxisState &state = _axis[axis];
+    const float lead_rad = radians(AP_PNUGIMBAL_HOMING_LEAD_DEG);
+    const float dir = positive ? 1.0f : -1.0f;
+
+    if (!_homing_ramp_valid) {
+        homing_ramp_reset(axis);
+    }
+
+    if (state.feedback.valid && (state.feedback.frame_cnt != _homing_ramp_fb_cnt)) {
+        _homing_ramp_fb_cnt = state.feedback.frame_cnt;
+
+        // advance by the distance the approach speed covers in one feedback interval, then
+        // let the clamp decide whether the axis has earned it
+        _homing_ramp_rad += dir * lead_rad;
+
+        const float measured_rad = state.feedback.position_rad;
+        const float ahead_rad = (_homing_ramp_rad - measured_rad) * dir;
+        if (ahead_rad > lead_rad) {
+            _homing_ramp_rad = measured_rad + (dir * lead_rad);
+        } else if (ahead_rad < 0.0f) {
+            // the axis has overrun the command - gravity, momentum or a release.  Do not
+            // drag the command backwards into a fight with the payload; re-seat it on the
+            // measurement and carry on from there.
+            _homing_ramp_rad = measured_rad;
+        }
+    }
+
+    homing_command_posvel(axis, _homing_ramp_rad, _homing_vel_rads);
+}
+
+// Seek one direction, in whichever mode is configured.  MIT keeps its velocity-style
+// impedance command; Pos-Vel gets the leashed ramp.
+void AP_PNUGimbal_Backend::homing_seek(uint8_t axis, bool positive)
+{
+    if (homing_posvel()) {
+        homing_ramp(axis, positive);
+        return;
+    }
+    homing_command_velocity(axis, positive ? _homing_vel_rads : -_homing_vel_rads);
+}
+
+// Hold a position, in whichever mode is configured.  In Pos-Vel the drive's own speed limit
+// does the work the MIT gains used to, so HVEL is carried as the limit: a hold with no
+// error does not move, and a hold that IS a move - GOTO_MID - is speed-limited rather than
+// stiffness-limited.
+void AP_PNUGimbal_Backend::homing_hold(uint8_t axis, float position_rad)
+{
+    if (homing_posvel()) {
+        homing_command_posvel(axis, position_rad, _homing_vel_rads);
+        return;
+    }
+    homing_command_position(axis, position_rad, _homing_kp);
+}
+
 void AP_PNUGimbal_Backend::homing_hold_idle_axes(void)
 {
     for (uint8_t axis = 0; axis < AP_PNUGIMBAL_NUM_AXES; axis++) {
         if (axis == _homing_axis) {
             continue;
         }
-        homing_command_position(axis, _hold_angle_rad[axis], _homing_kp);
+        homing_hold(axis, _hold_angle_rad[axis]);
     }
+}
+
+// ---- GIMBAL-005a stage 5: five-distinct-sample torque confirmation --------------------
+//
+// ONE FEEDBACK FRAME IS ONE SAMPLE, the same rule homing_stalled() runs on and for the same
+// reason: the driver tick is faster than the drives answer, so counting ticks would let one
+// frame confirm a threshold five times over. The counter advances only when frame_cnt moves.
+//
+// CONSECUTIVE, NOT CUMULATIVE.  Anything that is not a qualifying sample - under threshold,
+// stale, invalid, non-finite - puts the count back to zero.  A torque that crosses and
+// recrosses the line never accumulates its way to a confirmation.
+void AP_PNUGimbal_Backend::torque_confirm_reset(uint8_t axis)
+{
+    if (axis >= AP_PNUGIMBAL_NUM_AXES) {
+        return;
+    }
+    _torque_cnt[axis] = 0;
+    _torque_fb_seen[axis] = false;
+}
+
+void AP_PNUGimbal_Backend::torque_confirm_reset_all(void)
+{
+    for (uint8_t axis = 0; axis < AP_PNUGIMBAL_NUM_AXES; axis++) {
+        torque_confirm_reset(axis);
+    }
+}
+
+bool AP_PNUGimbal_Backend::torque_confirmed(uint8_t axis, float threshold_nm)
+{
+    if (axis >= AP_PNUGIMBAL_NUM_AXES) {
+        return false;
+    }
+    const AxisState &state = _axis[axis];
+
+    // A threshold of zero disables the check outright - that is what RTRQ 0 means, and a
+    // disabled check must not sit at four samples waiting for someone to re-enable it.
+    if (!isfinite(threshold_nm) || !is_positive(threshold_nm)) {
+        torque_confirm_reset(axis);
+        return false;
+    }
+
+    const uint32_t age_ms = AP_HAL::millis() - state.feedback.last_update_ms;
+    if (!fb_fresh_enough(state.feedback.valid, status_is_enabled(state.feedback.status),
+                         age_ms, AP_PNUGIMBAL_C2B_FB_MAX_AGE_MS)) {
+        // NOT EVIDENCE OF ANYTHING.  An axis nobody can see is not an axis under threshold,
+        // so the count resets rather than holding: confirmation must not bridge a gap.
+        torque_confirm_reset(axis);
+        return false;
+    }
+
+    if (_torque_fb_seen[axis] && (state.feedback.frame_cnt == _torque_fb_cnt[axis])) {
+        // same frame, later tick.  No new evidence, and no finding either way: the count
+        // neither advances nor resets, it simply waits.
+        return _torque_cnt[axis] >= AP_PNUGIMBAL_TORQUE_CONFIRM_SAMPLES;
+    }
+    _torque_fb_cnt[axis] = state.feedback.frame_cnt;
+    _torque_fb_seen[axis] = true;
+
+    const float torque_nm = state.feedback.torque_nm;
+    if (!isfinite(torque_nm) || (fabsf(torque_nm) < threshold_nm)) {
+        _torque_cnt[axis] = 0;
+        return false;
+    }
+
+    if (_torque_cnt[axis] < AP_PNUGIMBAL_TORQUE_CONFIRM_SAMPLES) {
+        _torque_cnt[axis]++;
+    }
+    return _torque_cnt[axis] >= AP_PNUGIMBAL_TORQUE_CONFIRM_SAMPLES;
 }
 
 void AP_PNUGimbal_Backend::homing_abort(const char *reason)
@@ -225,8 +477,8 @@ void AP_PNUGimbal_Backend::run_homing(void)
 
     case HomingPhase::SEEK_CW:
     case HomingPhase::RESEEK_CW:
-        homing_command_velocity(axis, _homing_vel_rads);
-        if (homing_stalled()) {
+        homing_seek(axis, true);
+        if (homing_endpoint_reached(axis)) {
             if (_homing_phase == HomingPhase::SEEK_CW) {
                 _theta_first_rad = angle_rad;
                 homing_set_phase(HomingPhase::BACKOFF_CW);
@@ -257,8 +509,8 @@ void AP_PNUGimbal_Backend::run_homing(void)
 
     case HomingPhase::SEEK_CCW:
     case HomingPhase::RESEEK_CCW:
-        homing_command_velocity(axis, -_homing_vel_rads);
-        if (homing_stalled()) {
+        homing_seek(axis, false);
+        if (homing_endpoint_reached(axis)) {
             if (_homing_phase == HomingPhase::SEEK_CCW) {
                 _theta_first_rad = angle_rad;
                 homing_set_phase(HomingPhase::BACKOFF_CCW);
@@ -284,7 +536,21 @@ void AP_PNUGimbal_Backend::run_homing(void)
     case HomingPhase::BACKOFF_CW:
     case HomingPhase::BACKOFF_CCW: {
         const bool from_cw = (_homing_phase == HomingPhase::BACKOFF_CW);
-        homing_command_velocity(axis, from_cw ? -_homing_vel_rads : _homing_vel_rads);
+        homing_seek(axis, !from_cw);
+
+        // GIMBAL-005a stage 5.  CONTACT RELEASE IS VERIFIED, NOT ASSUMED.  Backing off is
+        // what releases the stop, so this is where the release is checked: if the axis is
+        // still loaded past HTRQ once the drive has had AP_PNUGIMBAL_RELEASE_MS to let go,
+        // the contact did not release and continuing would drive the next approach into a
+        // payload that is already pressing on something.
+        if (homing_posvel() && homing_phase_elapsed(AP_PNUGIMBAL_RELEASE_MS) &&
+            torque_confirmed(axis, _homing_torque_nm)) {
+            GCS_SEND_TEXT(MAV_SEVERITY_CRITICAL,
+                          "PNUGimbal: %s still %.3f Nm after backoff", axis_name(axis),
+                          (double)fabsf(_axis[axis].feedback.torque_nm));
+            homing_abort("contact did not release");
+            return;
+        }
         if (fabsf(angle_rad - _phase_start_angle_rad) >= backoff_rad) {
             homing_set_phase(from_cw ? HomingPhase::RESEEK_CW : HomingPhase::RESEEK_CCW);
             return;
@@ -340,7 +606,7 @@ void AP_PNUGimbal_Backend::run_homing(void)
     }
 
     case HomingPhase::GOTO_MID:
-        homing_command_position(axis, _theta_mid_rad, _homing_kp);
+        homing_hold(axis, _theta_mid_rad);
         if (fabsf(angle_rad - _theta_mid_rad) <= _homing_reconfirm_tol_rad) {
             homing_set_phase(HomingPhase::SETTLE);
             return;
@@ -354,7 +620,7 @@ void AP_PNUGimbal_Backend::run_homing(void)
         // Appendix 1 item 5: confirm the midpoint has been reached AND motion has stopped,
         // before zeroing.  Zeroing while still moving would put the new origin wherever the
         // axis happened to be at that instant.
-        homing_command_position(axis, _theta_mid_rad, _homing_kp);
+        homing_hold(axis, _theta_mid_rad);
         if (homing_stalled()) {
             homing_set_phase(HomingPhase::ZERO);
             return;
@@ -367,7 +633,7 @@ void AP_PNUGimbal_Backend::run_homing(void)
     case HomingPhase::ZERO:
         // hold position while the zero-set goes out, so the origin is taken where we
         // settled rather than wherever the axis drifts to
-        homing_command_position(axis, _theta_mid_rad, _homing_kp);
+        homing_hold(axis, _theta_mid_rad);
         queue_zero(axis);
         homing_set_phase(HomingPhase::VERIFY);
         return;
@@ -382,12 +648,12 @@ void AP_PNUGimbal_Backend::run_homing(void)
             // frame.  Commanding 0 here would mean the old origin, which can be tens of
             // degrees away - the payload would lurch across its travel on the way to a
             // position that is about to stop existing.
-            homing_command_position(axis, _theta_mid_rad, _homing_kp);
+            homing_hold(axis, _theta_mid_rad);
             return;
         }
         // the zero has been sent, so 0 is now where the axis is standing and this is a
         // hold rather than a move
-        homing_command_position(axis, 0.0f, _homing_kp);
+        homing_hold(axis, 0.0f);
         if (fabsf(angle_rad) <= _homing_reconfirm_tol_rad) {
             GCS_SEND_TEXT(MAV_SEVERITY_INFO, "PNUGimbal: %s homed", axis_name(axis));
             _hold_angle_rad[axis] = 0.0f;

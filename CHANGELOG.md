@@ -4,6 +4,64 @@ Version history and verification record for the PNU-KAL FLCC OFP development bra
 newest first. The active status and plan are in `README.md`; the issue register is in
 `ISSUES.md`.
 
+## AP_PNUGimbal, 2026-12-17 - GIMBAL-005a stage 5: Pos-Vel homing, torque supervision, trim
+
+**Verification pass, 2026-12-17.** 221 C++ tests and 146 Python tests pass (367). Four SITL runs,
+each in its own output directory and run one at a time:
+
+| run | result |
+|---|---|
+| all three axes **reversed** (`DRLL`/`DPIT`/`DYAW` = 1) | travel 62.0 / 62.0 / 42.0, mid -0.0, RUN at 176.9 s, no faults - identical to normal direction, as an encoder-frame search should be |
+| trim and stock-neutral exclusion | `MNT1_NEUTRAL_*` = 20 deg moved nothing, NEUTRAL mode moved nothing, `TRRL` = 4.0 moved roll to 3.92 deg without a reboot |
+| `RTRQ` fault injection | -0.90 N.m on roll -> `roll torque 0.901 Nm over 0.600 in RUN`, FAULT, all three disabled, origin invalidated, no restart |
+| target ownership | +12 deg commanded mid-search left travel at 62.0 / -0.0 on both axes, then took effect at RUN entry; a later -8 deg followed |
+
+Nine unit tests cover all eight direction combinations with asymmetric non-zero midpoint
+offsets. **Stabilization direction is verified from source only** - identical to stock
+`AP_Mount_Servo`, subtraction sign confirmed - and not against a moving vehicle; see A29.18.
+`GIMBAL-006` stays open: `RTRQ` bounds how long the FC keeps asking, not what the drive applies.
+
+**Correction during stage 5 verification.** Pos-Vel homing transmitted `PVEL` as its speed limit
+instead of `HVEL`, so the approach-speed parameter had no effect and homing ran at ~8.9 deg/s
+whatever `HVEL` said. `send_motion()` now forwards a positive velocity field as the Pos-Vel speed
+limit and keeps zero meaning `PVEL`, so mount targets are unchanged. Measured at 1.91-1.92 deg/s
+against `HVEL = 2.00`. See A29.10, which also withdraws an earlier wrong diagnosis blaming the
+`HDLT`/`HSTL` stall detector.
+
+**Pos-Vel homing.** `homing_supported()` accepted MIT alone, because MIT bounds the push into a
+stop from the CAN frame itself - `kp = 0` makes the seek velocity-style, so at stall the torque
+settles at `HKD * HVEL` whatever happens next. Pos-Vel has no such bound, so it needed its own
+before it could home: **the leashed ramp**, which never commands more than
+`AP_PNUGIMBAL_HOMING_LEAD_DEG` beyond the measured angle and advances only on a NEW feedback
+frame. Blocked, the command stops one lead ahead and the torque settles with the position error
+instead of ramping until something inside the drive saturates.
+
+The phase machine is untouched - same sweeps, same backoff, same independent reconfirm, same
+`HTOL` travel validation, same midpoint latch. The endpoint test gains a second half in Pos-Vel:
+`HTRQ` confirmed on five distinct samples AND the axis stationary. Both are required, because a
+ramp dragging a payload up against gravity loads up without having hit anything.
+
+**Five distinct samples, never a timer.** The counter moves only when `frame_cnt` moves, and
+anything under threshold, stale or invalid returns it to zero. About 50 ms at 100 Hz, against the
+1000 ms `HSTL` dwell this deliberately does not use.
+
+**`RTRQ` supervision** faults the mount on confirmed abnormal torque in every state but an
+endpoint seek. **It is detection, not limitation** - nothing here bounds what the drive applies,
+and the fault it raises disables every motor, which releases a gravity-loaded axis rather than
+holding it. `GIMBAL-006` stays open.
+
+**Trim.** `TRRL`/`TRPT`/`TRYW`, added once in the mount frame ahead of the mechanical clamp and
+the slew limiter, re-read at 2 Hz. Homing never sees them. **The stock `MNT1_NEUTRAL_X/Y/Z` no
+longer reach this backend at all** - they are an angle target in stock AP_Mount and a trim is an
+offset, and one parameter cannot honestly be both.
+
+**Verified in SITL and unit test only. No hardware has run any of it.** 171 unit tests, 146
+Python, Pos-Vel homing complete on three axes in 35.0 s with every endpoint found by torque, MIT
+homing unchanged against its 2026-12-06 reference. **`HVEL = 2` faults in BOTH modes** on the
+pre-existing stall detector - see ISSUES A29.10 before any powered attempt at that speed.
+
+---
+
 ## AP_PNUGimbal, 2026-12-17 - the C2-B bench waveform is an offset cosine; the moving-axis tracking bound is its own constant
 
 A Yaw gain-tuning trial at SLEW 5 faulted 0.44 s into the movement on C2B tracking error at
