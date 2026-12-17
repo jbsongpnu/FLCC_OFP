@@ -362,6 +362,7 @@ const AP_Param::GroupInfo AP_PNU_CAN::var_info[] = {
     // @Range: 0.05 1.0
     // @Increment: 0.01
     // @User: Advanced
+    // @RebootRequired: True
     AP_GROUPINFO("HTRQ", 39, AP_PNU_CAN, _homing_torque_nm, 0.2f),
 
     // @Param: RTRQ
@@ -371,6 +372,7 @@ const AP_Param::GroupInfo AP_PNU_CAN::var_info[] = {
     // @Range: 0 1.5
     // @Increment: 0.01
     // @User: Advanced
+    // @RebootRequired: True
     AP_GROUPINFO("RTRQ", 40, AP_PNU_CAN, _run_torque_nm, 0.6f),
 
     // @Param: TRRL
