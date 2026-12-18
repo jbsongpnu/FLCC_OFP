@@ -644,12 +644,19 @@ payload up against gravity loads up without having touched anything. On confirma
 contact-producing command stops immediately and the leash is re-seated on the measured angle;
 it does not keep pressing for the remaining `HSTL` dwell.
 
-**And in Pos-Vel a dwell is not an endpoint until the axis has gone somewhere, `A30`.** The
-angle-only test asks whether an axis has STOPPED; it never asked whether it started, so an axis
-resting on the stop it was just told to leave satisfied it - which is what hardware did on
-2026-12-18, one phase after a reversal, with a tenth of `HTRQ`. The dwell may now accept a stop
-only once the axis has travelled `HRTOL` **in the commanded direction since the phase began**,
-signed, and the dwell starts where it set off rather than at the phase boundary. Reversing off a
+**And in Pos-Vel NEITHER test is an endpoint until the axis has gone somewhere, `A30`/`A31`.**
+The angle-only test asks whether an axis has STOPPED; it never asked whether it started, so an
+axis resting on the stop it was just told to leave satisfied it - which roll did on 2026-12-18,
+one phase after a reversal, with a tenth of `HTRQ`. Torque is no better on its own: pitch entered
+SEEK_CCW still pressed on the CW stop at 0.2076 N.m, and five fresh samples of that residual
+contact confirmed `HTRQ` about 50 ms later with 0.023 deg of movement. **Torque at the stop being
+left is evidence about that stop.** Either test may now accept a stop only once the axis has
+travelled `HRTOL` **in the commanded direction since the phase began**, signed; the dwell starts
+where it set off rather than at the phase boundary, and the torque evidence is dropped there too.
+**None of this is a torque protection.** During a seek the pushing axis is bounded by the start
+window below and nothing else: `RTRQ` has never watched the homing axis during its own homing,
+deliberately, because contact is the point of a seek. A backoff adds the contact-release check,
+and the other two axes are supervised by `RTRQ` throughout. Reversing off a
 loaded stop is slow by design - the leash caps position error, which caps the drive's restoring
 effort - so a phase that has not set off within `lead/HVEL + 2 x HSTL + SLACK` (4500 ms at the
 defaults) is called blocked, on the backoffs as well as the seeks. **MIT keeps the rule it was
@@ -671,7 +678,7 @@ mount targets onto the measured midpoint. See the coordinate transform below.
 | `HSTL` | 1000 ms | How long an axis must move less than `HDLT`, while motion is still commanded, before it counts as having reached its stop |
 | `HDLT` | 0.1 deg | Movement below this over the `HSTL` window counts as stopped |
 | `HTOL` | 3.0 deg | How far measured stop-to-stop travel may differ from twice the mechanical limit before homing fails |
-| `HRTOL` | 0.5 deg | How closely two approaches to the same stop must agree. Answers "was that a real endpoint", where `HTOL` answers "is the axis obstructed". **Also the minimum travel a Pos-Vel phase must make before its dwell counts** - `init()` guarantees it is smaller than the backoff distance, so a reseek can always satisfy it. `A30` |
+| `HRTOL` | 0.5 deg | How closely two approaches to the same stop must agree. Answers "was that a real endpoint", where `HTOL` answers "is the axis obstructed". **Also the minimum travel a Pos-Vel phase must make before EITHER its dwell or its torque confirmation counts** - `init()` guarantees it is smaller than the backoff distance, so a reseek can always satisfy it. `A30` |
 
 **The coordinate transform, mount frame to motor frame.** Two functions, exact inverses,
 applied in exactly two places - `set_target()` on the way in, `get_feedback()` on the way out:

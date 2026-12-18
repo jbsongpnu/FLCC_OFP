@@ -5270,6 +5270,125 @@ aircraft.
 
 ---
 
+### A31 - the travel gate had a second door: residual torque, 2026-12-18
+
+**`A30` gated the dwell and left the torque path open.** The reasoning was that torque is
+independent evidence of contact. It is - but not about the stop the axis is heading for, if it
+is still leaning on the one behind it.
+
+#### A31.1 Roll homed on hardware; pitch found the hole
+
+**ROLL SUCCEEDED, and this is the first hardware validation of the `A30` correction.** Firmware
+`c6ccf9e9`, log `2026-12-18 18-22-13_Homing01.bin`: CW +34.58, CCW -25.01, travel 59.59 deg,
+midpoint +4.78, peak torque 0.105 Nm, homing complete at 90.054 s, and the post-homing hold held
+to about +/-0.04 deg through the whole of pitch's attempt. The dwell-based endpoint correction
+works on real drives.
+
+**The midpoint is +4.78 deg, not near zero.** The mount's mechanical centre is offset from where
+it powered up, which is exactly what the search exists to find and what `GIMBAL-007` is about.
+
+**PITCH FAILED**, having completed SEEK_CW, BACKOFF_CW and RESEEK_CW normally:
+
+| time | phase | pos | cmd | torque |
+|---|---|---|---|---|
+| 110.374 | RESEEK_CW | 33.494 | 34.494 | +0.1978 |
+| 110.394 | RESEEK_CW | 33.494 | 34.494 | +0.2027 |
+| 110.414 | RESEEK_CW | 33.494 | 34.494 | +0.2076 |
+| 110.434 | **SEEK_CCW** | 33.517 | 32.517 | +0.2076 |
+| 110.454 | SEEK_CCW | 33.494 | 32.494 | +0.2125 |
+| 110.474 | FAULT | 33.517 | 32.517 | +0.2076 |
+
+About 50 ms after the reversal, with 0.023 deg of movement, the CW stop was accepted as the CCW
+endpoint. **`A30`'s separation check caught it** - the candidate was ~0 deg from the CW endpoint -
+so the aircraft faulted safely instead of backing off into its own stop. That check doing its job
+is the only reason this is a bug report rather than a second overtorque event.
+
+#### A31.2 The counters were reset. The samples were fresh.
+
+`homing_set_phase()` calls `torque_confirm_reset_all()`, so nothing was inherited from RESEEK_CW.
+**Five NEW readings of the residual contact confirmed `HTRQ` in about 50 ms** at the drives'
+roughly 100 Hz answer rate - GIMB's 50 Hz logging cannot resolve the individual samples, but the
+window is right. The stationary test below the confirmation then passed, because the axis really
+was stationary. Both halves of the torque path were satisfied by an axis that had gone nowhere.
+
+**Torque at the stop being LEFT is evidence about that stop.** What makes a reading evidence
+about the next stop is that the axis went there first.
+
+#### A31.3 The correction
+
+**The travel prerequisite now covers both paths.** Neither the dwell nor the torque confirmation
+may accept an endpoint until the axis has travelled `HRTOL` in the commanded direction since the
+phase began. **And the torque evidence is dropped at the moment the gate opens**, for the same
+reason `A30` re-armed the dwell there: every sample in the counter was taken while the axis leaned
+on the stop it has only now left, and letting them count would hand back exactly what the gate
+took away.
+
+**THIS IS NOT A TORQUE PROTECTION AND MUST NOT BE READ AS ONE.** The gate decides what counts as
+an ENDPOINT. Nothing about what bounds a push has changed, and the exact picture matters:
+
+| while the gate is shut | what supervises the pushing axis |
+|---|---|
+| SEEK_CW / SEEK_CCW / RESEEK_* | **the 4500 ms start window, and nothing else** |
+| BACKOFF_CW / BACKOFF_CCW | the start window **and** the contact-release check, 500 ms at `HTRQ` |
+| the other two axes, throughout | `RTRQ` supervision, as always |
+
+**`RTRQ` supervision does not watch the homing axis during its own homing.** `homing_in_seek()`
+covers all six phases, and `run_torque_watch()` skips `_homing_axis` while it is true. That is
+PRE-EXISTING and deliberate - contact is the point of a seek - and `A31` neither tightens nor
+weakens it. But it means the honest answer to "what stops a blocked axis pushing" during a seek is
+the 4500 ms window, not an overtorque limit. A genuine obstruction fails in 4.5 s rather than
+after a 62 s sweep, which is the improvement; it is not the verified torque protection
+`GIMBAL-006` is still open for.
+
+Unchanged by `A31`: `HTRQ` 0.2, `RTRQ` 0.6, `HVEL` 2, `HRTOL` 0.5, the 4500 ms window, the travel
+plausibility bounds, MIT, and the GCS compatibility work.
+
+#### A31.4 Verification
+
+**The defect reproduces against the Rev2 binary** - `--stall-torque 0.25 --reversal-stick 300
+--reversal-torque hold`, which holds an axis for 300 ms after a reversal with the contact torque
+still reading:
+
+```
+[31.121] PNUGimbal: roll endpoint at 0.246 Nm, 30.72 deg    <- RESEEK_CW takes the CW stop
+[31.207] PNUGimbal: roll endpoint at 0.246 Nm, 30.72 deg    <- SEEK_CCW takes THE SAME POSITION
+[31.207] CRIT PNUGimbal: roll CCW at 30.72 is 0.0 from CW, need 50.0-63.0
+```
+
+86 ms apart, five fresh samples at the fake's 50 Hz - the aircraft's ~50 ms at ~100 Hz.
+
+**With the fix, the same plant completes**: roll, pitch and yaw all homed, travel 61.4 / 61.4 /
+41.4, mid -0.0, RUN at 193.3 s - and the genuine endpoints were still found by the TORQUE path at
+0.246 Nm, so gating it has not disabled it.
+
+#### A31.5 The matrix, re-run against the gated build
+
+Serialized, one run per `vcan0`, explicit wall-clock timeout, terminal state detected from the
+statustext rather than from an exit code. All eight `A30` cases plus the new one:
+
+| | case | plant | result | `A30` |
+|---|---|---|---|---|
+| A | normal, torque at the stop | `0.25` | COMPLETED 189.8 s | 189.7 |
+| B | stationary 1500 ms after each reversal | `0.11 stick 1500` | COMPLETED 216.4 s | 216.1 |
+| C | blocked for ever after reversal | `0.11 stick -1` | `did not release CW stop in 4500 ms`, 34.7 s | 34.7 |
+| D | genuine endpoint BELOW `HTRQ` | `0.11` | COMPLETED 198.3 s | 198.3 |
+| E | contact never releases | `0.25 stick 5000 hold` | `still 0.246 Nm after backoff`, 30.1 s | 30.1 |
+| F | obstruction short of the stop | `0.11 travel -1:30` | `CCW 31.6 from CW, need 50.0-63.0`, 49.2 s | 49.3 |
+| G | reconfirm after backoff | `0.11 stick 600` | COMPLETED 205.3 s | 205.6 |
+| H | boots on the stop it must seek | `0.11 travel -60:0` | `did not set off CW in 4500 ms`, 18.5 s | 18.5 |
+| **I** | **residual torque at the reversal** | **`0.25 stick 300 hold`** | **COMPLETED 193.3 s** | **reproduces the defect pre-fix** |
+
+**D is the case that proves gating the torque path has not made the dwell carry everything
+improperly, and E is the case that answers the brief's third requirement directly:** there the
+axis never travels at all, so the gate stays shut for the whole phase, and the backoff
+contact-release check still fires at 30.1 s. The gate does not suppress it.
+
+**B and I together are the pair that matters.** Both stall after a reversal; B at a tenth of
+`HTRQ` and I at more than `HTRQ`. Before this change the first completed and the second produced a
+false endpoint. Now both complete, and the difference between them no longer decides anything.
+
+195 unit tests (+4) and 153 Python tests pass.
+
 ### A30 - stage 5 meets the hardware: a parameter conflict, then a false endpoint, 2026-12-18
 
 **Two separate faults on the first two hardware boots with `CAN_Dn_PNU_HOME = 1`.** The first

@@ -4,6 +4,42 @@ Version history and verification record for the PNU-KAL FLCC OFP development bra
 newest first. The active status and plan are in `README.md`; the issue register is in
 `ISSUES.md`.
 
+## AP_PNUGimbal, 2026-12-18 - the travel gate now covers the torque path too
+
+**Roll homed on hardware, which validates the previous entry's correction on real drives:** CW
++34.58, CCW -25.01, travel 59.59 deg, midpoint +4.78, peak torque 0.105 Nm, complete at 90.054 s,
+and the post-homing hold stayed within about +/-0.04 deg throughout.
+
+**Pitch then found the half of the gate that was missing.** The previous change gated the
+angle-only dwell and left the torque confirmation open, on the reasoning that torque is
+independent evidence of contact. It is - but not about the stop an axis is heading for while it
+is still pressed against the one behind it. Pitch entered SEEK_CCW at 0.2076 Nm on the CW stop,
+and five FRESH samples of that residual contact confirmed `HTRQ` about 50 ms later with 0.023 deg
+of movement. The confirmation counters ARE reset at the phase change, so nothing was inherited;
+the readings were new, and the stationary test passed because the axis really was stationary.
+
+The separation check added in the previous entry rejected the candidate - zero degrees from the
+CW endpoint - so the aircraft faulted safely rather than backing off into its own stop.
+
+**Neither path may now accept an endpoint before the axis has travelled `HRTOL` in the commanded
+direction, and the torque evidence is dropped when the gate opens** - every sample in the counter
+was taken while leaning on the stop just left.
+
+**This is not a torque protection, and nothing about what bounds a push has changed.** During a
+seek the pushing axis is supervised by the 4500 ms start window and nothing else - `RTRQ` has
+never watched the homing axis during its own homing, which is pre-existing and deliberate because
+contact is the point of a seek. A backoff adds the contact-release check; the other two axes are
+supervised by `RTRQ` throughout. So a blocked axis now fails in 4.5 s instead of after a 62 s
+sweep, which is an improvement and NOT the verified torque protection `GIMBAL-006` wants.
+`HTRQ`, `RTRQ`, `HVEL`, `HRTOL`, the 4500 ms window, the plausibility bounds, MIT and the GCS work
+are all unchanged.
+
+The defect reproduces against the previous binary - SEEK_CCW accepting the same position
+RESEEK_CW had just accepted, 86 ms later - and the same plant now completes homing on all three
+axes with genuine endpoints still found by the torque path. PNU_OFP V5.1.31 unchanged. See `A31`.
+
+---
+
 ## AP_PNUGimbal, 2026-12-18 - a stop is not an endpoint until the axis has left the last one
 
 **The first two hardware boots with homing enabled found two faults, and neither was in the
