@@ -259,17 +259,42 @@ bool AP_PNUGimbal_Backend::homing_endpoint_reached(uint8_t axis, bool positive)
     }
 
     // A30.  AFTER homing_stalled(), which owns the dwell reference and must see every
-    // frame, and BEFORE the dwell is allowed to mean anything.
+    // frame, and BEFORE either path is allowed to mean anything.
+    const bool travel_was_seen = _homing_travel_seen;
     homing_update_travel(axis, positive);
 
-    // THE GATE.  An angle-only dwell is evidence that the axis has STOPPED; on its own it
-    // says nothing about whether it ever started, and a Pos-Vel axis resting on the stop it
-    // was just told to leave satisfies it perfectly.  Torque is the other half of the
-    // evidence and is checked below; this path has no torque, so it must have travel.
+    // A31.  THE GATE COVERS BOTH PATHS, and in A30 it did not.
+    //
+    // A30 gated the dwell and left the torque path open, on the reasoning that torque was
+    // independent evidence.  IT IS NOT, IMMEDIATELY AFTER A REVERSAL.  On 2026-12-18 pitch
+    // entered SEEK_CCW still pressed against the CW stop at 0.2076 Nm, and five FRESH
+    // samples of that residual contact - the counters ARE reset at the phase change, so
+    // these were new readings, not inherited ones - confirmed HTRQ about 50 ms later at the
+    // drives' roughly 100 Hz answer rate.  The axis had not moved, so the stationary test
+    // below passed too, and the CW stop was accepted as the CCW endpoint.
+    //
+    // Torque at the stop you are leaving is evidence about the stop you are LEAVING.  What
+    // makes a reading evidence about the NEXT stop is that the axis went there first.
     //
     // MIT is untouched above: there the frame itself bounds the push, the axis is not
     // leashed off a loaded stop, and the rule it was flown with still holds.
-    if (stalled && _homing_travel_seen) {
+    //
+    // THIS IS NOT A TORQUE PROTECTION.  RTRQ supervision, the backoff contact-release check
+    // and the 4500 ms start window are all untouched and all still run while this gate is
+    // shut - which is what bounds the push if the axis never sets off at all.
+    if (!_homing_travel_seen) {
+        return false;
+    }
+    if (!travel_was_seen) {
+        // The gate has just opened THIS TICK.  Drop the torque evidence with it: every
+        // sample in the counter was taken while the axis leaned on the stop it has only
+        // now left, and letting those count would hand back exactly what the gate took.
+        // The dwell reference is re-armed by homing_update_travel() for the same reason.
+        torque_confirm_reset(axis);
+        return false;
+    }
+
+    if (stalled) {
         // A30.  SAY SO.  The dwell path used to accept an endpoint in complete silence -
         // the torque path below has always announced itself - so a log showed a phase
         // change with nothing to say which of the two had caused it, and the 2026-12-18

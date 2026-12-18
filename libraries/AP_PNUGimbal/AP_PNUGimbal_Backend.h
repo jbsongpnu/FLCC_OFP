@@ -305,6 +305,13 @@
 // five times the 0.1 deg HDLT the dwell judges movement by.
 //
 // The hardware false endpoint of 2026-12-18 travelled 0.049 deg - a tenth of this.
+//
+// A31.  THE PREREQUISITE COVERS THE TORQUE PATH TOO.  A30 gated the dwell alone and left
+// torque as independent evidence; the same day, pitch entered SEEK_CCW still pressed on the
+// CW stop at 0.2076 Nm and five FRESH samples of that residual contact confirmed HTRQ about
+// 50 ms later, with the axis stationary, so the CW stop was accepted as the CCW endpoint.
+// Torque at the stop being left is evidence about THAT stop.  Neither path may accept until
+// the axis has gone somewhere, and the torque evidence is dropped when the gate opens.
 #define AP_PNUGIMBAL_HOMING_TRAVEL_THRESH(reconfirm_rad) (reconfirm_rad)
 
 // GIMBAL-005a stage 5 rev 2, A30.  HOW LONG AN AXIS MAY TAKE TO SET OFF.  Reversing away

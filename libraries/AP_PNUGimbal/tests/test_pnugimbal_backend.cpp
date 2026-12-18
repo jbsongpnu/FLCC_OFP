@@ -4008,3 +4008,100 @@ TEST_F(PNUGimbalStage5, S5_28_EndpointSeparationBoundsArePerAxis)
     // a roll-sized separation on the yaw axis is the PNU_PMAX signature again
     EXPECT_FALSE(b.plausible(AP_PNUGIMBAL_AXIS_YAW, 60.0f, min_deg, max_deg));
 }
+
+// ---------------------------------------------------------------------------------------
+// A31 : the travel prerequisite covers the TORQUE path too.
+//
+// 2026-12-18, pitch, firmware c6ccf9e9.  RESEEK_CW ended pressed against the CW stop at
+// 0.2076 Nm.  SEEK_CCW began, the axis did not move, and five FRESH samples of that
+// residual contact confirmed HTRQ about 50 ms later - the counters ARE reset at the phase
+// change, so these were new readings.  The stationary test passed because the axis really
+// was stationary, and the CW stop was accepted as the CCW endpoint.
+//
+// homing_endpoint_reached() cannot link here (A29.11), so these cover the pure halves: that
+// the counter is reset when the gate opens, and that residual samples alone cannot fill it.
+// ---------------------------------------------------------------------------------------
+
+TEST_F(PNUGimbalStage5, S5_29_ResidualTorqueAloneFillsTheCounterInFiveFrames)
+{
+    // the defect's precondition, stated as a measurement: 0.2076 Nm against HTRQ 0.2 fills
+    // the confirmation in five distinct frames and nothing about position is consulted
+    b.reset_torque(AP_PNUGIMBAL_AXIS_PITCH);
+    for (uint32_t f = 1; f <= 4; f++) {
+        b.set_fb_torque(AP_PNUGIMBAL_AXIS_PITCH, 0.2076f, f);
+        EXPECT_FALSE(b.confirm_torque(AP_PNUGIMBAL_AXIS_PITCH, 0.2f)) << "frame " << f;
+    }
+    b.set_fb_torque(AP_PNUGIMBAL_AXIS_PITCH, 0.2076f, 5);
+    EXPECT_TRUE(b.confirm_torque(AP_PNUGIMBAL_AXIS_PITCH, 0.2f))
+        << "five frames of residual contact confirm HTRQ - which is why the gate must "
+           "come first, not why the threshold is wrong";
+}
+
+TEST_F(PNUGimbalStage5, S5_30_OpeningTheGateDropsTorqueGatheredBeforeDeparture)
+{
+    // Four samples of residual contact accumulated while still on the old stop, then the
+    // axis sets off.  Those four must not survive: one more sample after departure must
+    // NOT complete a confirmation.
+    b.set_posvel_homing(true);
+    b.set_reconfirm_tol_deg(0.5f);
+    b.clear_travel_seen();
+    b.set_phase_start_deg(33.5f);
+    b.reset_torque(AP_PNUGIMBAL_AXIS_PITCH);
+
+    for (uint32_t f = 1; f <= 4; f++) {
+        b.set_fb_torque(AP_PNUGIMBAL_AXIS_PITCH, 0.2076f, f);
+        b.confirm_torque(AP_PNUGIMBAL_AXIS_PITCH, 0.2f);
+    }
+    EXPECT_EQ(4u, b.torque_count(AP_PNUGIMBAL_AXIS_PITCH));
+
+    // departure: this is what homing_endpoint_reached() does on the opening tick
+    b.set_feedback_at(AP_PNUGIMBAL_AXIS_PITCH, 32.9f, 1, AP_HAL::millis());
+    b.update_travel(AP_PNUGIMBAL_AXIS_PITCH, false);
+    ASSERT_TRUE(b.travel_seen());
+    b.reset_torque(AP_PNUGIMBAL_AXIS_PITCH);
+    EXPECT_EQ(0u, b.torque_count(AP_PNUGIMBAL_AXIS_PITCH));
+
+    b.set_fb_torque(AP_PNUGIMBAL_AXIS_PITCH, 0.2076f, 5);
+    EXPECT_FALSE(b.confirm_torque(AP_PNUGIMBAL_AXIS_PITCH, 0.2f))
+        << "evidence from the stop being left must not confirm the stop being sought";
+}
+
+TEST_F(PNUGimbalStage5, S5_31_TheGateIsShutAtTheHardwarePitchDisplacement)
+{
+    // GIMB, 110.414 -> 110.454 : the axis moved 0.023 deg while the command reversed.  Far
+    // below HRTOL, so neither path may accept whatever the torque reads.
+    b.set_posvel_homing(true);
+    b.set_reconfirm_tol_deg(0.5f);
+    b.clear_travel_seen();
+    b.set_phase_start_deg(33.517f);
+    b.set_feedback_at(AP_PNUGIMBAL_AXIS_PITCH, 33.494f, 1, AP_HAL::millis());
+    b.update_travel(AP_PNUGIMBAL_AXIS_PITCH, false);
+    EXPECT_FALSE(b.travel_seen());
+
+    // and the torque that was present is real, and still not evidence about this stop
+    b.reset_torque(AP_PNUGIMBAL_AXIS_PITCH);
+    for (uint32_t f = 1; f <= 5; f++) {
+        b.set_fb_torque(AP_PNUGIMBAL_AXIS_PITCH, 0.2125f, f);
+        b.confirm_torque(AP_PNUGIMBAL_AXIS_PITCH, 0.2f);
+    }
+    EXPECT_FALSE(b.travel_seen()) << "a confirmed torque does not open the travel gate";
+}
+
+TEST_F(PNUGimbalStage5, S5_32_RTRQSupervisionIsNotTheGateAndIsUnchanged)
+{
+    // The gate is about ACCEPTING AN ENDPOINT.  It must not be read as a torque limit, and
+    // the independent supervision that bounds the push is a different threshold entirely.
+    b.set_posvel_homing(true);
+    b.reset_torque(AP_PNUGIMBAL_AXIS_PITCH);
+    for (uint32_t f = 1; f <= 5; f++) {
+        b.set_fb_torque(AP_PNUGIMBAL_AXIS_PITCH, 0.2076f, f);
+        b.confirm_torque(AP_PNUGIMBAL_AXIS_PITCH, 0.2f);
+    }
+    // the same samples against RTRQ, which is what supervision uses outside a seek
+    b.reset_torque(AP_PNUGIMBAL_AXIS_PITCH);
+    for (uint32_t f = 10; f <= 14; f++) {
+        b.set_fb_torque(AP_PNUGIMBAL_AXIS_PITCH, 0.2076f, f);
+        EXPECT_FALSE(b.confirm_torque(AP_PNUGIMBAL_AXIS_PITCH, 0.6f))
+            << "0.2076 Nm is nowhere near RTRQ and must not read as an abnormal load";
+    }
+}
