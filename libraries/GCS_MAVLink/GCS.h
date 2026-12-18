@@ -1145,6 +1145,7 @@ private:
 
     // -------------------------------------------------------------------------
     // Declare extra additional functions
+    bool pnu_tm5_should_transmit() const;                           // PNU : TM5 is gated on AVOID_ENABLE
     void send_message_flcc_gcs_object_avoidance_status() const;		// PNU : Send object avoidance status to GCS with Mavlink Message
     void send_message_flcc_gcs_sar_status() const;                  // PNU : Send SAR status to GCS with Mavlink Message (TM50)
     void send_message_flcc_gcs_ecu_mode_status() const;             // PNU : Send ECU mode status to GCS (TM60)

@@ -6880,6 +6880,14 @@ bool GCS_MAVLINK::try_send_message(const enum ap_message id)
 
 #if HAL_PROXIMITY_ENABLED && AP_AVOIDANCE_ENABLED
     case MSG_OBJECT_AVOIDANCE_STATUS:
+        // PNU : gated HERE rather than at the userhook that queues it, so that a ground
+        // station asking for 51005 by SET_MESSAGE_INTERVAL cannot route around the
+        // check.  Returning true rather than false reports the message as dealt with:
+        // false means "no buffer space, try again", which would spin on a message that
+        // is never going to be sent.
+        if (!pnu_tm5_should_transmit()) {
+            break;
+        }
         CHECK_PAYLOAD_SIZE(SYS_ICD_FLCC_GCS_OBJECT_AVOIDANCE_STATUS);
         send_message_flcc_gcs_object_avoidance_status();
         break;

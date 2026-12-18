@@ -549,6 +549,29 @@ void GCS_MAVLINK::handle_gcs_flcc_ecu_energy_cfg(const mavlink_message_t &msg)
 
 #if HAL_PROXIMITY_ENABLED && AP_AVOIDANCE_ENABLED
 // -------------------------------------------------------------------------
+// May TM5 51005 be transmitted at all?
+// -------------------------------------------------------------------------
+//
+// AVOID_ENABLE == 0 means the operator has turned object avoidance off, and a status
+// message about a function that is not running is 10 Hz of link bandwidth spent saying
+// nothing.  On a standard ground station it costs more than that: 51005 is not in the
+// common dialect, so every frame is counted as a lost packet rather than ignored, and
+// the reported link quality falls by roughly the share of the packet rate it occupies.
+//
+// READ LIVE, NOT CACHED.  AC_Avoid::enabled() tests the parameter itself, so turning
+// avoidance on or off takes effect on the next medium loop with no reboot - which is
+// what an operator toggling it on the bench expects.
+//
+// A NULL AC_Avoid SUPPRESSES.  With no avoidance object there is no avoidance, and the
+// sender would have nothing true to report; the pre-existing null check inside the
+// sender takes the same view of a missing proximity driver.
+bool GCS_MAVLINK::pnu_tm5_should_transmit(void) const
+{
+    const AC_Avoid *avoid = AP::ac_avoid();
+    return (avoid != nullptr) && avoid->enabled();
+}
+
+// -------------------------------------------------------------------------
 // Send object avoidance status to GCS (TM5 / msg 51005)
 // -------------------------------------------------------------------------
 void GCS_MAVLINK::send_message_flcc_gcs_object_avoidance_status() const
