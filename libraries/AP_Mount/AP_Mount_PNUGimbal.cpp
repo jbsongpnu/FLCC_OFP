@@ -9,6 +9,7 @@
 #include <GCS_MAVLink/GCS.h>
 
 #include <AP_PNU_CAN/AP_PNU_CAN.h>
+#include <RC_Channel/RC_Channel.h>
 
 extern const AP_HAL::HAL& hal;
 
@@ -22,6 +23,10 @@ void AP_Mount_PNUGimbal::update()
     AP_Mount_Backend::update();
 
     update_mnt_target();
+
+    // GIMBAL-012.  Before the neutral substitution below, because an axis with no channel
+    // is not a neutral request and must not be turned into one.
+    apply_absent_rc_defaults();
 
     // GIMBAL-005a stage 5.  THE STOCK NEUTRAL ANGLES DO NOT REACH THIS MOUNT.
     //
@@ -64,6 +69,80 @@ bool AP_Mount_PNUGimbal::uses_stock_neutral() const
         return true;
     }
     return false;
+}
+
+// GIMBAL-012.  ZERO IS NOT "NO INPUT" IN STOCK RC TARGETING - IT IS MID-STICK.
+//
+// AP_Mount_Backend::get_rc_input() returns 0 for an axis with no RC_n_OPTION assigned, and
+// update_mnt_target_from_rc_target() feeds that straight into
+//
+//     angle = (in + 1) * 0.5 * (max - min) + min
+//
+// which is the MIDPOINT OF THE CONFIGURED RANGE.  For a symmetric range that is zero and
+// nobody notices.  For MNT1_PITCH_MIN/MAX of -90/+30 - the ArduPilot default - it is -30,
+// and on 2026-12-18 this mount's pitch ramped there at SLEW and held against its stop
+// until RTRQ faulted the vehicle.  Roll and yaw sat still through the same flight only
+// because their ranges happened to be symmetric.
+//
+// So for THIS mount an unassigned axis means "point at nothing in particular", and the
+// answer to that is zero: roll and pitch earth-frame, yaw body-frame.  That is the antenna
+// pointing straight ahead and staying there while the aircraft moves under it.
+//
+// WHAT THIS IS NOT.  It is not NEUTRAL mode - that is a mechanical position with
+// stabilisation switched off, and the whole point here is that roll and pitch stay
+// stabilised by the existing AP_Mount path, untouched.  It is not a failsafe: an axis
+// whose channel IS assigned and reading nothing is an RC failure, and the existing
+// in_rc_failsafe() and MNT1_OPTIONS NEUTRAL_ON_RC_FS behaviour is left to handle it,
+// unchanged.  And it is PER AXIS, so a mount with pitch on a knob and nothing on roll or
+// yaw keeps its working pitch.
+void AP_Mount_PNUGimbal::apply_absent_rc_defaults()
+{
+    if (get_mode() != MAV_MOUNT_MODE_RC_TARGETING) {
+        return;                 // MAVLink, GPS, sysid and home targeting are untouched
+    }
+    if (mnt_target.target_type != MountTargetType::ANGLE) {
+        // MNT1_RC_RATE > 0 makes RC targeting a RATE source, where an unassigned axis
+        // already produces zero rate and holds position.  There is nothing to fix.
+        return;
+    }
+
+    if (!rc_channel_assigned(_instance, 0)) {
+        mnt_target.angle_rad.roll = 0.0f;
+        mnt_target.angle_rad.roll_is_ef = true;     // earth frame: hold level
+    }
+    if (!rc_channel_assigned(_instance, 1)) {
+        mnt_target.angle_rad.pitch = 0.0f;
+        mnt_target.angle_rad.pitch_is_ef = true;    // earth frame: hold level
+    }
+    if (!rc_channel_assigned(_instance, 2)) {
+        mnt_target.angle_rad.yaw = 0.0f;
+        mnt_target.angle_rad.yaw_is_ef = false;     // body frame: straight ahead
+    }
+}
+
+// Asks the same question get_rc_input() asks, and only that one: IS A CHANNEL ASSIGNED.
+// Whether an assigned channel is currently reading anything is a different question with a
+// different answer, and it belongs to the failsafe path.
+bool AP_Mount_PNUGimbal::rc_channel_assigned(uint8_t instance, uint8_t axis)
+{
+    RC_Channel::AUX_FUNC fn;
+    switch (axis) {
+    case 0:
+        fn = (instance == 0) ? RC_Channel::AUX_FUNC::MOUNT1_ROLL
+                             : RC_Channel::AUX_FUNC::MOUNT2_ROLL;
+        break;
+    case 1:
+        fn = (instance == 0) ? RC_Channel::AUX_FUNC::MOUNT1_PITCH
+                             : RC_Channel::AUX_FUNC::MOUNT2_PITCH;
+        break;
+    case 2:
+        fn = (instance == 0) ? RC_Channel::AUX_FUNC::MOUNT1_YAW
+                             : RC_Channel::AUX_FUNC::MOUNT2_YAW;
+        break;
+    default:
+        return false;
+    }
+    return rc().find_channel_for_option(fn) != nullptr;
 }
 
 // called by the base class once it has a target for us

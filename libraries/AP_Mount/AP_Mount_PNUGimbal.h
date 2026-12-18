@@ -62,6 +62,12 @@ public:
     // GIMBAL-005a stage 5.  True when stock AP_Mount would point this mount with
     // MNT1_NEUTRAL_X/Y/Z, which this backend substitutes away - see the .cpp.
     bool uses_stock_neutral() const;
+
+    // GIMBAL-012.  Substitute a ZERO ANGLE for any axis that RC targeting has no channel
+    // for, per axis and only in RC targeting.  See the .cpp for why mid-stick is not a
+    // safe default on an asymmetric range.
+    void apply_absent_rc_defaults();
+    static bool rc_channel_assigned(uint8_t instance, uint8_t axis);
     void update() override;
     bool healthy() const override;
 
