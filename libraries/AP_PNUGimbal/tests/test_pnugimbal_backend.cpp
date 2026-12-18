@@ -260,6 +260,31 @@ public:
     void ramp_reset(uint8_t axis) { homing_ramp_reset(axis); }
     void ramp(uint8_t axis, bool positive) { homing_ramp(axis, positive); }
     float ramp_cmd_deg(void) const { return degrees(_homing_ramp_rad); }
+
+    // A30 : the directional travel gate and the endpoint plausibility bounds.  Both are
+    // pure - no GCS, no transmit - so unlike homing_endpoint_reached() they run here.
+    void set_phase_start_deg(float deg) { _phase_start_angle_rad = radians(deg); }
+    void set_reconfirm_tol_deg(float deg) { _homing_reconfirm_tol_rad = radians(deg); }
+    void set_range_tol_deg(float deg) { _homing_range_tol_rad = radians(deg); }
+    void set_stall_ms(uint32_t ms) { _homing_stall_ms = ms; }
+    void set_mech_limit_deg(uint8_t axis, float deg) { _mech_limit_rad[axis] = radians(deg); }
+    void set_margin_deg(float deg) { _operating_margin_rad = radians(deg); }
+    void clear_travel_seen(void) { _homing_travel_seen = false; }
+    bool travel_seen(void) const { return homing_travel_seen(); }
+    void update_travel(uint8_t axis, bool positive) { homing_update_travel(axis, positive); }
+    uint32_t start_timeout_ms(void) const { return homing_start_timeout_ms(); }
+    uint32_t stall_ref_ms(void) const { return _stall_ref_ms; }
+    float stall_ref_deg(void) const { return degrees(_stall_ref_angle_rad); }
+    void set_stall_ref(float deg, uint32_t ms) { _stall_ref_angle_rad = radians(deg); _stall_ref_ms = ms; }
+    bool plausible(uint8_t axis, float sep_deg, float &min_deg, float &max_deg) const
+    {
+        float min_rad = 0.0f;
+        float max_rad = 0.0f;
+        const bool ok = homing_travel_plausible(axis, radians(sep_deg), min_rad, max_rad);
+        min_deg = degrees(min_rad);
+        max_deg = degrees(max_rad);
+        return ok;
+    }
     float cmd_vel_degs(uint8_t axis) const
     {
         return degrees(_axis[axis].commanded.velocity_rads);
@@ -2068,7 +2093,7 @@ TEST(PNUGimbalBench, B25_TheBuiltProfileIsTheOneItClaimsToBe)
     // nothing about the trajectory arithmetic.
     EXPECT_FLOAT_EQ(10.0f, Bench::AMPLITUDE_DEG);
     EXPECT_FLOAT_EQ(5.0f, Bench::HALF_AMP_DEG);
-    EXPECT_EQ(2000U, Bench::SETTLE_MS);
+    EXPECT_EQ(2000U, +Bench::SETTLE_MS);   // unary + : gtest binds by reference
     // and the period arithmetic is untouched by the selection
     EXPECT_NEAR(22.2144f, Bench::period_s(2.0f), 0.001f);
 }
@@ -3793,4 +3818,193 @@ TEST_F(PNUGimbalStage5, S5_18_MITHomingStillUsesTheAngleOnlyTestAlone)
     EXPECT_FALSE(b.posvel_homing()) << "MIT must keep Appendix 1 item 4 unchanged";
     b.set_posvel_homing(true);
     EXPECT_TRUE(b.posvel_homing());
+}
+
+// ---------------------------------------------------------------------------------------
+// A30 : the directional travel gate, and the endpoint plausibility bounds.
+//
+// The 2026-12-18 hardware run is the subject.  Roll entered SEEK_CCW resting on the CW stop
+// at +34.583 deg, moved 0.049 deg in 1000 ms - the whole HSTL dwell - with torque at a fifth
+// of HTRQ, and the dwell called it the opposite endpoint.  BACKOFF_CCW then pushed back into
+// the stop it had never left and the contact-release check faulted at 0.2027 Nm.
+//
+// REACHABILITY, as A29.11 drew it.  homing_endpoint_reached() and the phase machine call
+// GCS_SEND_TEXT and cannot link here; these tests cover the two pure halves the gate is
+// built from, and SITL covers their integration.  A helper passing is not the gate passing.
+// ---------------------------------------------------------------------------------------
+
+TEST_F(PNUGimbalStage5, S5_19_TravelGateRejectsTheHardwareFalseEndpoint)
+{
+    b.set_posvel_homing(true);
+    b.set_reconfirm_tol_deg(0.5f);
+    b.clear_travel_seen();
+
+    // the phase began on the CW stop, and SEEK_CCW asks for the negative direction
+    b.set_phase_start_deg(34.583f);
+    b.set_feedback_at(AP_PNUGIMBAL_AXIS_ROLL, 34.534f, 1, AP_HAL::millis());
+    b.update_travel(AP_PNUGIMBAL_AXIS_ROLL, false);
+    EXPECT_FALSE(b.travel_seen())
+        << "0.049 deg is a tenth of HRTOL and must not satisfy the gate";
+}
+
+TEST_F(PNUGimbalStage5, S5_20_TravelGateIsSignedNotAbsolute)
+{
+    b.set_posvel_homing(true);
+    b.set_reconfirm_tol_deg(0.5f);
+    b.clear_travel_seen();
+    b.set_phase_start_deg(34.583f);
+
+    // THE WRONG WAY, and further than the threshold.  A drive unwinding against the stop it
+    // leans on creeps like this; it is not an approach to the opposite stop.
+    b.set_feedback_at(AP_PNUGIMBAL_AXIS_ROLL, 36.583f, 1, AP_HAL::millis());
+    b.update_travel(AP_PNUGIMBAL_AXIS_ROLL, false);
+    EXPECT_FALSE(b.travel_seen()) << "2 deg the wrong way is not 2 deg of approach";
+
+    // and the same distance the right way does satisfy it
+    b.set_feedback_at(AP_PNUGIMBAL_AXIS_ROLL, 32.583f, 2, AP_HAL::millis());
+    b.update_travel(AP_PNUGIMBAL_AXIS_ROLL, false);
+    EXPECT_TRUE(b.travel_seen());
+}
+
+TEST_F(PNUGimbalStage5, S5_21_TravelGateOpensExactlyAtHRTOL)
+{
+    b.set_posvel_homing(true);
+    b.set_reconfirm_tol_deg(0.5f);
+
+    // just short
+    b.clear_travel_seen();
+    b.set_phase_start_deg(0.0f);
+    b.set_feedback_at(AP_PNUGIMBAL_AXIS_ROLL, 0.49f, 1, AP_HAL::millis());
+    b.update_travel(AP_PNUGIMBAL_AXIS_ROLL, true);
+    EXPECT_FALSE(b.travel_seen());
+
+    // at the threshold
+    b.clear_travel_seen();
+    b.set_feedback_at(AP_PNUGIMBAL_AXIS_ROLL, 0.5f, 2, AP_HAL::millis());
+    b.update_travel(AP_PNUGIMBAL_AXIS_ROLL, true);
+    EXPECT_TRUE(b.travel_seen());
+}
+
+TEST_F(PNUGimbalStage5, S5_22_TheReseekBackoffAlwaysSatisfiesTheGate)
+{
+    // init() refuses a configuration where HRTOL is not smaller than the backoff distance,
+    // so the shortest legitimate seek - a RESEEK, which travels one backoff - can always
+    // open the gate.  Yaw is the tight case: 2% of 40 deg is 0.8 deg against 0.5 deg.
+    b.set_posvel_homing(true);
+    b.set_reconfirm_tol_deg(0.5f);
+    b.configure(AP_PNUGIMBAL_AXIS_YAW, 20.0f, 1.0f);
+
+    const float backoff_deg = 2.0f * 20.0f * AP_PNUGIMBAL_HOMING_BACKOFF_FRAC;
+    EXPECT_GT(backoff_deg, 0.5f) << "init() guarantees this; if it fails the gate is wrong";
+
+    b.clear_travel_seen();
+    b.set_phase_start_deg(0.0f);
+    b.set_feedback_at(AP_PNUGIMBAL_AXIS_YAW, backoff_deg, 1, AP_HAL::millis());
+    b.update_travel(AP_PNUGIMBAL_AXIS_YAW, true);
+    EXPECT_TRUE(b.travel_seen());
+}
+
+TEST_F(PNUGimbalStage5, S5_23_TravelGateArmsTheDwellWhereTheAxisSetOff)
+{
+    // the dwell must not count time spent stationary BEFORE the axis started moving
+    b.set_posvel_homing(true);
+    b.set_reconfirm_tol_deg(0.5f);
+    b.clear_travel_seen();
+    b.set_phase_start_deg(10.0f);
+    b.set_stall_ref(10.0f, 1u);                   // a stale, long-running dwell
+
+    b.set_feedback_at(AP_PNUGIMBAL_AXIS_ROLL, 9.0f, 1, AP_HAL::millis());
+    b.update_travel(AP_PNUGIMBAL_AXIS_ROLL, false);
+    ASSERT_TRUE(b.travel_seen());
+    EXPECT_NEAR(9.0f, b.stall_ref_deg(), 1e-3) << "dwell reference moves to where we are";
+    EXPECT_GT(b.stall_ref_ms(), 1u) << "and the dwell clock restarts there";
+}
+
+TEST_F(PNUGimbalStage5, S5_24_TravelGateIgnoresInvalidFeedback)
+{
+    b.set_posvel_homing(true);
+    b.set_reconfirm_tol_deg(0.5f);
+    b.clear_travel_seen();
+    b.set_phase_start_deg(0.0f);
+    b.set_feedback_at(AP_PNUGIMBAL_AXIS_ROLL, 10.0f, 1, AP_HAL::millis());
+    b.clear_feedback(AP_PNUGIMBAL_AXIS_ROLL);
+    b.update_travel(AP_PNUGIMBAL_AXIS_ROLL, true);
+    EXPECT_FALSE(b.travel_seen()) << "a stale reading is not evidence of travel";
+}
+
+TEST_F(PNUGimbalStage5, S5_25_StartTimeoutIsBoundedAndBuiltFromExistingQuantities)
+{
+    // lead/HVEL + 2 x HSTL + SLACK.  At the shipped defaults: 500 + 2000 + 2000.
+    b.set_homing_vel(2.0f);
+    b.set_stall_ms(1000);
+    EXPECT_EQ(4500u, b.start_timeout_ms());
+
+    // it scales with the operator's own HVEL rather than fixing a number that suits one
+    b.set_homing_vel(10.0f);
+    EXPECT_EQ(4100u, b.start_timeout_ms());
+
+    // ...and with HSTL, because it exists to be comfortably longer than the dwell
+    b.set_homing_vel(2.0f);
+    b.set_stall_ms(2000);
+    EXPECT_EQ(6500u, b.start_timeout_ms());
+
+    // far below the sweep timeout it replaces for this question: 60 deg at HVEL 2 is 62 s
+    b.set_stall_ms(1000);
+    EXPECT_LT(b.start_timeout_ms(), 62000u);
+}
+
+TEST_F(PNUGimbalStage5, S5_26_StartTimeoutSurvivesAZeroApproachSpeed)
+{
+    // init() refuses HVEL <= 0, but the helper must not divide by it regardless
+    b.set_homing_vel(0.0f);
+    b.set_stall_ms(1000);
+    EXPECT_EQ(4000u, b.start_timeout_ms());
+}
+
+TEST_F(PNUGimbalStage5, S5_27_EndpointSeparationBounds)
+{
+    b.configure(AP_PNUGIMBAL_AXIS_ROLL, 30.0f, 1.0f);
+    b.set_margin_deg(5.0f);
+    b.set_reconfirm_tol_deg(0.5f);
+    b.set_range_tol_deg(3.0f);
+
+    float min_deg = 0.0f;
+    float max_deg = 0.0f;
+
+    // the bounds themselves: 2 x (30 - 5) = 50, and 60 + HTOL
+    EXPECT_TRUE(b.plausible(AP_PNUGIMBAL_AXIS_ROLL, 58.0f, min_deg, max_deg));
+    EXPECT_NEAR(50.0f, min_deg, 1e-3);
+    EXPECT_NEAR(63.0f, max_deg, 1e-3);
+
+    // THE HARDWARE CASE.  A CCW "endpoint" 0.05 deg from the CW one is not an endpoint,
+    // and this is caught when it is proposed rather than four phases later.
+    EXPECT_FALSE(b.plausible(AP_PNUGIMBAL_AXIS_ROLL, 0.05f, min_deg, max_deg));
+
+    // and the PNU_PMAX signature the check was written for, at about twice nominal
+    EXPECT_FALSE(b.plausible(AP_PNUGIMBAL_AXIS_ROLL, 120.0f, min_deg, max_deg));
+
+    // Just inside each boundary, NOT exactly on it.  2 x (radians(30) - radians(5)) and
+    // radians(50) are not bit-identical, so an exactly-on-the-bound assertion would be
+    // testing float rounding rather than the rule.  The same fuzz existed in VALIDATE
+    // before this helper was extracted from it; a tenth of a degree is far below HTOL.
+    EXPECT_TRUE(b.plausible(AP_PNUGIMBAL_AXIS_ROLL, 50.01f, min_deg, max_deg));
+    EXPECT_TRUE(b.plausible(AP_PNUGIMBAL_AXIS_ROLL, 62.99f, min_deg, max_deg));
+    EXPECT_FALSE(b.plausible(AP_PNUGIMBAL_AXIS_ROLL, 49.9f, min_deg, max_deg));
+    EXPECT_FALSE(b.plausible(AP_PNUGIMBAL_AXIS_ROLL, 63.1f, min_deg, max_deg));
+}
+
+TEST_F(PNUGimbalStage5, S5_28_EndpointSeparationBoundsArePerAxis)
+{
+    b.set_margin_deg(5.0f);
+    b.set_range_tol_deg(3.0f);
+    b.configure(AP_PNUGIMBAL_AXIS_YAW, 20.0f, 1.0f);
+
+    float min_deg = 0.0f;
+    float max_deg = 0.0f;
+    EXPECT_TRUE(b.plausible(AP_PNUGIMBAL_AXIS_YAW, 39.0f, min_deg, max_deg));
+    EXPECT_NEAR(30.0f, min_deg, 1e-3);
+    EXPECT_NEAR(43.0f, max_deg, 1e-3);
+
+    // a roll-sized separation on the yaw axis is the PNU_PMAX signature again
+    EXPECT_FALSE(b.plausible(AP_PNUGIMBAL_AXIS_YAW, 60.0f, min_deg, max_deg));
 }

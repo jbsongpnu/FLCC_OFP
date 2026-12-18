@@ -291,6 +291,42 @@
 // CONFIRM ON THE BENCH BEFORE A POWERED STOP: see GIMBAL-006 and the stage 5 hardware list.
 #define AP_PNUGIMBAL_HOMING_LEAD_DEG     (1.0f)
 
+// GIMBAL-005a stage 5 rev 2, A30.  THE DIRECTIONAL TRAVEL PREREQUISITE.  In Pos-Vel the
+// angle-only dwell may accept a stop only once the axis has actually gone somewhere in the
+// direction it was told to go, since this phase started.
+//
+// WHY A THRESHOLD AT ALL, AND WHY THIS ONE.  HRTOL is the distance two approaches to the
+// same stop may differ by and still be called the same stop, so it is already this
+// project's statement of "far enough apart to be a real difference in position" - and
+// init() ALREADY refuses a configuration in which it is not smaller than the backoff
+// distance, which is the shortest travel any seek phase legitimately makes.  So reusing it
+// costs no parameter and cannot make a RESEEK impossible to satisfy.  At the shipped
+// defaults it is 0.5 deg against a 1.2 deg roll backoff and a 0.8 deg yaw backoff, and
+// five times the 0.1 deg HDLT the dwell judges movement by.
+//
+// The hardware false endpoint of 2026-12-18 travelled 0.049 deg - a tenth of this.
+#define AP_PNUGIMBAL_HOMING_TRAVEL_THRESH(reconfirm_rad) (reconfirm_rad)
+
+// GIMBAL-005a stage 5 rev 2, A30.  HOW LONG AN AXIS MAY TAKE TO SET OFF.  Reversing away
+// from a loaded stop is not instant: the leash has to build before the drive sees the full
+// commanded error, and the contact has to release.  Waiting for the sweep timeout instead
+// would leave a genuinely blocked axis pushing for a minute - 62 s on a 60 deg axis at
+// HVEL 2 - so the start of a phase gets its own, much shorter, bound.
+//
+// EVERY TERM IS AN EXISTING QUANTITY, none of them invented here:
+//   - lead/HVEL      the time the leashed ramp needs to reach full commanded error
+//   - 2 x HSTL       twice the dwell that would otherwise mis-fire, so a reversal slower
+//                    than the dwell is normal rather than fatal - the 2026-12-18 hardware
+//                    was stationary for at least the whole 1000 ms dwell
+//   - SLACK_MS       the same allowance the sweep timeout already carries
+// At the shipped defaults with HVEL 2 that is 500 + 2000 + 2000 = 4500 ms, about 7% of the
+// sweep timeout, and it scales with the operator's own HVEL and HSTL rather than fixing a
+// number that only suits one of them.
+//
+// NOT VALIDATED ON HARDWARE.  The one recorded reversal was cut short by the defect this
+// bound exists to catch, so its true duration is unknown and 4500 ms is a margin over a
+// lower bound, not over a measurement.  See GIMBAL-006 and the stage 5 hardware list.
+
 // GIMBAL-005a stage 5.  Five DISTINCT fresh feedback samples confirm a torque threshold,
 // decided by PNU 2026-12-17.  A fixed constant, not a parameter: it is the shape of the
 // evidence, not a tuning knob.  At the roughly 100 Hz the drives answer, five samples is
@@ -613,7 +649,20 @@ protected:
     void homing_ramp(uint8_t axis, bool positive);
     void homing_ramp_reset(uint8_t axis);
     bool homing_posvel(void) const { return _homing_posvel_mode; }
-    bool homing_endpoint_reached(uint8_t axis);
+    bool homing_endpoint_reached(uint8_t axis, bool positive);
+
+    // A30.  Has the axis travelled far enough in the commanded direction, since this phase
+    // started, for a dwell at the end of it to mean anything?  Pos-Vel only; MIT keeps the
+    // angle-only rule it was flown with.
+    void homing_update_travel(uint8_t axis, bool positive);
+    bool homing_travel_seen(void) const { return _homing_travel_seen; }
+    uint32_t homing_start_timeout_ms(void) const;
+
+    // A30.  Appendix 1 item 5's travel bounds, extracted so the SECOND endpoint can be
+    // judged against the first one the moment it is proposed, instead of only after both
+    // have been found and reconfirmed.  Pure: no logging, no state.
+    bool homing_travel_plausible(uint8_t axis, float separation_rad,
+                                 float &min_rad, float &max_rad) const;
 
     // True while the active homing axis is approaching a stop - the phases in which
     // contact is intended, and the only ones RTRQ supervision steps aside for.
@@ -644,6 +693,15 @@ protected:
     // GIMBAL-005a stage 5.  Pos-Vel homing: the leashed ramp's commanded angle, and the
     // frame counter that gates its advance.  The ramp advances on NEW feedback only, so a
     // tick that re-reads the same frame cannot walk the command away from a blocked axis.
+    // A30.  THE DIRECTIONAL TRAVEL GATE'S STATE, here rather than with the rest of the
+    // phase machine because homing_update_travel() and the dwell reference it arms are the
+    // pure halves a test fixture can exercise - the same reason the leash state below is
+    // protected.  homing_endpoint_reached() and the phase machine itself stay private.
+    float _phase_start_angle_rad = 0.0f; // angle on entering the phase, for backoff
+    float _stall_ref_angle_rad = 0.0f;   // stall detector reference
+    uint32_t _stall_ref_ms = 0;
+    bool _homing_travel_seen = false;    // cleared on every phase change
+
     float _homing_ramp_rad = 0.0f;
     uint32_t _homing_ramp_fb_cnt = 0;
     bool _homing_ramp_valid = false;
@@ -1428,9 +1486,9 @@ private:
     HomingPhase _homing_phase = HomingPhase::SEEK_CW;
     uint8_t _homing_axis = 0;
     uint32_t _phase_entered_ms = 0;
-    float _phase_start_angle_rad = 0.0f; // angle on entering the phase, for backoff
-    float _stall_ref_angle_rad = 0.0f;   // stall detector reference
-    uint32_t _stall_ref_ms = 0;
+    // _phase_start_angle_rad, _stall_ref_angle_rad, _stall_ref_ms and _homing_travel_seen
+    // are declared with the leash state in the protected block above: A30's pure helpers
+    // read and write them and the test fixture reaches those helpers.  See the note there.
     uint32_t _stall_last_fb_cnt = 0;     // the frame the detector last judged on
     float _theta_first_rad = 0.0f;       // first approach, awaiting its reconfirm
     float _theta_cw_rad = 0.0f;

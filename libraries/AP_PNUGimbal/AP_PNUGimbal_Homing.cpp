@@ -118,6 +118,13 @@ void AP_PNUGimbal_Backend::homing_set_phase(HomingPhase phase)
     _stall_ref_ms = _phase_entered_ms;
     _stall_last_fb_cnt = _axis[_homing_axis].feedback.frame_cnt;
 
+    // A30.  AND RE-ARMING THE DWELL WAS NOT ENOUGH.  On 2026-12-18 the roll axis entered
+    // SEEK_CCW resting on the CW stop, stayed within 0.05 deg of it for exactly the 1000 ms
+    // dwell while the drive unwound, and the dwell - armed fresh, elapsed honestly - called
+    // the stop it had not left the opposite endpoint.  A phase now has to show travel
+    // before its dwell counts for anything.
+    _homing_travel_seen = false;
+
     // GIMBAL-005a stage 5.  A new phase is a new question: the leash re-seats on the
     // measurement so the command never starts a phase already leading the axis, and the
     // torque evidence is dropped so samples gathered while approaching one stop cannot
@@ -181,7 +188,69 @@ bool AP_PNUGimbal_Backend::homing_stalled(void)
 // find the same endpoint a second later - but that second is a second of continued contact
 // at a load the drive is still applying, which is exactly what PNU asked this to stop doing.
 // The torque path gets there in about five feedback frames instead.
-bool AP_PNUGimbal_Backend::homing_endpoint_reached(uint8_t axis)
+// A30.  Watch for the axis setting off, and arm the dwell at the moment it does.
+//
+// SIGNED, not absolute.  An axis that creeps the WRONG way - which is what a drive
+// unwinding against the stop it is leaning on does - must not satisfy a test about having
+// approached the opposite stop.  Measured from _phase_start_angle_rad, so it asks about
+// this phase only; the previous phase's travel proves nothing about this one's.
+void AP_PNUGimbal_Backend::homing_update_travel(uint8_t axis, bool positive)
+{
+    if (_homing_travel_seen || (axis >= AP_PNUGIMBAL_NUM_AXES)) {
+        return;
+    }
+    if (!_axis[axis].feedback.valid) {
+        return;                     // no evidence either way; freshness is judged elsewhere
+    }
+
+    const float dir = positive ? 1.0f : -1.0f;
+    const float travelled_rad = (_axis[axis].feedback.position_rad -
+                                 _phase_start_angle_rad) * dir;
+    if (travelled_rad < AP_PNUGIMBAL_HOMING_TRAVEL_THRESH(_homing_reconfirm_tol_rad)) {
+        return;
+    }
+
+    _homing_travel_seen = true;
+
+    // THE DWELL STARTS HERE, not at the phase boundary.  Time the axis spent stationary
+    // before it set off is not evidence about a stop it had not yet reached, and letting it
+    // count would hand back most of what the gate above just took away.
+    //
+    // In practice the dwell has already been restarted by homing_stalled() itself - any
+    // motion past HDLT does that, and the threshold here is five times HDLT - so this is
+    // belt and braces rather than the load-bearing line.  It is written out because the
+    // property is required, not incidental.
+    _stall_ref_angle_rad = _axis[axis].feedback.position_rad;
+    _stall_ref_ms = AP_HAL::millis();
+}
+
+// A30.  How long an axis may take to set off before it is called blocked.  See the
+// constant comment in the header for why each term is there.
+uint32_t AP_PNUGimbal_Backend::homing_start_timeout_ms(void) const
+{
+    uint32_t lead_ms = 0;
+    if (is_positive(_homing_vel_rads)) {
+        lead_ms = (uint32_t)((radians(AP_PNUGIMBAL_HOMING_LEAD_DEG) / _homing_vel_rads) *
+                             1000.0f);
+    }
+    return lead_ms + (2U * _homing_stall_ms) + AP_PNUGIMBAL_HOMING_SLACK_MS;
+}
+
+// A30.  Appendix 1 item 5's bounds, as a question rather than as an abort.  Extracted from
+// VALIDATE unchanged - same asymmetry, same reasoning - so that the second endpoint can be
+// judged against the first the moment it is proposed.
+bool AP_PNUGimbal_Backend::homing_travel_plausible(uint8_t axis, float separation_rad,
+                                                   float &min_rad, float &max_rad) const
+{
+    if (axis >= AP_PNUGIMBAL_NUM_AXES) {
+        return false;
+    }
+    min_rad = 2.0f * (_mech_limit_rad[axis] - _operating_margin_rad);
+    max_rad = homing_nominal_travel_rad(axis) + _homing_range_tol_rad;
+    return (separation_rad >= min_rad) && (separation_rad <= max_rad);
+}
+
+bool AP_PNUGimbal_Backend::homing_endpoint_reached(uint8_t axis, bool positive)
 {
     const bool stalled = homing_stalled();
 
@@ -189,7 +258,28 @@ bool AP_PNUGimbal_Backend::homing_endpoint_reached(uint8_t axis)
         return stalled;             // MIT: angle only, exactly as before
     }
 
-    if (stalled) {
+    // A30.  AFTER homing_stalled(), which owns the dwell reference and must see every
+    // frame, and BEFORE the dwell is allowed to mean anything.
+    homing_update_travel(axis, positive);
+
+    // THE GATE.  An angle-only dwell is evidence that the axis has STOPPED; on its own it
+    // says nothing about whether it ever started, and a Pos-Vel axis resting on the stop it
+    // was just told to leave satisfies it perfectly.  Torque is the other half of the
+    // evidence and is checked below; this path has no torque, so it must have travel.
+    //
+    // MIT is untouched above: there the frame itself bounds the push, the axis is not
+    // leashed off a loaded stop, and the rule it was flown with still holds.
+    if (stalled && _homing_travel_seen) {
+        // A30.  SAY SO.  The dwell path used to accept an endpoint in complete silence -
+        // the torque path below has always announced itself - so a log showed a phase
+        // change with nothing to say which of the two had caused it, and the 2026-12-18
+        // false endpoint left no trace at all beyond the fault it eventually caused.
+        GCS_SEND_TEXT(MAV_SEVERITY_INFO,
+                      "PNUGimbal: %s endpoint at %.2f deg, %.2f travelled, %.3f Nm",
+                      axis_name(axis), (double)degrees(_axis[axis].feedback.position_rad),
+                      (double)degrees(fabsf(_axis[axis].feedback.position_rad -
+                                            _phase_start_angle_rad)),
+                      (double)fabsf(_axis[axis].feedback.torque_nm));
         return true;
     }
 
@@ -478,7 +568,7 @@ void AP_PNUGimbal_Backend::run_homing(void)
     case HomingPhase::SEEK_CW:
     case HomingPhase::RESEEK_CW:
         homing_seek(axis, true);
-        if (homing_endpoint_reached(axis)) {
+        if (homing_endpoint_reached(axis, true)) {
             if (_homing_phase == HomingPhase::SEEK_CW) {
                 _theta_first_rad = angle_rad;
                 homing_set_phase(HomingPhase::BACKOFF_CW);
@@ -502,6 +592,20 @@ void AP_PNUGimbal_Backend::run_homing(void)
             }
             return;
         }
+        // A30.  BLOCKED BEFORE IT STARTED.  An axis that has not covered the travel
+        // threshold in the commanded direction by now is not approaching anything: it is
+        // jammed, resting on the stop it was told to seek, or its contact never released.
+        // Said in a few seconds rather than after the whole sweep timeout, because the
+        // whole time it is pushing - see homing_start_timeout_ms().
+        if (homing_posvel() && !_homing_travel_seen &&
+            homing_phase_elapsed(homing_start_timeout_ms())) {
+            GCS_SEND_TEXT(MAV_SEVERITY_CRITICAL,
+                          "PNUGimbal: %s did not set off CW from %.2f deg in %u ms",
+                          axis_name(axis), (double)degrees(_phase_start_angle_rad),
+                          (unsigned)homing_start_timeout_ms());
+            homing_abort("axis did not set off CW");
+            return;
+        }
         if (homing_phase_elapsed(homing_sweep_timeout_ms(axis))) {
             homing_abort("no CW endpoint found");
         }
@@ -510,7 +614,27 @@ void AP_PNUGimbal_Backend::run_homing(void)
     case HomingPhase::SEEK_CCW:
     case HomingPhase::RESEEK_CCW:
         homing_seek(axis, false);
-        if (homing_endpoint_reached(axis)) {
+        if (homing_endpoint_reached(axis, false)) {
+            // A30.  THE CANDIDATE IS JUDGED AGAINST THE ENDPOINT WE ALREADY HAVE, here,
+            // before it is stored and before anything backs off it - and whether it came
+            // from the dwell or from torque, because an implausible position is implausible
+            // either way.  Appendix 1 item 5 asked this question too, but only after both
+            // endpoints had been found AND reconfirmed: on 2026-12-18 that was four phases
+            // and two and a half seconds of pushing into a stop too late.
+            const float separation_rad = fabsf(angle_rad - _theta_cw_rad);
+            float min_rad = 0.0f;
+            float max_rad = 0.0f;
+            if (!homing_travel_plausible(axis, separation_rad, min_rad, max_rad)) {
+                GCS_SEND_TEXT(MAV_SEVERITY_CRITICAL,
+                              "PNUGimbal: %s CCW at %.2f is %.1f from CW, need %.1f-%.1f",
+                              axis_name(axis), (double)degrees(angle_rad),
+                              (double)degrees(separation_rad),
+                              (double)degrees(min_rad), (double)degrees(max_rad));
+                homing_abort((separation_rad < min_rad)
+                             ? "CCW endpoint too close to CW, obstructed?"
+                             : "CCW endpoint too far from CW, check PNU_PMAX");
+                return;
+            }
             if (_homing_phase == HomingPhase::SEEK_CCW) {
                 _theta_first_rad = angle_rad;
                 homing_set_phase(HomingPhase::BACKOFF_CCW);
@@ -526,6 +650,15 @@ void AP_PNUGimbal_Backend::run_homing(void)
                 _theta_ccw_rad = angle_rad;
                 homing_set_phase(HomingPhase::VALIDATE);
             }
+            return;
+        }
+        if (homing_posvel() && !_homing_travel_seen &&
+            homing_phase_elapsed(homing_start_timeout_ms())) {
+            GCS_SEND_TEXT(MAV_SEVERITY_CRITICAL,
+                          "PNUGimbal: %s did not set off CCW from %.2f deg in %u ms",
+                          axis_name(axis), (double)degrees(_phase_start_angle_rad),
+                          (unsigned)homing_start_timeout_ms());
+            homing_abort("axis did not set off CCW");
             return;
         }
         if (homing_phase_elapsed(homing_sweep_timeout_ms(axis))) {
@@ -553,6 +686,21 @@ void AP_PNUGimbal_Backend::run_homing(void)
         }
         if (fabsf(angle_rad - _phase_start_angle_rad) >= backoff_rad) {
             homing_set_phase(from_cw ? HomingPhase::RESEEK_CW : HomingPhase::RESEEK_CCW);
+            return;
+        }
+        // A30.  A BACKOFF IS A REVERSAL OFF A LOADED STOP, the same event the start bound
+        // exists for, so it gets the same bound.  Leaving it to the sweep timeout would
+        // mean a minute of a jammed axis being told to move - the backoff is 1.2 deg on a
+        // roll axis and the timeout is sized for the 60 deg sweep.
+        homing_update_travel(axis, !from_cw);
+        if (homing_posvel() && !_homing_travel_seen &&
+            homing_phase_elapsed(homing_start_timeout_ms())) {
+            GCS_SEND_TEXT(MAV_SEVERITY_CRITICAL,
+                          "PNUGimbal: %s did not release %s stop at %.2f deg in %u ms",
+                          axis_name(axis), from_cw ? "CW" : "CCW",
+                          (double)degrees(_phase_start_angle_rad),
+                          (unsigned)homing_start_timeout_ms());
+            homing_abort("backoff did not set off");
             return;
         }
         if (homing_phase_elapsed(homing_sweep_timeout_ms(axis))) {
@@ -584,11 +732,13 @@ void AP_PNUGimbal_Backend::run_homing(void)
         // configured in the motor.  That is the failure the protocol note warns about, the
         // one that does not fail but silently rescales every command and every reading, and
         // this is the only runtime check in the design that can catch it.
+        // A30: the bounds now live in homing_travel_plausible(), because the CCW endpoint
+        // is judged against them the moment it is proposed as well as here.  Unchanged
+        // numbers, unchanged asymmetry - one copy instead of two.
         const float measured_rad = fabsf(_theta_cw_rad - _theta_ccw_rad);
-        const float min_rad = 2.0f * (_mech_limit_rad[axis] - _operating_margin_rad);
-        const float max_rad = travel_rad + _homing_range_tol_rad;
-
-        if ((measured_rad < min_rad) || (measured_rad > max_rad)) {
+        float min_rad = 0.0f;
+        float max_rad = 0.0f;
+        if (!homing_travel_plausible(axis, measured_rad, min_rad, max_rad)) {
             GCS_SEND_TEXT(MAV_SEVERITY_CRITICAL,
                           "PNUGimbal: %s travel %.1f deg, need %.1f-%.1f",
                           axis_name(axis), (double)degrees(measured_rad),
