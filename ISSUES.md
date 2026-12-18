@@ -5270,6 +5270,215 @@ aircraft.
 
 ---
 
+### A30 - stage 5 meets the hardware: a parameter conflict, then a false endpoint, 2026-12-18
+
+**Two separate faults on the first two hardware boots with `CAN_Dn_PNU_HOME = 1`.** The first
+stopped the gimbal existing at all; the second let homing run and accept a stop the axis had
+never left. Neither had appeared before because every earlier hardware run had homing OFF.
+
+#### A30.1 `PNU_GZRO = 1` with `PNU_GRUN = 0` refuses the whole gimbal backend
+
+**Symptom.** `PNUGimbal: no gimbal on CAN, check CAN_Dn_PNU_OPTS bit 1` at 10.469 s, zero GIMB,
+GHLD and GTMP records, no state machine and no homing - with `CAN_D1_PNU_OPTS = 2` correct and
+the bus healthy. The message named the wrong parameter: `OPTS` was right.
+
+**Cause, and it is a parameter conflict rather than a defect.** `init()` refuses:
+
+```
+if (_zero_diag_enabled && !_run_probe_enabled) {
+    _frontend.set_init_error("PNU_GZRO needs PNU_GRUN = 1");
+```
+
+`init()` returning false makes `add_backend()` delete the object and leaves `_gimbal` null, so
+`AP_Mount_PNUGimbal` finds nothing and says so. **The chain is `GMOV` -> `GZRO` -> `GRUN`, and
+`GRUN = 1` is itself refused when `HOME = 1`** (`"PNU_GRUN needs PNU_HOME = 0"`). Turning homing
+on therefore made a retained C2-B `GZRO = 1` unsatisfiable: it demands `GRUN`, and homing forbids
+it. Every previous hardware run was `GRUN 1 / GZRO 1 / HOME 0`, a consistent set.
+
+**Reproduced in SITL** with the aircraft's exact parameter set, and cleared by `GZRO = 0` alone:
+
+| `GZRO` | reported at boot |
+|---|---|
+| 1 | `PNU_CAN: CAN_D1 no backends (PNU_OPTS=2)` then CRITICAL `PNU_GZRO needs PNU_GRUN = 1` |
+| 0 | `PNU_CAN: CAN_D1 Gimbal ready, no PMU` |
+
+**Fix: a parameter change, `CAN_D1_PNU_GZRO = 0`.** No code change. For production Pos-Vel homing
+the whole C2-A/C2-B group must be off: `GRUN 0`, `GZRO 0`, `GMOV 0`, `GCMI 0`.
+
+**The firmware had already said this.** `report_startup()` prints the init error at CRITICAL once
+a GCS is listening, and `GCS_SEND_TEXT` writes MSG to dataflash. What it did NOT do is reach the
+operator through the message that was actually noticed - `AP_Mount_PNUGimbal`'s, which names
+`PNU_OPTS` and cannot see the real reason. That is a diagnostic gap, recorded and not yet closed.
+
+#### A30.2 Production INIT succeeds on hardware - the wake-frame proposal is WITHDRAWN
+
+With `GRUN = 0`, `enter_init()` sends CLEAR and ENABLE only; the `GRUN = 1` branch additionally
+sends per-axis Pos-Vel(0,0) probes. Since the operator's own bench finding was that the GL60 II
+produces no continuous feedback until a Pos-Vel command is sent, I predicted INIT would time out,
+and a SITL run with the fake set to `posvel-only` did exactly that.
+
+**The hardware disagreed, and the hardware wins.** 2026-12-18: INIT at 14.417 s, valid feedback
+from all three axes at 14.435 s - 18 ms later, before any motion command - all motors enabled by
+14.535 s, `INIT -> HOMING`. **The prediction was wrong and the proposal is withdrawn.** The
+`posvel-only` model overstates how silent the drive is; what the bench observed was about
+CONTINUOUS feedback, not about the first frame.
+
+#### A30.3 The false endpoint: an angle-only dwell accepted a stop the axis had not left
+
+**Hardware, 2026-12-18, roll, `GZRO = 0`:**
+
+| phase | window | start | end | peak torque |
+|---|---|---|---|---|
+| SEEK_CW | 14.535-40.035 | -13.277 | +34.583 | 0.105 |
+| BACKOFF_CW | 40.035-41.996 | +34.583 | +33.391 | 0.110 |
+| RESEEK_CW | 41.996-43.956 | +33.391 | +34.583 | 0.110 |
+| **SEEK_CCW** | **43.956-44.956** | **+34.534** | **+34.583** | **0.110** |
+| BACKOFF_CCW | 44.956-47.225 | +34.534 | +34.608 | 0.203 |
+
+ending `roll still 0.202 Nm after backoff` -> `HOMING -> FAULT (homing failed)`.
+
+**SEEK_CCW ran for exactly 1.000 s - exactly `HSTL` - travelled 0.049 deg, and advanced with
+torque at 0.042 Nm, a fifth of `HTRQ`.** In Pos-Vel the dwell was an INDEPENDENT acceptance path:
+
+```
+const bool stalled = homing_stalled();
+if (!homing_posvel()) {
+    return stalled;             // MIT: angle only, exactly as before
+}
+if (stalled) {
+    return true;                // ...and Pos-Vel too, with no torque and no travel
+}
+```
+
+`homing_stalled()` asks whether the axis has moved less than `HDLT` in `HSTL`. It never asks
+whether it ever started. An axis resting on the stop it was just told to LEAVE satisfies it.
+
+**Why it stays still, and this part is verified from source rather than guessed.** On every phase
+change `homing_set_phase()` re-seats the leash on the measurement, and `homing_ramp()` clamps the
+command to measured +/- `AP_PNUGIMBAL_HOMING_LEAD_DEG`. The hardware numbers confirm it to the
+decimal: SEEK_CCW commanded 33.56 against 34.56 measured, BACKOFF_CCW 35.58 against 34.58 - 1.00
+deg either side. The leash bounds position error, which bounds the drive's restoring effort, so
+reversing off a loaded stop is SLOW BY DESIGN, and `HSTL` is short next to it.
+
+**HYPOTHESIS, not finding.** The torque decay from 0.110 to 0.042 Nm while the position held is
+consistent with the drive unwinding integral state against the stop, but nothing in the FC can
+observe the drive's internal loop and no vendor documentation exists. The leash explanation above
+is sufficient on its own and the correction does not depend on the PI story being true.
+
+**Everything after the false endpoint followed mechanically.** A CCW endpoint recorded at +34.583
+meant BACKOFF_CCW backed off FROM a CCW stop, i.e. commanded further INTO the CW stop the axis was
+resting on. **The overtorque protection then worked correctly** - it caught the consequence.
+
+#### A30.4 And torque confirmation never fired at a real stop
+
+SEEK_CW and RESEEK_CW also terminated on the dwell: peak torque 0.105 and 0.110 Nm against
+`HTRQ = 0.2`. **The evidence stage 5 designed as primary is not being produced by this hardware**
+- the leash pins the error at 1.0 deg and the drive settles near 0.11 Nm - so the angle-only path
+is carrying all endpoint detection. Those two phases happened to be right; SEEK_CCW was the same
+logic being wrong. `HTRQ` was NOT raised: that would tune a threshold to mask a missing
+precondition. It means the travel gate below is not belt and braces, it is the only evidence left.
+
+#### A30.5 The correction
+
+**One: the directional travel prerequisite.** In Pos-Vel the dwell may accept a stop only once the
+axis has travelled `HRTOL` IN THE COMMANDED DIRECTION since the phase started. Signed, because a
+drive creeping the wrong way must not satisfy a test about approaching the opposite stop. MIT
+returns before any of it and keeps the rule it was flown with.
+
+`HRTOL` costs no new parameter and `init()` already refuses a configuration where it is not
+smaller than the backoff distance - the shortest travel any seek legitimately makes - so a RESEEK
+can always satisfy it. 0.5 deg against a 1.2 deg roll backoff, a 0.8 deg yaw backoff, and five
+times `HDLT`. The hardware false endpoint travelled 0.049 deg, a tenth of it.
+
+**Two: the dwell starts where the axis sets off**, not at the phase boundary. Time spent
+stationary before departure is not evidence about a stop not yet approached.
+
+**Three: a bounded start window.** `lead/HVEL + 2 x HSTL + SLACK_MS` - 4500 ms at the shipped
+defaults - applied to the seeks AND to the backoffs, which are the same reversal off a loaded
+stop. Waiting for the sweep timeout instead would leave a jammed axis pushing for 62 s. Every term
+is an existing quantity and it scales with the operator's own `HVEL` and `HSTL`.
+**NOT VALIDATED ON HARDWARE**: the one recorded reversal was cut short by the defect this bound
+exists to catch, so 4500 ms is a margin over a lower bound, not over a measurement.
+
+**Four: the opposite endpoint is judged against the first one when it is proposed.** Appendix 1
+item 5's bounds - `2 x (mech - MARG)` to `nominal + HTOL` - are extracted into
+`homing_travel_plausible()` and asked at the moment a CCW candidate appears, whichever path
+produced it, instead of only after both endpoints have been found AND reconfirmed. On 2026-12-18
+that was four phases and two and a half seconds of pushing into a stop too late.
+
+**Five: the dwell path now says so.** It used to accept an endpoint in complete silence while the
+torque path announced itself, so a log showed a phase change with nothing to say which had caused
+it - and the false endpoint left no trace at all until the fault it eventually produced.
+
+**An accepted consequence.** An axis that boots resting on the stop it is told to seek first can
+no longer accept that stop: it cannot travel, and on this hardware torque will not reach `HTRQ`.
+It fails on the start window with a clear diagnostic. That is correct - it is indistinguishable
+from a jam - and better than accepting whatever angle the mount woke up at.
+
+#### A30.6 SITL verification, eight cases, each run alone in its own directory
+
+**The defect reproduces before the fix.** Pre-fix binary built from `5628408800`, the fake held
+1500 ms at each reversal, stall torque 0.11 Nm - the hardware's own figure, below `HTRQ`:
+
+```
+[14.022] PNUGimbal: INIT -> HOMING (all axes enabled)
+[96.955] CRIT PNUGimbal: homing roll axis backoff CCW: backoff did not move
+```
+
+Roll reached the CW stop, backed off, reseeked, then SEEK_CCW accepted a false endpoint AT THE CW
+STOP after the 1000 ms dwell - and BACKOFF_CCW spent 62 s pushing back into the stop it had never
+left. The same sequence as the aircraft, which died a little earlier only because its torque
+reached `HTRQ` during that backoff and the contact-release check caught it first.
+
+**After the fix.** Every run uses the 2026-12-18 hardware parameter set with `PMAX`/`VMAX`/`TMAX`
+matched on both sides - `HVEL 2`, `HTRQ 0.2`, `RTRQ 0.6`, `HSTL 1000`, `HDLT 0.1`, `HTOL 3`,
+`HRTOL 0.5`, `GDLY 14000`:
+
+| | case | plant | result |
+|---|---|---|---|
+| A | normal homing, torque at a stop above `HTRQ` | stall 0.25 Nm | **completes**, RUN at 189.7 s. Travel 61.4 / 61.4 / 41.4, mid -0.0 |
+| B | **stationary longer than `HSTL` after reversal, then normal travel** | stick 1500 ms, stall 0.11 | **completes**, RUN at 216.1 s |
+| C | blocked indefinitely after reversal | stick forever, stall 0.11 | `roll did not release CW stop at 30.31 deg in 4500 ms` -> `backoff did not set off`, at 34.7 s |
+| D | torque below `HTRQ` at a genuine endpoint | stall 0.11 Nm | **completes**, RUN at 198.3 s |
+| E | residual torque at the previous endpoint after reversal | stick 5000 ms hold, stall 0.25 | `roll still 0.246 Nm after backoff` -> `contact did not release`, at 30.1 s |
+| F | false opposite endpoint, obstruction short of the real stop | roll stops `-1:30` | `roll CCW at -1.32 is 31.6 from CW, need 50.0-63.0` -> `CCW endpoint too close to CW, obstructed?`, in **seek CCW** at 49.3 s |
+| G | repeated endpoint confirmation after a normal backoff | stick 600 ms, stall 0.11 | **completes**, RUN at 205.6 s |
+| H | startup already at a mechanical endpoint | roll stops `-60:0` | `roll did not set off CW from -0.00 deg in 4500 ms`, at 18.5 s |
+
+**B is the one that matters most.** The axis was stationary for longer than the dwell at EVERY
+reversal and homing still completed, with the dwell path carrying every endpoint because torque
+never reached `HTRQ`:
+
+```
+roll endpoint at  30.31 deg, 30.32 travelled, 0.109 Nm
+roll endpoint at  30.31 deg,  1.22 travelled, 0.109 Nm     <- reseek, one backoff
+roll endpoint at -30.32 deg, 60.63 travelled, 0.109 Nm
+roll endpoint at -30.32 deg,  1.20 travelled, 0.109 Nm
+```
+
+The reseek travel of 1.20-1.23 deg against the 0.5 deg threshold is the design claim measured:
+a backoff always clears it. G shows the two approaches to each stop agreeing to 0.01 deg.
+
+**F is not caught by the travel gate** and is not meant to be - the candidate travelled 31.6 deg
+and stalled honestly. It is the separation check that rejects it, which is why that check had to
+apply to both acceptance paths rather than only to the dwell.
+
+**TWO RUNS WERE DISCARDED, NOT REPORTED.** The first F and H attempts passed `--travel -1:30,...`
+positionally; argparse read the leading minus as an option, `fake_gimbal.py` exited, and the FC
+reported `INIT -> FAULT (init timeout, no feedback)`. That is the harness failing to start, not a
+firmware result. Rerun with `--travel=`.
+
+#### A30.7 A fault in the test rig, found while verifying this
+
+`run_all3.sh` never passed `PMAX`, `VMAX` or `TMAX` to the fake gimbal. A parameter file setting
+`CAN_D1_PNU_PMAX = 1.2` - the hardware value - left the fake on its default 12.5, **so the FC
+commanded and read every position through a factor of ten and nothing anywhere reported a
+problem.** That is precisely the silent rescaling the protocol note warns about, reproduced inside
+the test rig. Two reproduction runs were void and were discarded rather than reported.
+
+Fixed where it cannot recur: `--p-max`, `--v-max` and `--t-max` now set the FC parameter AND the
+fake's flag from one place, the same rule `--gimbal-mode` already enforced for the mode bits.
+
 ### A29 - GIMBAL-005a stage 5: Pos-Vel homing, torque supervision and trim, 2026-12-17
 
 **What landed.** The five things stage 5 needed, built on the existing machinery rather than
@@ -6331,6 +6540,16 @@ appears to work. It deserves its own review and its own test.
 | **Component** | vendor PC utility configuration; `AP_PNU_CAN` parameters `TLRL`/`TLPT`/`TLYW` |
 | **Versions** | n/a - the dependency is created by the Pos-Vel decision of 2026-11-24 |
 | **Related** | `GIMBAL-002`, `GIMBAL-005`, `GIMBAL-009` (status faults in RUN), `RISK - a PMAX mismatch does not fail`, `GIMBAL-001` (feedback rate) |
+
+**HARDWARE, 2026-12-18: `HTRQ` NEVER FIRED AT A REAL STOP.** Roll's SEEK_CW and RESEEK_CW both
+reached the true mechanical stop with peak torque of 0.105 and 0.110 Nm, against `HTRQ = 0.2`.
+The leash caps position error at 1.0 deg and the drive settles near 0.11 Nm, so **the torque
+evidence stage 5 designed as primary is not produced by this hardware at all** and the angle-only
+dwell - now gated on directional travel, see `A30` - is carrying every endpoint decision. `HTRQ`
+was deliberately NOT lowered to suit: a threshold tuned to make a detector fire is not a
+measurement of anything, and 0.11 Nm is this fake-free observation's only data point. What a
+sustained contact actually costs, and what the drive would do if the leash were longer, are both
+still unmeasured. This issue stays OPEN and the reason is now narrower and better evidenced.
 
 **The exposure.** With MIT gone, the only thing bounding sustained contact torque at a mechanical
 stop is a **drive-side output limit set in the PC utility**. There is no documented CAN readback of

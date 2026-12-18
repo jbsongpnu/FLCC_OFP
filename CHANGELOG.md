@@ -4,6 +4,64 @@ Version history and verification record for the PNU-KAL FLCC OFP development bra
 newest first. The active status and plan are in `README.md`; the issue register is in
 `ISSUES.md`.
 
+## AP_PNUGimbal, 2026-12-18 - a stop is not an endpoint until the axis has left the last one
+
+**The first two hardware boots with homing enabled found two faults, and neither was in the
+homing algorithm.**
+
+**`PNU_GZRO = 1` with `PNU_GRUN = 0` refused the whole gimbal backend.** `init()` returns false,
+`_gimbal` stays null, and `AP_Mount_PNUGimbal` reports `no gimbal on CAN, check
+CAN_Dn_PNU_OPTS bit 1` - naming the wrong parameter, because it cannot see the real reason. The
+chain is `GMOV` -> `GZRO` -> `GRUN`, and `GRUN = 1` is itself refused when `HOME = 1`, so turning
+homing on made a retained C2-B `GZRO = 1` unsatisfiable. **Fixed by a parameter change,
+`GZRO = 0`, confirmed on hardware** - no code change. For production homing: `GRUN 0`, `GZRO 0`,
+`GMOV 0`, `GCMI 0`.
+
+**Production INIT then worked on hardware** - feedback from all three axes 18 ms after INIT,
+before any motion command - so the proposed Pos-Vel wake frame is **withdrawn** as unnecessary.
+
+**Then roll accepted the stop it was standing on as the opposite endpoint.** SEEK_CCW ran for
+exactly 1.000 s - exactly `HSTL` - travelled 0.049 deg and advanced with torque at a fifth of
+`HTRQ`. In Pos-Vel the angle-only dwell was an INDEPENDENT acceptance path: it asks whether the
+axis has stopped, never whether it started, and an axis resting on the stop it was told to leave
+satisfies it perfectly. The leash makes that stationary period normal - it caps position error at
+1.0 deg, which caps the drive's restoring effort, so reversing off a loaded stop is slow by
+design. The overtorque protection caught the consequence two phases later and worked correctly.
+
+**The dwell now needs travel.** In Pos-Vel it may accept a stop only once the axis has moved
+`HRTOL` in the COMMANDED direction since the phase began - signed, so creeping the wrong way
+proves nothing - and the dwell starts where the axis set off rather than at the phase boundary.
+No new parameter: `init()` already guarantees `HRTOL` is smaller than the backoff. **MIT is
+untouched.** A bounded start window, `lead/HVEL + 2 x HSTL + SLACK` (4500 ms at the defaults),
+replaces the 62 s sweep timeout for a blocked axis, on the backoffs as well as the seeks.
+Appendix 1 item 5's travel bounds are now asked of a CCW candidate when it is proposed rather
+than four phases later, whichever path produced it. And the dwell path announces itself - it used
+to accept an endpoint in silence, which is why the hardware false endpoint left no trace.
+
+`HTRQ` was NOT raised. Torque never reached it at a real stop on this hardware - 0.105 and
+0.110 Nm against 0.2 - so the designed primary evidence is not being produced and the travel gate
+is the only evidence left, not a second opinion. Recorded in `GIMBAL-006`.
+
+**A fault in the test rig, found while verifying this.** `run_all3.sh` never passed `PMAX`/`VMAX`/
+`TMAX` to the fake, so a parameter file setting the hardware's `PMAX = 1.2` left the fake on 12.5
+and the FC read every position through a factor of ten with nothing reporting a problem. Two
+reproduction runs were void and were discarded. The three ranges now come from one place, as the
+mode bits already did.
+
+**Verified in SITL over eight cases, each run alone in its own directory**, every one using the
+aircraft's parameter set. The defect reproduces against a pre-fix binary - roll accepts a false
+endpoint at the CW stop and then spends 62 s backing off into it. After the fix: normal homing
+completes (RUN at 189.7 s), **an axis stationary for longer than `HSTL` at every reversal still
+completes** (216.1 s), a genuine endpoint below `HTRQ` completes (198.3 s), reconfirmation after
+a backoff completes (205.6 s) - and the four failure cases each fail fast with an accurate
+diagnostic: blocked after reversal at 4.5 s, a contact that never releases at 30.1 s, an
+obstruction short of the real stop caught in `seek CCW` at 49.3 s, and an axis booted on its own
+stop at 4.5 s. 191 C++ and 153 Python tests pass.
+
+PNU_OFP V5.1.31 unchanged. See `A30`.
+
+---
+
 ## GCS_PNU, 2026-12-18 - TM5 follows AVOID_ENABLE; PNU_GCS_COMPAT gains a standard-GCS mode
 
 **The problem was never malformed frames.** Mission Planner read 63% link quality against this

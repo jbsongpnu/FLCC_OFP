@@ -430,6 +430,7 @@ evidence.**
 | What | When |
 |---|---|
 | **`PNU_GCS_COMPAT` in V5.1.31 has never flown.** `COMPAT` 1 and 2 are now bench-verified against Mission Planner - see the hardware table above - but these properties remain SITL evidence: default 0 on fresh storage; 1 suppresses `TM50`/`TM60`/`TM61` and 0 restores them, live, with no reboot; the value survives a reboot; suppression holds on **both** MAVLink channels at once; `TM1`/`TM2`/`TM3`/`TM5` unaffected throughout. The `COMPAT = 2` and `AVOID_ENABLE` matrix is SITL-only likewise | 2026-11-20, 2026-12-18 |
+| **Pos-Vel endpoint acceptance after the `A30` travel gate**, eight cases, each run alone with the aircraft's parameter set and `PMAX`/`VMAX`/`TMAX` matched on both sides. Normal homing, a reversal delay longer than `HSTL`, a genuine endpoint below `HTRQ` and reconfirmation after a backoff all **complete**; blocked-after-reversal, a contact that never releases, an obstruction short of the real stop and a boot already on the stop all **fail fast with accurate diagnostics**. The defect reproduces against a pre-fix binary. **The 4500 ms start window is NOT hardware-validated** - the one recorded reversal was cut short by the defect, so it is a margin over a lower bound | 2026-12-18 |
 | A `TC60` ENERGYCFG transaction **completes normally while `TM61` is suppressed** - `ECUT` logged, `ECUX` `Res=1` then `Res=2 OK` with `Att=1`, the ECU's Tank read back as commanded, and the latched `Cfg_Result` readable the moment transmission is re-enabled | 2026-11-20 |
 | The whole PMU engine sequence including takeoff, RTL and the D9 failsafe via the silent trigger | 2026-10-29 |
 | **Step 2c's two windows, with the original defect reproduced** when guard 1 was disabled | 2026-10-29 |
@@ -643,13 +644,25 @@ payload up against gravity loads up without having touched anything. On confirma
 contact-producing command stops immediately and the leash is re-seated on the measured angle;
 it does not keep pressing for the remaining `HSTL` dwell.
 
+**And in Pos-Vel a dwell is not an endpoint until the axis has gone somewhere, `A30`.** The
+angle-only test asks whether an axis has STOPPED; it never asked whether it started, so an axis
+resting on the stop it was just told to leave satisfied it - which is what hardware did on
+2026-12-18, one phase after a reversal, with a tenth of `HTRQ`. The dwell may now accept a stop
+only once the axis has travelled `HRTOL` **in the commanded direction since the phase began**,
+signed, and the dwell starts where it set off rather than at the phase boundary. Reversing off a
+loaded stop is slow by design - the leash caps position error, which caps the drive's restoring
+effort - so a phase that has not set off within `lead/HVEL + 2 x HSTL + SLACK` (4500 ms at the
+defaults) is called blocked, on the backoffs as well as the seeks. **MIT keeps the rule it was
+flown with.** And a CCW endpoint is checked against the CW one for plausible separation the
+moment it is proposed, rather than only after both have been found and reconfirmed.
+
 **The midpoint is an encoder-frame quantity.** The search measures physical stops through the
 encoder, so `DRLL`/`DPIT`/`DYAW` take no part in it; direction enters only afterwards, mapping
 mount targets onto the measured midpoint. See the coordinate transform below.
 
 | Parameter | Default | What it does |
 |---|---|---|
-| `HOME` | **0, disabled** | Run the endpoint search at every boot to find the mechanical centre. The drives use a relative encoder whose zero is assumed not to persist |
+| `HOME` | **0, disabled** | Run the endpoint search at every boot to find the mechanical centre. The drives use a relative encoder whose zero is assumed not to persist. **Requires the whole C2-A/C2-B group OFF - `GRUN 0`, `GZRO 0`, `GMOV 0`, `GCMI 0`** - because `GRUN = 1` is refused when `HOME = 1` and `GZRO`/`GMOV` each demand `GRUN`. A retained `GZRO = 1` leaves `init()` refusing the whole backend, which reaches the operator as `no gimbal on CAN`. `A30.1` |
 | `HVEL` | 10 deg/s | Approach speed toward a mechanical stop. In Pos-Vel this is transmitted as the frame's **speed limit**; before `A29.10` it was not, and the approach ran at `PVEL` |
 | `HTRQ` | 0.2 N.m | Pos-Vel endpoint **detection** threshold, confirmed over five distinct frames. **NOT a torque limit** - nothing here bounds what the drive applies, only how long the FC keeps asking. `GIMBAL-006` |
 | `RTRQ` | 0.6 N.m | Abnormal-load threshold outside an endpoint seek. A confirmed exceedance faults and disables **every** axis, which releases a gravity-loaded one. `0` disables the check |
@@ -658,7 +671,7 @@ mount targets onto the measured midpoint. See the coordinate transform below.
 | `HSTL` | 1000 ms | How long an axis must move less than `HDLT`, while motion is still commanded, before it counts as having reached its stop |
 | `HDLT` | 0.1 deg | Movement below this over the `HSTL` window counts as stopped |
 | `HTOL` | 3.0 deg | How far measured stop-to-stop travel may differ from twice the mechanical limit before homing fails |
-| `HRTOL` | 0.5 deg | How closely two approaches to the same stop must agree. Answers "was that a real endpoint", where `HTOL` answers "is the axis obstructed" |
+| `HRTOL` | 0.5 deg | How closely two approaches to the same stop must agree. Answers "was that a real endpoint", where `HTOL` answers "is the axis obstructed". **Also the minimum travel a Pos-Vel phase must make before its dwell counts** - `init()` guarantees it is smaller than the backoff distance, so a reseek can always satisfy it. `A30` |
 
 **The coordinate transform, mount frame to motor frame.** Two functions, exact inverses,
 applied in exactly two places - `set_target()` on the way in, `get_feedback()` on the way out:
