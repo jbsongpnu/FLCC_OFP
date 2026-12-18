@@ -4,6 +4,42 @@ Version history and verification record for the PNU-KAL FLCC OFP development bra
 newest first. The active status and plan are in `README.md`; the issue register is in
 `ISSUES.md`.
 
+## AP_PNUGimbal, 2026-12-18 - the operating limit comes from what the mount measured
+
+**All three axes homed on hardware for the first time** - roll, pitch and yaw, 59.59 /
+59.26 / 40.39 deg of travel, endpoint reconfirmations within about 0.02 deg, midpoint
+re-zeroing accepted on all three, `HOMING -> ALIGN -> RUN`. Pitch's mechanical centre is
++3.863 deg from where it powers up, which is the offset the search exists to find.
+
+**Then RUN drove pitch into its stop**, and two separate things had to be wrong for that.
+
+`MNT1_DEFLT_MODE` 3 with no RC channel assigned: `get_rc_input()` returns zero for an
+unassigned axis, and **that zero is mid-stick, not "no input"**. Stock RC targeting maps
+mid-stick to the midpoint of `MNT1_*_MIN/MAX`, which for the default pitch range of
+`-90/+30` is **-30 deg**. Roll and yaw sat still through the same flight only because
+their ranges were symmetric. For this mount an unassigned axis now means zero - roll and
+pitch earth-frame, yaw body-frame - per axis, with stabilisation untouched, and explicitly
+not `NEUTRAL`, which would switch stabilisation off.
+
+And the clamp was nominal. Pitch measured 29.63 deg of half-travel but `MPIT` says 30, so
+RUN was free to command 0.37 deg **past the stop** and hold there until torque reached
+`RTRQ`. Roll was 0.20 deg out the same way and escaped only because its target was zero.
+The operating limit is now `MIN(nominal, measured_half) - MARG`, latched per axis at
+homing, cleared with the origin, applied after stabilisation, trim and the frame
+transform, and enforced again in the only function that builds a motion frame. Homing is
+exempt - it has to reach the stops. When homing was required and nothing was measured,
+RUN transmits nothing rather than falling back to nominal.
+
+`MARG` is reused, not duplicated, and applied exactly once: the sweep-plausibility rule
+that shares it asks a different question at a different time.
+
+**`RTRQ` protection is hardware-verified** - 0.608 Nm against 0.600, `RUN -> FAULT`, all
+three disabled, re-homing required. It fired in RUN, where every axis is supervised; it
+would not have fired during a homing seek. `GIMBAL-006` stays open. PNU_OFP V5.1.31
+unchanged. See `A32`.
+
+---
+
 ## AP_PNUGimbal, 2026-12-18 - the travel gate now covers the torque path too
 
 **Roll homed on hardware, which validates the previous entry's correction on real drives:** CW

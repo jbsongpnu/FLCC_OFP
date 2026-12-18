@@ -5270,6 +5270,172 @@ aircraft.
 
 ---
 
+### A32 / GIMBAL-012 - all three axes homed, then RUN drove pitch into its stop, 2026-12-18
+
+Log `2026-12-18 19-26-41_Homing02.bin`, firmware `5a793b8b` (Rev3). **Operator-supplied
+hardware analysis; these logs were not reprocessed here.**
+
+#### A32.1 Homing: PASS, all three axes, for the first time on hardware
+
+| axis | CW | CCW | travel | midpoint |
+|---|---|---|---|---|
+| Roll | +29.83 | -29.76 | 59.59 | +0.048 |
+| Pitch | +33.49 | -25.77 | 59.26 | **+3.863** |
+| Yaw | +19.87 | -20.52 | 40.39 | -0.325 |
+
+Started 14.551 s, complete 216.881 s, `HOMING -> ALIGN -> RUN`. Endpoint reconfirmations
+within about 0.02 deg. Midpoint re-zeroing accepted on all three axes - the `ZERO` phase's
+`queue_zero()` followed by the `VERIFY` read-back.
+
+**Pitch's midpoint is +3.863 deg, not near zero.** The mechanical centre really is offset
+from where the mount powers up, which is what the search exists to find and what
+`GIMBAL-007` is about. Roll and yaw came out near zero by luck of installation.
+
+**MARK PASS:** three-axis Pos-Vel homing, midpoint re-zeroing, endpoint reconfirmation,
+RUN entry. The `A30` and `A31` endpoint corrections are now hardware-validated end to end.
+
+#### A32.2 The unintended pitch target: CONFIRMED, source-traced, arithmetic exact
+
+The operator's hypothesis was right in every part.
+
+`AP_Mount_Backend::get_rc_input()` returns 0 for an axis with no `RCn_OPTION` assigned.
+**That zero is not "no input" - it is MID-STICK**, and
+`update_mnt_target_from_rc_target()` feeds it into
+
+```
+angle = (in + 1) * 0.5 * (max - min) + min
+```
+
+which is **the midpoint of the configured range**. With `MNT1_PITCH_MIN/MAX` of `-90/+30`:
+
+```
+(0 + 1) * 0.5 * (30 - (-90)) + (-90)  =  60 - 90  =  -30.000 deg
+```
+
+Roll (`-30/+30`) and yaw (`-20/+20`) are symmetric, so their midpoint is zero. **That is
+why only pitch moved**, and the two stationary axes are the control case.
+
+Then `set_target()`: stabilisation subtracts the aircraft's +0.33 deg, giving -30.33; the
+nominal `MPIT` clamp pulls it to exactly -30.000; `DPIT = 1` gives `dir = -1`, so
+
+```
+motor = offset + dir * (-30) = 0 + 30 = +30.000
+```
+
+**The exactness of +30.000 is itself evidence the MPIT clamp was binding** - unclamped it
+would have been +30.33. The ramp is `advance_commanded()` at `SLEW`: 216.891 to 231.891 is
+15.000 s for 29.98 deg, **1.999 deg/s**, and the operator's two intermediate samples match
+to 0.002 deg.
+
+**NOT a defect, though it looks like one:** `latch_mid_offset()` has no production caller,
+so `_mid_offset_rad` stays 0. That is correct. The midpoint is applied as a **hardware
+re-zero** of the drive, not as a software offset, which is why `Pos` read -0.001 at RUN
+entry and why the stops sit at +-29.63 rather than +33.49/-25.77 afterwards.
+
+#### A32.3 The clamp was outside the real travel, on two axes
+
+| axis | measured half | nominal | `MNT1_*_MIN/MAX` | clamp vs the real stop |
+|---|---|---|---|---|
+| Roll | 29.80 | 30 | +-30 | **0.20 deg OUTSIDE** |
+| Pitch | 29.63 | 30 | -90/+30 | **0.37 deg OUTSIDE** |
+| Yaw | 20.20 | 20 | +-20 | 0.20 inside |
+
+**Roll had the same latent fault and escaped only because its target was zero.** `MARG`
+already exists for exactly this and its own documentation says "Keep MNT1_ROLL/PITCH/YAW_
+MIN/MAX consistent with this; they are not derived from it." Nothing enforced that.
+
+#### A32.4 RTRQ: PASS on hardware
+
+0.608 Nm against `RTRQ` 0.600 at 234.571 s. `RUN -> FAULT`, all three drives disabled,
+`clear_origin_state()` cleared `_homed_this_boot` so re-homing is required. First hardware
+confirmation of the abnormal-torque protection.
+
+**`GIMBAL-006` STAYS OPEN, and this does not weaken that.** `RTRQ` fired in RUN, where
+every axis is supervised. It would NOT have fired during a homing seek: `run_torque_watch()`
+skips `_homing_axis` while `homing_in_seek()` is true, which covers all six homing phases.
+A working protection in one state is not a verified continuous torque limit, and nothing
+here measured what the drive actually applies.
+
+#### A32.5 The corrections
+
+**Commissioning parameters** - recorded as a commissioning configuration, not as changed
+stock defaults for other mount backends:
+
+| parameter | value |
+|---|---|
+| `MNT1_DEFLT_MODE` / `MNT1_RC_RATE` | 3 / 0 |
+| `MNT1_ROLL_MIN/MAX` | -25 / +25 |
+| `MNT1_PITCH_MIN/MAX` | **-25 / +25** |
+| `MNT1_YAW_MIN/MAX` | -15 / +15 |
+| `CAN_D1_PNU_MRLL/MPIT/MYAW` | 30 / 30 / 20 |
+| `CAN_D1_PNU_MARG` | 5 |
+
+**F1, the measured RUN soft limit.** `run_limit = MIN(nominal, measured_half) - MARG`,
+latched per axis as that axis finishes `VERIFY`, cleared with the origin.
+
+```
+Roll  +-24.80    Pitch +-24.63    Yaw +-15.00
+```
+
+Symmetric, and that is exact rather than approximate: the midpoint is the arithmetic mean
+of the two endpoints and the drive has just been re-zeroed on it, so the two sides are
+equal **by construction**. Storing them independently would store the same number twice.
+
+**`MARG` IS APPLIED EXACTLY ONCE.** `homing_travel_plausible()` also reads it, to ask
+whether a SWEEP was big enough - a different question at a different time - and neither
+reads the other's result. Verified by test `S5_35`.
+
+Applied **after** stabilisation, after `MNT1_*_MIN/MAX`, after the trim, after the nominal
+clamp and after the transform into the motor frame, because it is the only bound in the
+chain that was measured on this mount. Enforced in `set_target()` AND again in
+`send_motion()`, which is the only function that builds a motion frame.
+
+**RUN ONLY.** Homing drives deliberately into the stops; clamping it would destroy the
+measurement the limit is made from. And when homing was required but no limit was
+measured, `send_motion()` **transmits nothing** rather than falling back to the nominal
+limit - in Pos-Vel the drive holds its last position, which is inside the travel.
+
+**F2, zero for an unassigned RC axis.** Per axis, RC targeting only, `ANGLE` targets only:
+roll and pitch earth-frame zero, yaw body-frame zero. Stabilisation is untouched - this
+substitutes a target and nothing else, and is explicitly NOT `NEUTRAL` mode, which switches
+stabilisation off. An axis whose channel IS assigned but reading nothing is an RC failure
+and keeps the existing `in_rc_failsafe()` and `NEUTRAL_ON_RC_FS` behaviour, unchanged.
+
+#### A32.6 Verification
+
+Serialized, one run per `vcan0`, explicit wall-clock timeout, terminal state read from the
+statustext or the scenario's own verdict. Aircraft parameter set, `PMAX`/`VMAX`/`TMAX`
+matched on both sides.
+
+| | case | result |
+|---|---|---|
+| A | asymmetric pitch range, no RC assigned | pitch **0.060** - was the motor +30 that hit the stop |
+| B | commissioning limits | 0.070 / 0.060 / -0.000, all at the midpoint |
+| C | simulated lean, `AHRS_TRIM_Y` +0.1 | **-5.670**: mount bf +5.73 against a -5.73 lean, motor-frame by `DPIT` |
+| D | MAVLink -80 deg, past every limit | **25.000**, the measured limit |
+| E | **measured travel narrower than nominal** | travel 41.40, half 20.70, **limit 15.72 where nominal gives 17.00** |
+| F | RC on pitch only | pitch tracks to -19.94 (0.80 stick of 25 deg); **roll and yaw stay at zero** |
+| G | trim at 2 Hz | 10 deg trim -> -9.94; 30 deg trim -> **-25.000**, so the clamp is after the trim |
+| H | ordinary MAVLink targeting | -10 deg -> 10.060 |
+| I | origin invalidation | `RTRQ` scenario: `origin lost (motors disabled), homing required` |
+| J | the nine `A31` homing cases | all reproduce: 34.67 / 30.03 / 49.18 / 18.53 s against `A31`'s 34.7 / 30.1 / 49.2 / 18.5 |
+
+**E IS THE ONLY CASE THAT PROVES THE RULE.** A, B, D and G all land where nominal and
+measured coincide, because the fake's travel matches its nominal limit. Only E has them
+differ, and there the measured side won.
+
+245 C++ tests and 153 Python tests pass.
+
+**FOUR OF THESE CASES FAILED FIRST TIME AND ALL FOUR WERE THE TEST, NOT THE FIRMWARE** -
+recorded because the pattern is the lesson. C asserted a mount-frame number against a
+motor-frame probe. E hard-coded 15.00, ignoring that the fake models a COMPLIANT stop, so
+the axis settles past its nominal limit by `|tau|/stiffness` and the FC measures that
+deflected position - the same +1.4 deg that makes every 60 deg axis measure 61.4. F
+asserted full stick at an assumed 1100-1900 RC range, then measured 10 s after the
+overrides had expired. Each is now DERIVED - from the firmware's own reported travel, from
+the actual RC calibration - rather than predicted. A test that asserts a number you
+predicted tests your arithmetic; one that asserts a rule tests the system.
+
 ### A31 - the travel gate had a second door: residual torque, 2026-12-18
 
 **`A30` gated the dwell and left the torque path open.** The reasoning was that torque is

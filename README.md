@@ -407,6 +407,8 @@ evidence.**
 
 | What | When |
 |---|---|
+| **All three axes homed**, firmware `5a793b8b` on CubeOrangePlus. Travel 59.59 / 59.26 / 40.39 deg, endpoint reconfirmation within ~0.02 deg, midpoint re-zeroing accepted on all three, `HOMING -> ALIGN -> RUN`. **Pitch's mechanical centre is +3.863 deg from its power-up position**, which is the offset the search exists to find. **Bench, not flown.** `A32.1` | bench 2026-12-18 |
+| **`RTRQ` abnormal-torque protection**, same flight: 0.608 Nm against 0.600, `RUN -> FAULT`, all three drives disabled, re-homing required. It fired **in RUN**, where every axis is supervised - it would not have fired during a homing seek, so `GIMBAL-006` is untouched by it. `A32.4` | bench 2026-12-18 |
 | **`PNU_GCS_COMPAT = 2` fixes a standard ground station**, firmware `5628408800` on CubeOrangePlus with Mission Planner. `COMPAT = 1` read ~90%; changing to **2 without a reboot** took it to **~99%** immediately, the BAD CRC errors disappeared, and **dataflash log download worked** - the operation that had timed out. **Bench, not flown.** The CRC errors are resolved in this configuration, not traced to a mechanism: no serial capture was taken. `GCS-006c` | bench 2026-12-18 |
 | **A V5.1.0-era KGCS cannot parse an unknown MAVLink id, and suppressing the three added messages fixes it.** Flown with `TM50`/`TM60`/`TM61` suppressed. **On a temporary compile-time macro build, NOT on V5.1.31** - the parameter did not exist yet | flight 2026-11-20 |
 | ECU fuel quantity entered through `TC60` from **PNU-GCS `V1.0.0-rc`** with all messages transmitting - a *second* independent implementation written from `pnu_kal.xml`. Same macro build. **`TM50`/`TM60`/`TM61` have now flown with a ground station displaying them** | bench + flight 2026-11-20 |
@@ -550,6 +552,7 @@ enumerated below**, in "Complete parameter reference".
 | Viewpro mount | `MNT1_TYPE = 11`, `CAM1_TYPE = 4`, `SERIALx_BAUD = 115`, `SERIALx_PROTOCOL = 8` |
 | Gremsy mount | `MNT1_TYPE = 6`, `CAM1_TYPE = 6`, `SERIALx_BAUD = 115`, `SERIALx_PROTOCOL = 2`. **Set the VIO's camera component to 100**, not its default 101. **Set `MNT1_YAW_MIN/MAX` explicitly** - `GCS-003` |
 | Pitch limits | `MNT1_PITCH_MIN = -(degrees of DOWN travel)`, `MNT1_PITCH_MAX = +(degrees of UP travel)`. Viewpro **-90 / 45**; Gremsy VIO **-90 / 15** |
+| **PNU gimbal pointing limits** | **`MNT1_*_MIN/MAX` MUST be set for this mount and the defaults are actively dangerous.** `MNT1_PITCH_MIN/MAX` ships as `-90/+30`, and with no RC channel assigned stock RC targeting commands **the midpoint of the range** - `-30 deg` - because `get_rc_input()` returns zero for an unassigned axis and **zero is mid-stick, not "no input"**. That is what drove pitch into its stop on 2026-12-18. The commissioning values are **roll and pitch `-25/+25`, yaw `-15/+15`** - `MRLL/MPIT/MYAW` minus `MARG`. This firmware now substitutes zero for an unassigned axis, but a symmetric range is still what you want: an asymmetric one aimed at a camera is wrong for an antenna |
 
 **`PNU_OPTS` and the gimbal parameters do not exist until the driver is allocated.** That needs
 `CAN_Dn_PROTOCOL = 15`, `CAN_Pn_DRIVER = n` (**defaults to 0 = Disabled** on CubeOrangePlus) and
@@ -620,8 +623,9 @@ live. Twenty-eight of them are gimbal parameters.
 
 | Parameter | Default | What it does |
 |---|---|---|
-| `MRLL` `MPIT` `MYAW` | 30, 30, 20 deg | Mechanical hard stops, plus and minus. Applied as the **last** clamp, so a conflict with `MNT1_*_MIN/MAX` shows up as the gimbal quietly refusing a commanded angle |
-| `MARG` | 5 deg | How far inside the hard stop the operating limit sits, per side |
+| `MRLL` `MPIT` `MYAW` | 30, 30, 20 deg | Mechanical hard stops, plus and minus. **NOMINAL - what you believe the axis can do.** On 2026-12-18 pitch measured 29.63 deg of half-travel against a nominal 30, so RUN could command 0.37 deg **past the stop** and hold there until `RTRQ` faulted the aircraft. After homing these are no longer the last word: see the measured RUN limit below |
+| `MARG` | 5 deg | How far inside the hard stop the operating limit sits, per side. **Read twice, applied once each**: homing requires a sweep of at least `2 x (MRLL - MARG)`, and after homing the RUN limit becomes `MIN(nominal, measured_half) - MARG`. The two are different questions at different times and neither compounds the other |
+| *(derived)* **RUN soft limit** | `MIN(nominal, measured_half) - MARG` | **Not a parameter - measured.** Latched per axis as homing finishes, from that axis's own two endpoints, and cleared the moment the origin is. On the 2026-12-18 mount: roll **+-24.80**, pitch **+-24.63**, yaw **+-15.00**. Applied after stabilisation, after `MNT1_*_MIN/MAX`, after the trim and after the transform into the motor frame, because it is the only bound in the chain that was measured on *this* mount. **Homing is exempt** - it has to reach the stops. If homing was required and no limit was measured, **RUN transmits nothing** rather than using the nominal one |
 | `SLEW` | 45 deg/s | Maximum rate the gimbal angle command may change. Bounds how fast anything can tell a bulky payload to move, and is what makes the first target after startup safe |
 | `PVEL` | 60 deg/s | Speed limit in the second field of every **position/velocity** command - `PNU_MODE` 1 only. Keep it above `SLEW` so the FC's limiter shapes motion and this stays a backstop; below `SLEW` the motor becomes the binding limit and lags with no symptom the FC can see. **Never measured on a motor** |
 
