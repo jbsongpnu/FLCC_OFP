@@ -830,7 +830,25 @@ void AP_PNUGimbal_Backend::run_homing(void)
         // hold rather than a move
         homing_hold(axis, 0.0f);
         if (fabsf(angle_rad) <= _homing_reconfirm_tol_rad) {
-            GCS_SEND_TEXT(MAV_SEVERITY_INFO, "PNUGimbal: %s homed", axis_name(axis));
+            // GIMBAL-012.  LATCH THE OPERATING LIMIT FROM WHAT THIS AXIS MEASURED, here
+            // and not at the end of all three, because _theta_cw_rad and _theta_ccw_rad
+            // are reused by the next axis and would be gone.
+            //
+            // A failure here is NOT a homing failure.  The endpoints were found and
+            // reconfirmed and the zero was accepted; what has failed is that MARG leaves
+            // no operating range inside them.  Homing stands, and run_limit_missing()
+            // then refuses to transmit in RUN rather than quietly using the nominal
+            // limit, which is the whole point.
+            const char *limit_reason = "";
+            if (latch_run_limit(axis, _theta_cw_rad, _theta_ccw_rad, limit_reason)) {
+                GCS_SEND_TEXT(MAV_SEVERITY_INFO, "PNUGimbal: %s homed, run limit +-%.2f",
+                              axis_name(axis),
+                              (double)degrees(_run_limit_rad[axis]));
+            } else {
+                GCS_SEND_TEXT(MAV_SEVERITY_CRITICAL,
+                              "PNUGimbal: %s homed but no run limit: %s",
+                              axis_name(axis), limit_reason);
+            }
             _hold_angle_rad[axis] = 0.0f;
 
             if ((uint32_t(axis) + 1U) < AP_PNUGIMBAL_NUM_AXES) {

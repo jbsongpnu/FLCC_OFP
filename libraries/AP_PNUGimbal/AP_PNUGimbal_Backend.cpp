@@ -3079,6 +3079,102 @@ bool AP_PNUGimbal_Backend::latch_mid_offset(uint8_t axis, float offset_rad,
     return true;
 }
 
+// GIMBAL-012.  Pure, so the arithmetic can be exercised without a vehicle.
+//
+// @measured_half_rad is HALF the stop-to-stop travel.  @mech_rad is the nominal limit.
+// The tighter of the two wins, then MARG comes off it - once.
+//
+// FAILS rather than clamping to zero when nothing sensible is left: a margin bigger than
+// the travel means the axis cannot reach its own operating range, and pretending it has a
+// zero-width one would let RUN command exactly one angle and call that normal.
+bool AP_PNUGimbal_Backend::run_limit_compute(float mech_rad, float measured_half_rad,
+                                             float margin_rad, float &limit_rad)
+{
+    if (!isfinite(mech_rad) || !isfinite(measured_half_rad) || !isfinite(margin_rad)) {
+        return false;
+    }
+    if (!is_positive(mech_rad) || !is_positive(measured_half_rad) ||
+        is_negative(margin_rad)) {
+        return false;
+    }
+    const float limit = MIN(mech_rad, measured_half_rad) - margin_rad;
+    if (!is_positive(limit)) {
+        return false;
+    }
+    limit_rad = limit;
+    return true;
+}
+
+bool AP_PNUGimbal_Backend::latch_run_limit(uint8_t axis, float cw_rad, float ccw_rad,
+                                           const char *&reason)
+{
+    if (axis >= AP_PNUGIMBAL_NUM_AXES) {
+        reason = "bad axis";
+        return false;
+    }
+
+    // Half the measured travel.  The midpoint is the mean of these two, and the drive has
+    // just been re-zeroed on it, so this is the distance to EITHER stop.
+    const float half_rad = fabsf(cw_rad - ccw_rad) * 0.5f;
+
+    float limit_rad = 0.0f;
+    if (!run_limit_compute(_mech_limit_rad[axis], half_rad, _operating_margin_rad,
+                           limit_rad)) {
+        reason = "no operating range left";
+        return false;
+    }
+
+    _run_limit_rad[axis] = limit_rad;
+    _run_limit_valid[axis] = true;
+    _run_limit_reported[axis] = false;
+    return true;
+}
+
+float AP_PNUGimbal_Backend::apply_run_soft_limit(uint8_t axis, float motor_rad) const
+{
+    if (axis >= AP_PNUGIMBAL_NUM_AXES) {
+        return motor_rad;
+    }
+
+    // RUN ONLY.  HOMING drives deliberately into the stops, ALIGN and HOLD re-seat the
+    // command on a measurement that is already inside the travel, and MAINTENANCE is the
+    // operator's.  Clamping any of those would break the measurement this limit is made
+    // from.
+    if (_state != State::RUN) {
+        return motor_rad;
+    }
+    if (!_run_limit_valid[axis]) {
+        // Caller must have asked run_limit_missing() first.  When homing is NOT required
+        // there is no measurement to be had and the nominal clamp in set_target() is the
+        // only limit there has ever been for that configuration.
+        return motor_rad;
+    }
+
+    // Motor frame, and the re-zero put the mechanical midpoint at zero, so the interval
+    // really is symmetric about the drive's own origin.
+    return constrain_float(motor_rad, -_run_limit_rad[axis], _run_limit_rad[axis]);
+}
+
+bool AP_PNUGimbal_Backend::run_limit_refusal_due(uint8_t axis)
+{
+    if (axis >= AP_PNUGIMBAL_NUM_AXES || _run_limit_reported[axis]) {
+        return false;
+    }
+    _run_limit_reported[axis] = true;
+    return true;
+}
+
+bool AP_PNUGimbal_Backend::run_limit_missing(uint8_t axis) const
+{
+    if (axis >= AP_PNUGIMBAL_NUM_AXES) {
+        return true;
+    }
+    if (!_homing_enabled) {
+        return false;           // nothing was ever supposed to measure one
+    }
+    return !_run_limit_valid[axis];
+}
+
 // ---------------------------------------------------------------------------
 // Targets
 // ---------------------------------------------------------------------------
@@ -3140,9 +3236,19 @@ void AP_PNUGimbal_Backend::set_target(uint8_t axis, const AP_PNUGimbal_Target &t
     const float dir = _axis_dir[axis];
     const float offset_rad = _mid_offset_valid[axis] ? _mid_offset_rad[axis] : 0.0f;
 
-    _axis[axis].target.position_rad = mount_to_motor(target.position_rad + _trim_rad[axis],
-                                                     dir, offset_rad,
-                                                     _mech_limit_rad[axis]);
+    // GIMBAL-012.  THE MEASURED OPERATING LIMIT, APPLIED AFTER EVERYTHING ELSE - after
+    // AP_Mount's stabilisation and its own MNT1_*_MIN/MAX, after the trim, after the
+    // nominal mechanical clamp and after the transform into the motor frame.  It is last
+    // because it is the only bound in the chain that was MEASURED on this mount; the ones
+    // in front of it are all somebody's belief about the hardware.
+    //
+    // Bounding the TARGET as well as the frame on the wire keeps the slew limiter honest:
+    // left unbounded, commanded would walk off past the limit while every frame sent was
+    // clamped, and the axis would then lag by that distance when the target came back.
+    _axis[axis].target.position_rad =
+        apply_run_soft_limit(axis,
+                             mount_to_motor(target.position_rad + _trim_rad[axis],
+                                            dir, offset_rad, _mech_limit_rad[axis]));
 
     // THE OFFSET IS A POSITION TRANSLATION.  A rate and a torque are translation
     // invariant, so only the direction applies to them - writing the offset into either
@@ -3315,6 +3421,13 @@ bool AP_PNUGimbal_Backend::clear_origin_state(void)
     for (uint8_t axis = 0; axis < AP_PNUGIMBAL_NUM_AXES; axis++) {
         had_origin = had_origin || _mid_offset_valid[axis];
         _mid_offset_valid[axis] = false;
+
+        // GIMBAL-012.  The operating limit is measured FROM the origin, so it cannot
+        // outlive it.  Keeping it would leave a bound that looks measured, centred on a
+        // zero that no longer means anything.
+        _run_limit_valid[axis] = false;
+        _run_limit_rad[axis] = 0.0f;
+        _run_limit_reported[axis] = false;
     }
     return had_origin;
 }

@@ -60,6 +60,13 @@ public:
         _axis_dir[axis] = dir;
         _mid_offset_rad[axis] = 0.0f;
         _mid_offset_valid[axis] = false;
+        // GIMBAL-012.  The fixture is a shared static, so configuring an axis has to
+        // clear what the previous test measured on it - the same reason the midpoint is
+        // cleared here.  A stale run limit would also be a real-world bug if any path
+        // reconfigured an axis without re-homing.
+        _run_limit_rad[axis] = 0.0f;
+        _run_limit_valid[axis] = false;
+        _run_limit_reported[axis] = false;
     }
 
     void inject_offset(uint8_t axis, float offset_deg)
@@ -91,6 +98,31 @@ public:
     {
         return latch_mid_offset(axis, radians(offset_deg), reason);
     }
+
+    // GIMBAL-012 ----------------------------------------------------------------------
+    bool try_run_limit(uint8_t axis, float cw_deg, float ccw_deg, const char *&reason)
+    {
+        return latch_run_limit(axis, radians(cw_deg), radians(ccw_deg), reason);
+    }
+    static bool compute_run_limit(float mech_deg, float half_deg, float margin_deg,
+                                  float &limit_deg)
+    {
+        float limit_rad = 0.0f;
+        const bool ok = run_limit_compute(radians(mech_deg), radians(half_deg),
+                                          radians(margin_deg), limit_rad);
+        limit_deg = ok ? degrees(limit_rad) : 0.0f;
+        return ok;
+    }
+    void set_homing_enabled(bool on) { _homing_enabled = on; }
+    bool run_limit_ok(uint8_t axis) const { return _run_limit_valid[axis]; }
+    float run_limit_deg(uint8_t axis) const { return degrees(_run_limit_rad[axis]); }
+    float soft_limit_deg(uint8_t axis, float motor_deg)
+    {
+        return degrees(apply_run_soft_limit(axis, radians(motor_deg)));
+    }
+    bool limit_missing(uint8_t axis) const { return run_limit_missing(axis); }
+    bool refusal_due(uint8_t axis) { return run_limit_refusal_due(axis); }
+    bool clear_origin_for_test(void) { return clear_origin_state(); }
     // the clearing half, which is what M10 is about - invalidate_origin() itself reports
     // to the GCS and so cannot run in a test binary
     bool force_clear(void) { return clear_origin_state(); }
@@ -4104,4 +4136,156 @@ TEST_F(PNUGimbalStage5, S5_32_RTRQSupervisionIsNotTheGateAndIsUnchanged)
         EXPECT_FALSE(b.confirm_torque(AP_PNUGIMBAL_AXIS_PITCH, 0.6f))
             << "0.2076 Nm is nowhere near RTRQ and must not read as an abnormal load";
     }
+}
+
+// ---------------------------------------------------------------------------------------
+// GIMBAL-012 : the RUN soft limit comes from what the mount MEASURED.
+//
+// 2026-12-18, Homing02.  All three axes homed.  Pitch measured 59.26 deg stop to stop, so
+// its real half-travel is 29.63 - but MPIT is 30, so RUN was free to command 30.000 and
+// hold 0.37 deg inside the stop until torque reached RTRQ and faulted the vehicle.
+// ---------------------------------------------------------------------------------------
+
+TEST_F(PNUGimbalStage5, S5_33_MeasuredTravelWinsWhenItIsTighterThanNominal)
+{
+    float limit = 0.0f;
+    // the three hardware axes, with MARG 5
+    ASSERT_TRUE(b.compute_run_limit(30.0f, 29.63f, 5.0f, limit));   // pitch
+    EXPECT_NEAR(24.63f, limit, 0.01f);
+    ASSERT_TRUE(b.compute_run_limit(30.0f, 29.80f, 5.0f, limit));   // roll
+    EXPECT_NEAR(24.80f, limit, 0.01f);
+    ASSERT_TRUE(b.compute_run_limit(20.0f, 20.20f, 5.0f, limit));   // yaw: nominal tighter
+    EXPECT_NEAR(15.00f, limit, 0.01f);
+}
+
+TEST_F(PNUGimbalStage5, S5_34_NominalWinsWhenTheMountMeasuredMoreThanItClaims)
+{
+    // An axis that measures MORE than nominal does not get to use the extra: MRLL/MPIT/
+    // MYAW are the operator's statement of what the structure may do, and a measurement
+    // cannot widen it.
+    float limit = 0.0f;
+    ASSERT_TRUE(b.compute_run_limit(30.0f, 45.0f, 5.0f, limit));
+    EXPECT_NEAR(25.0f, limit, 0.01f) << "min(nominal, measured) - MARG, nominal side";
+}
+
+TEST_F(PNUGimbalStage5, S5_35_TheMarginIsAppliedExactlyOnce)
+{
+    // MARG is also read by homing_travel_plausible() to judge a sweep.  The two uses must
+    // not compound: 30 nominal with 5 of margin is 25 of operating range, not 20.
+    float limit = 0.0f;
+    ASSERT_TRUE(b.compute_run_limit(30.0f, 30.0f, 5.0f, limit));
+    EXPECT_NEAR(25.0f, limit, 0.01f);
+    // and the sweep bound that shares MARG is unchanged by any of this
+    float min_deg = 0.0f, max_deg = 0.0f;
+    b.set_mech_limit_deg(AP_PNUGIMBAL_AXIS_PITCH, 30.0f);
+    b.set_margin_deg(5.0f);
+    EXPECT_TRUE(b.plausible(AP_PNUGIMBAL_AXIS_PITCH, 59.26f, min_deg, max_deg));
+    EXPECT_NEAR(50.0f, min_deg, 0.01f) << "2 * (30 - 5), the sweep rule";
+}
+
+TEST_F(PNUGimbalStage5, S5_36_NoOperatingRangeLeftIsRefusedNotZeroed)
+{
+    float limit = 123.0f;
+    EXPECT_FALSE(b.compute_run_limit(30.0f, 4.0f, 5.0f, limit)) << "margin exceeds travel";
+    EXPECT_FALSE(b.compute_run_limit(30.0f, 5.0f, 5.0f, limit)) << "exactly zero width";
+    EXPECT_FALSE(b.compute_run_limit(0.0f, 29.6f, 5.0f, limit));
+    EXPECT_FALSE(b.compute_run_limit(30.0f, nanf(""), 5.0f, limit));
+}
+
+TEST_F(PNUGimbalStage5, S5_37_LatchUsesHalfTheMeasuredTravelEitherWayRound)
+{
+    const char *reason = "";
+    b.configure(AP_PNUGIMBAL_AXIS_PITCH, 30.0f, -1.0f);
+    b.set_margin_deg(5.0f);
+    // the hardware endpoints, pre-re-zero
+    ASSERT_TRUE(b.try_run_limit(AP_PNUGIMBAL_AXIS_PITCH, 33.49f, -25.77f, reason));
+    EXPECT_NEAR(24.63f, b.run_limit_deg(AP_PNUGIMBAL_AXIS_PITCH), 0.01f);
+    // swapping the endpoints is the same measurement
+    ASSERT_TRUE(b.try_run_limit(AP_PNUGIMBAL_AXIS_PITCH, -25.77f, 33.49f, reason));
+    EXPECT_NEAR(24.63f, b.run_limit_deg(AP_PNUGIMBAL_AXIS_PITCH), 0.01f);
+}
+
+TEST_F(PNUGimbalStage5, S5_38_TheClampIsRunOnlyAndSymmetricAboutTheRezeroedOrigin)
+{
+    const char *reason = "";
+    b.configure(AP_PNUGIMBAL_AXIS_PITCH, 30.0f, -1.0f);
+    b.set_margin_deg(5.0f);
+    ASSERT_TRUE(b.try_run_limit(AP_PNUGIMBAL_AXIS_PITCH, 33.49f, -25.77f, reason));
+
+    b.set_state_for_test(AP_PNUGimbal_Backend::State::RUN);
+    EXPECT_NEAR(24.63f, b.soft_limit_deg(AP_PNUGIMBAL_AXIS_PITCH, 30.0f), 0.01f)
+        << "the 2026-12-18 command, now bounded inside the measured stop";
+    EXPECT_NEAR(-24.63f, b.soft_limit_deg(AP_PNUGIMBAL_AXIS_PITCH, -30.0f), 0.01f);
+    EXPECT_NEAR(10.0f, b.soft_limit_deg(AP_PNUGIMBAL_AXIS_PITCH, 10.0f), 0.01f);
+
+    // HOMING must reach the stops; clamping it would destroy the measurement
+    b.set_state_for_test(AP_PNUGimbal_Backend::State::HOMING);
+    EXPECT_NEAR(33.0f, b.soft_limit_deg(AP_PNUGIMBAL_AXIS_PITCH, 33.0f), 0.01f);
+}
+
+TEST_F(PNUGimbalStage5, S5_39_NoSilentFallbackToNominalWhenHomingWasRequired)
+{
+    b.configure(AP_PNUGIMBAL_AXIS_PITCH, 30.0f, -1.0f);
+    b.set_homing_enabled(true);
+    EXPECT_TRUE(b.limit_missing(AP_PNUGIMBAL_AXIS_PITCH))
+        << "homing required and nothing measured: RUN must refuse, not use MPIT";
+
+    const char *reason = "";
+    b.set_margin_deg(5.0f);
+    ASSERT_TRUE(b.try_run_limit(AP_PNUGIMBAL_AXIS_PITCH, 33.49f, -25.77f, reason));
+    EXPECT_FALSE(b.limit_missing(AP_PNUGIMBAL_AXIS_PITCH));
+
+    // a mount that never homes has no measurement to wait for
+    b.set_homing_enabled(false);
+    b.configure(AP_PNUGIMBAL_AXIS_ROLL, 30.0f, 1.0f);
+    EXPECT_FALSE(b.limit_missing(AP_PNUGIMBAL_AXIS_ROLL));
+}
+
+TEST_F(PNUGimbalStage5, S5_40_TheLimitDiesWithTheOriginItWasMeasuredFrom)
+{
+    const char *reason = "";
+    b.configure(AP_PNUGIMBAL_AXIS_PITCH, 30.0f, -1.0f);
+    b.set_margin_deg(5.0f);
+    ASSERT_TRUE(b.try_run_limit(AP_PNUGIMBAL_AXIS_PITCH, 33.49f, -25.77f, reason));
+    ASSERT_TRUE(b.run_limit_ok(AP_PNUGIMBAL_AXIS_PITCH));
+    b.set_homing_enabled(true);
+
+    b.clear_origin_for_test();
+
+    EXPECT_FALSE(b.run_limit_ok(AP_PNUGIMBAL_AXIS_PITCH));
+    EXPECT_TRUE(b.limit_missing(AP_PNUGIMBAL_AXIS_PITCH))
+        << "a bound centred on a zero that no longer exists is worse than none";
+    b.set_state_for_test(AP_PNUGimbal_Backend::State::RUN);
+    EXPECT_NEAR(30.0f, b.soft_limit_deg(AP_PNUGIMBAL_AXIS_PITCH, 30.0f), 0.01f)
+        << "nothing to clamp with; the refusal is what protects the axis";
+}
+
+TEST_F(PNUGimbalStage5, S5_41_TheRefusalIsAnnouncedOnceAndRearmsWithANewLimit)
+{
+    b.configure(AP_PNUGIMBAL_AXIS_YAW, 20.0f, 1.0f);
+    EXPECT_TRUE(b.refusal_due(AP_PNUGIMBAL_AXIS_YAW));
+    EXPECT_FALSE(b.refusal_due(AP_PNUGIMBAL_AXIS_YAW)) << "every tick refuses; one says so";
+
+    const char *reason = "";
+    b.set_margin_deg(5.0f);
+    ASSERT_TRUE(b.try_run_limit(AP_PNUGIMBAL_AXIS_YAW, 20.2f, -20.2f, reason));
+    EXPECT_TRUE(b.refusal_due(AP_PNUGIMBAL_AXIS_YAW))
+        << "a fresh measurement re-arms the message for the next time it is lost";
+}
+
+TEST_F(PNUGimbalStage5, S5_42_TheTargetPathIsBoundedByTheMeasuredLimit)
+{
+    // end to end through set_target(): the exact 2026-12-18 case, DPIT = 1 so dir = -1,
+    // mount -30 deg, which used to become motor +30.000.
+    const char *reason = "";
+    b.configure(AP_PNUGIMBAL_AXIS_PITCH, 30.0f, -1.0f);
+    b.set_margin_deg(5.0f);
+    ASSERT_TRUE(b.try_run_limit(AP_PNUGIMBAL_AXIS_PITCH, 33.49f, -25.77f, reason));
+    b.set_state_for_test(AP_PNUGimbal_Backend::State::RUN);
+
+    AP_PNUGimbal_Target t{};
+    t.position_rad = radians(-30.0f);
+    b.set_target(AP_PNUGIMBAL_AXIS_PITCH, t);
+    EXPECT_NEAR(24.63f, b.motor_target_deg(AP_PNUGIMBAL_AXIS_PITCH), 0.01f)
+        << "was +30.000, which is 0.37 deg past the measured stop";
 }

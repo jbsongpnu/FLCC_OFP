@@ -405,7 +405,29 @@ void AP_PNUGimbal_CubeMars::send_motion(uint8_t axis)
 {
     // commanded(), not the raw target: the slew limit lives one layer up and bounds how
     // fast a bulky payload can be told to move
-    const AP_PNUGimbal_Target &target = commanded(axis);
+    const AP_PNUGimbal_Target &commanded_target = commanded(axis);
+
+    // GIMBAL-012.  THE LAST THING BETWEEN A COMMAND AND THE WIRE.
+    //
+    // set_target() already bounds the target, so in normal operation this changes nothing.
+    // It is here anyway because this is the only function that builds a motion frame, and
+    // "the soft limit cannot be bypassed" has to be true of the frame rather than of one
+    // path that happens to reach it.  advance_commanded() interpolates toward an already
+    // bounded target and the C2-B bench profile writes commanded directly.
+    if ((_state == State::RUN) && run_limit_missing(axis)) {
+        // Homing was required, this axis has no measured limit, and the nominal one is
+        // what let RUN push pitch into its stop on 2026-12-18.  Send nothing: in Pos-Vel
+        // the drive holds its last commanded position, which is inside the travel.
+        if (run_limit_refusal_due(axis)) {
+            GCS_SEND_TEXT(MAV_SEVERITY_CRITICAL,
+                          "PNUGimbal: %s has no measured limit, not commanding",
+                          axis_name(axis));
+        }
+        return;
+    }
+
+    AP_PNUGimbal_Target target = commanded_target;
+    target.position_rad = apply_run_soft_limit(axis, target.position_rad);
 
     uint8_t data[8] = {};
     uint8_t dlc;

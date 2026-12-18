@@ -643,6 +643,43 @@ protected:
     // discards every midpoint WHATEVER _homed_this_boot says.
     bool latch_mid_offset(uint8_t axis, float offset_rad, const char *&reason);
 
+    // GIMBAL-012.  THE OPERATING LIMIT, FROM WHAT THE MOUNT ACTUALLY MEASURED.
+    //
+    // MRLL/MPIT/MYAW are NOMINAL - what the operator believes the axis can do.  On
+    // 2026-12-18 pitch measured 59.26 deg stop to stop, so its real half-travel is 29.63,
+    // and the nominal 30 let RUN command 0.37 deg PAST the stop and hold there until RTRQ
+    // faulted.  Roll was 0.20 deg out the same way and escaped only because its target
+    // happened to be zero.
+    //
+    //     run_limit = MIN(nominal, measured_half) - MARG
+    //
+    // MARG is reused rather than duplicated: it already means "how far inside the
+    // mechanical limit the operating limit sits", and homing already requires the measured
+    // travel to be at least twice the resulting limit.  THE MARGIN IS APPLIED EXACTLY ONCE
+    // - homing_travel_plausible() uses MARG to judge whether a SWEEP was big enough, which
+    // is a different question asked at a different time, and neither reads the other's
+    // result.
+    //
+    // Symmetric, and that is not an approximation: _theta_mid_rad is the arithmetic mean
+    // of the two endpoints, so after the re-zero the two sides are equal BY CONSTRUCTION.
+    // Storing them independently would store the same number twice.
+    static bool run_limit_compute(float mech_rad, float measured_half_rad,
+                                  float margin_rad, float &limit_rad);
+    bool latch_run_limit(uint8_t axis, float cw_rad, float ccw_rad, const char *&reason);
+
+    // The final clamp, in the MOTOR frame, applied in RUN only.  Homing must reach the
+    // mechanical stops - that is its whole purpose - so it is not subject to this.
+    float apply_run_soft_limit(uint8_t axis, float motor_rad) const;
+
+    // True when RUN must NOT transmit: this mount has to home, and this axis has no
+    // measured limit.  Falling back to the nominal one is the bug this exists to prevent.
+    bool run_limit_missing(uint8_t axis) const;
+
+    // True the FIRST time an axis is refused for a missing limit, so the protocol layer
+    // can announce it without owning the latch.  A refusal repeats every tick; the
+    // statustext must not.
+    bool run_limit_refusal_due(uint8_t axis);
+
     // ---- GIMBAL-005a stage 5 ---------------------------------------------------------
     // PROTECTED rather than private for the reason the C2-B pure halves are: the gtest
     // fixture derives from this class, and the leash and the torque confirmation are the
@@ -704,6 +741,14 @@ protected:
     // phase machine because homing_update_travel() and the dwell reference it arms are the
     // pure halves a test fixture can exercise - the same reason the leash state below is
     // protected.  homing_endpoint_reached() and the phase machine itself stay private.
+    // GIMBAL-012.  Measured operating limit per axis, motor frame, post-re-zero.  Latched
+    // by homing as each axis finishes, cleared with the origin by clear_origin_state() -
+    // the reference they are measured from dies at the same moment.
+    bool _homing_enabled = false;        // CAN_Dn_PNU_HOME
+    float _run_limit_rad[AP_PNUGIMBAL_NUM_AXES] = {};
+    bool _run_limit_valid[AP_PNUGIMBAL_NUM_AXES] = {};
+    bool _run_limit_reported[AP_PNUGIMBAL_NUM_AXES] = {};
+
     float _phase_start_angle_rad = 0.0f; // angle on entering the phase, for backoff
     float _stall_ref_angle_rad = 0.0f;   // stall detector reference
     uint32_t _stall_ref_ms = 0;
@@ -1488,7 +1533,8 @@ private:
 
     // HOMING.  All angles are in the pre-zero encoder frame, which is relative to wherever
     // the mount powered up - that is the whole reason this sequence exists.
-    bool _homing_enabled = false;        // CAN_Dn_PNU_HOME
+    // (moved to the protected block beside the GIMBAL-012 run-limit state, which a test
+    // fixture has to set alongside it to exercise run_limit_missing())
     bool _homed_this_boot = false;       // cleared by invalidate_origin() - see GIMBAL-007
     HomingPhase _homing_phase = HomingPhase::SEEK_CW;
     uint8_t _homing_axis = 0;
@@ -1498,6 +1544,8 @@ private:
     // read and write them and the test fixture reaches those helpers.  See the note there.
     uint32_t _stall_last_fb_cnt = 0;     // the frame the detector last judged on
     float _theta_first_rad = 0.0f;       // first approach, awaiting its reconfirm
+    // (GIMBAL-012 run-limit state and _homing_enabled moved to the protected block beside
+    // the A30 travel-gate state, for the same reason: a test fixture must set them.)
     float _theta_cw_rad = 0.0f;
     float _theta_ccw_rad = 0.0f;
     float _theta_mid_rad = 0.0f;
