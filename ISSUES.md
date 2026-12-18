@@ -5544,10 +5544,10 @@ switch off; miscounting does.
 
 **NOT CLAIMED.** The 11-12 packet sequence gaps and the CRC failures seen only at
 `MNT1_TYPE = 15` are consistent with buffer pressure from TM2's 10 Hz 37-byte frames on top of
-the miscounting, but that is a hypothesis - no serial capture was taken, and SITL over TCP
-cannot reproduce a saturated radio link. **The log-download timeout is explained only in part**:
-less foreign traffic plainly helps, and the fix below made `LOG_ENTRY` and `LOG_DATA` work in
-SITL, but that was never the failing environment.
+the miscounting, but that is a hypothesis - **no serial capture was taken**, and SITL over TCP
+cannot reproduce a saturated radio link. The hardware test in GCS-006c cleared those CRC errors,
+which is a result, not a mechanism: it does not identify which failure path produced them, and
+it does not rule out every mechanism that could produce a CRC error on this link.
 
 **GCS-006a FIX, PART ONE: TM5 FOLLOWS AVOID_ENABLE.** TM5 51005 transmitted at 10 Hz whatever
 `AVOID_ENABLE` said - 10 Hz spent reporting that a switched-off function had found nothing.
@@ -5566,6 +5566,30 @@ that queue these messages.** A PNU message added later is therefore covered by d
 **Transmission only, at every setting.** CAN polling, ECU decode, engine commands, the start
 interlock, the ENERGYCFG transaction, gimbal homing, Pos-Vel RUN, AP_Mount stabilization, PNU
 trim and every dataflash record are untouched.
+
+**GCS-006c HARDWARE VERIFIED, 2026-12-18, firmware `5628408800`.** Flashed to CubeOrangePlus
+and tested against Mission Planner by the operator:
+
+| condition | link quality |
+|---|---|
+| `PNU_GCS_COMPAT = 1` | ~90% |
+| changed to `2` **with no reboot** | ~99%, immediately |
+
+The previously observed **BAD CRC errors disappeared**, and **dataflash log download worked
+normally** - the operation that had failed outright with `GetLogEntry` timing out. Four things
+are verified by this, and each is a different claim:
+
+| | |
+|---|---|
+| standard-GCS compatibility at `COMPAT = 2` | **hardware verified** |
+| the runtime `COMPAT` transition, no reboot | **hardware verified** |
+| the CRC errors observed in this test configuration | **resolved in this test** |
+| dataflash log download | **hardware verified** |
+| stage 5 Pos-Vel homing | **still pending** - unrelated to this fix, never run on hardware |
+
+Mode 1 reading ~90% where it read 85% before the fix is **consistent with** TM5 now following
+`AVOID_ENABLE`, but the `AVOID_ENABLE` value during the test was not recorded, so that is an
+inference and not a measurement.
 
 **A NOTE FOR WHOEVER WRITES THE NEXT RECEIVER:** TM60 51060 has a **CRC_EXTRA of 0**. That is a
 legitimate output of the algorithm, not a missing table entry, but an implementation that uses

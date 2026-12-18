@@ -407,6 +407,7 @@ evidence.**
 
 | What | When |
 |---|---|
+| **`PNU_GCS_COMPAT = 2` fixes a standard ground station**, firmware `5628408800` on CubeOrangePlus with Mission Planner. `COMPAT = 1` read ~90%; changing to **2 without a reboot** took it to **~99%** immediately, the BAD CRC errors disappeared, and **dataflash log download worked** - the operation that had timed out. **Bench, not flown.** The CRC errors are resolved in this configuration, not traced to a mechanism: no serial capture was taken. `GCS-006c` | bench 2026-12-18 |
 | **A V5.1.0-era KGCS cannot parse an unknown MAVLink id, and suppressing the three added messages fixes it.** Flown with `TM50`/`TM60`/`TM61` suppressed. **On a temporary compile-time macro build, NOT on V5.1.31** - the parameter did not exist yet | flight 2026-11-20 |
 | ECU fuel quantity entered through `TC60` from **PNU-GCS `V1.0.0-rc`** with all messages transmitting - a *second* independent implementation written from `pnu_kal.xml`. Same macro build. **`TM50`/`TM60`/`TM61` have now flown with a ground station displaying them** | bench + flight 2026-11-20 |
 | **ECU V2.0 end to end.** GCS -> FC -> ECU engine commands - Start, Stop, `Engine_CHK_CMD`, `Battery_Control_CMD`, `Engine_Manual`, `Engine_Throttle_CMD` - and the ECU -> FC -> GCS telemetry path, both directions, on the ground and then in the air | bench + flight 2026-11-19 |
@@ -428,7 +429,7 @@ evidence.**
 
 | What | When |
 |---|---|
-| **`PNU_GCS_COMPAT` in V5.1.31 is SITL-verified only and has never flown.** Default 0 on fresh storage; 1 suppresses `TM50`/`TM60`/`TM61` and 0 restores them, live, with no reboot; the value survives a reboot; suppression holds on **both** MAVLink channels at once; `TM1`/`TM2`/`TM3`/`TM5` unaffected throughout | 2026-11-20 |
+| **`PNU_GCS_COMPAT` in V5.1.31 has never flown.** `COMPAT` 1 and 2 are now bench-verified against Mission Planner - see the hardware table above - but these properties remain SITL evidence: default 0 on fresh storage; 1 suppresses `TM50`/`TM60`/`TM61` and 0 restores them, live, with no reboot; the value survives a reboot; suppression holds on **both** MAVLink channels at once; `TM1`/`TM2`/`TM3`/`TM5` unaffected throughout. The `COMPAT = 2` and `AVOID_ENABLE` matrix is SITL-only likewise | 2026-11-20, 2026-12-18 |
 | A `TC60` ENERGYCFG transaction **completes normally while `TM61` is suppressed** - `ECUT` logged, `ECUX` `Res=1` then `Res=2 OK` with `Att=1`, the ECU's Tank read back as commanded, and the latched `Cfg_Result` readable the moment transmission is re-enabled | 2026-11-20 |
 | The whole PMU engine sequence including takeoff, RTL and the D9 failsafe via the silent trigger | 2026-10-29 |
 | **Step 2c's two windows, with the original defect reproduced** when guard 1 was disabled | 2026-10-29 |
@@ -543,7 +544,7 @@ enumerated below**, in "Complete parameter reference".
 | Devices fitted | `CAN_D1_PNU_OPTS` - bit 0 PMU, bit 1 gimbal, bit 2 SAR. **Default 1** (PMU only) |
 | SAR Start interlock | `CAN_D1_PNU_SCHK` - bit 0 RTK Fixed, bit 1 GPS fix age, bit 2 gimbal attitude age, bit 3 navigation health. **Default 11** |
 | Gimbal | `MNT1_TYPE = 15`; operating limits in `MNT1_*_MIN/MAX`; mechanical limits in `CAN_D1_PNU_MRLL/MPIT/MYAW`; `CAN_D1_PNU_HOME` **0** |
-| GCS compatibility | `PNU_GCS_COMPAT` - **0** transmits every message this firmware defines, **1** suppresses `TM50`/`TM60`/`TM61` for a V5.1.0-era KGCS, **2** suppresses **all seven** PNU messages for a standard MAVLink GCS such as Mission Planner, which has no PNU dialect and counts each unparseable frame as a lost packet. **Global: it applies to every MAVLink channel at once**, not per link. Transmission only, and no reboot needed. `GCS-005`, `GCS-006` |
+| GCS compatibility | `PNU_GCS_COMPAT` - **0** transmits every message this firmware defines, **1** suppresses `TM50`/`TM60`/`TM61` for a V5.1.0-era KGCS, **2** suppresses **all seven** PNU messages for a standard MAVLink GCS such as Mission Planner, which has no PNU dialect and counts each unparseable frame as a lost packet. **Global: it applies to every MAVLink channel at once**, not per link. Transmission only, and no reboot needed. **Mode 2 verified on hardware 2026-12-18**: Mission Planner went from ~90% to ~99% on a live `1 -> 2` change, CRC errors gone, log download working. `GCS-005`, `GCS-006` |
 | KGCS telemetry port | `SERIALx_PROTOCOL = 2` (MAVLink2) - **never 1.** Every PNU-KAL ICD message is id >= 50001, which MAVLink1 cannot encode. See D2 |
 | Viewpro mount | `MNT1_TYPE = 11`, `CAM1_TYPE = 4`, `SERIALx_BAUD = 115`, `SERIALx_PROTOCOL = 8` |
 | Gremsy mount | `MNT1_TYPE = 6`, `CAM1_TYPE = 6`, `SERIALx_BAUD = 115`, `SERIALx_PROTOCOL = 2`. **Set the VIO's camera component to 100**, not its default 101. **Set `MNT1_YAW_MIN/MAX` explicitly** - `GCS-003` |
@@ -728,7 +729,7 @@ The whole `PNU_` group, added in V5.1.31.
 
 | Parameter | Default | What it does |
 |---|---|---|
-| `PNU_GCS_COMPAT` | **0** | `0:Normal - all messages transmitted`, `1:Legacy GCS - suppress TM50 TM60 TM61`, `2:Standard MAVLink GCS - suppress all PNU messages` (TM1, TM2, TM3, TM5, TM50, TM60, TM61). `@User: Standard`, live, and **global across every MAVLink channel**. Values 3 and above are undefined and behave as 0, so a mis-set value cannot silently drop telemetry. `TM5` is additionally gated on `AVOID_ENABLE` at every setting - `GCS-006` |
+| `PNU_GCS_COMPAT` | **0** | `0:Normal - all messages transmitted`, `1:Legacy GCS - suppress TM50 TM60 TM61`, `2:Standard MAVLink GCS - suppress all PNU messages` (TM1, TM2, TM3, TM5, TM50, TM60, TM61). `@User: Standard`, live, and **global across every MAVLink channel**. Values 3 and above are undefined and behave as 0, so a mis-set value cannot silently drop telemetry. `TM5` is additionally gated on `AVOID_ENABLE` at every setting. **Mode 2 and the live `1 -> 2` change are bench-verified on hardware, 2026-12-18, firmware `5628408800`** - `GCS-006`, `GCS-006c` |
 
 Set `1` for a V5.1.0-era KGCS and `0` for PNU-GCS `V1.0.0-rc`. **Transmission only** - CAN
 polling, ECU decoding, engine commands, the step 2c interlock, the `ENERGYCFG` transaction and

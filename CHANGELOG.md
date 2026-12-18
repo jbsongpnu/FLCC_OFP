@@ -32,6 +32,14 @@ Verified in SITL with CRC checking, each run in its own directory. At `COMPAT = 
 and write, and `LOG_ENTRY` (1,110,016 bytes) and `LOG_DATA` both succeeding - the operation that
 failed on hardware. See `GCS-006`. PNU_OFP V5.1.31 unchanged.
 
+**HARDWARE VERIFIED 2026-12-18, firmware `5628408800`, CubeOrangePlus and Mission Planner.**
+`COMPAT = 1` read ~90%; changing it to **2 with no reboot** took the link to **~99%**
+immediately. The BAD CRC errors disappeared and **dataflash log download worked normally**.
+Standard-GCS compatibility, the runtime transition and log download are hardware verified; the
+CRC errors are resolved in this test configuration, which is a result rather than an identified
+mechanism - **no serial capture was taken**. Stage 5 Pos-Vel homing remains unverified on
+hardware and is unrelated to this fix. See `GCS-006c`.
+
 ---
 
 ## AP_PNUGimbal, 2026-12-17 - GIMBAL-005a stage 5: Pos-Vel homing, torque supervision, trim
