@@ -543,7 +543,7 @@ enumerated below**, in "Complete parameter reference".
 | Devices fitted | `CAN_D1_PNU_OPTS` - bit 0 PMU, bit 1 gimbal, bit 2 SAR. **Default 1** (PMU only) |
 | SAR Start interlock | `CAN_D1_PNU_SCHK` - bit 0 RTK Fixed, bit 1 GPS fix age, bit 2 gimbal attitude age, bit 3 navigation health. **Default 11** |
 | Gimbal | `MNT1_TYPE = 15`; operating limits in `MNT1_*_MIN/MAX`; mechanical limits in `CAN_D1_PNU_MRLL/MPIT/MYAW`; `CAN_D1_PNU_HOME` **0** |
-| GCS compatibility | `PNU_GCS_COMPAT` - **0** transmits every message this firmware defines, **1** suppresses `TM50`/`TM60`/`TM61` for a V5.1.0-era KGCS. **Global: it applies to every MAVLink channel at once**, not per link. Transmission only, and no reboot needed. `GCS-005` |
+| GCS compatibility | `PNU_GCS_COMPAT` - **0** transmits every message this firmware defines, **1** suppresses `TM50`/`TM60`/`TM61` for a V5.1.0-era KGCS, **2** suppresses **all seven** PNU messages for a standard MAVLink GCS such as Mission Planner, which has no PNU dialect and counts each unparseable frame as a lost packet. **Global: it applies to every MAVLink channel at once**, not per link. Transmission only, and no reboot needed. `GCS-005`, `GCS-006` |
 | KGCS telemetry port | `SERIALx_PROTOCOL = 2` (MAVLink2) - **never 1.** Every PNU-KAL ICD message is id >= 50001, which MAVLink1 cannot encode. See D2 |
 | Viewpro mount | `MNT1_TYPE = 11`, `CAM1_TYPE = 4`, `SERIALx_BAUD = 115`, `SERIALx_PROTOCOL = 8` |
 | Gremsy mount | `MNT1_TYPE = 6`, `CAM1_TYPE = 6`, `SERIALx_BAUD = 115`, `SERIALx_PROTOCOL = 2`. **Set the VIO's camera component to 100**, not its default 101. **Set `MNT1_YAW_MIN/MAX` explicitly** - `GCS-003` |
@@ -728,7 +728,7 @@ The whole `PNU_` group, added in V5.1.31.
 
 | Parameter | Default | What it does |
 |---|---|---|
-| `PNU_GCS_COMPAT` | **0** | `0:Normal - all messages transmitted`, `1:Legacy GCS - suppress TM50 TM60 TM61`. `@User: Standard`, live, and **global across every MAVLink channel**. Values 2 and above are undefined and behave as 0, so a mis-set value cannot silently drop telemetry |
+| `PNU_GCS_COMPAT` | **0** | `0:Normal - all messages transmitted`, `1:Legacy GCS - suppress TM50 TM60 TM61`, `2:Standard MAVLink GCS - suppress all PNU messages` (TM1, TM2, TM3, TM5, TM50, TM60, TM61). `@User: Standard`, live, and **global across every MAVLink channel**. Values 3 and above are undefined and behave as 0, so a mis-set value cannot silently drop telemetry. `TM5` is additionally gated on `AVOID_ENABLE` at every setting - `GCS-006` |
 
 Set `1` for a V5.1.0-era KGCS and `0` for PNU-GCS `V1.0.0-rc`. **Transmission only** - CAN
 polling, ECU decoding, engine commands, the step 2c interlock, the `ENERGYCFG` transaction and

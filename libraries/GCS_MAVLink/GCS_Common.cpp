@@ -6459,6 +6459,17 @@ bool GCS_MAVLINK::try_send_message(const enum ap_message id)
 {
     bool ret = true;
 
+    // PNU : the single gate for PNU-specific telemetry - PNU_GCS_COMPAT, and AVOID_ENABLE
+    // for TM5.  Here rather than in the cases below because every route to a PNU message
+    // funnels through this function, SET_MESSAGE_INTERVAL included, and because a PNU
+    // message added later is then covered without anyone remembering to cover it.
+    //
+    // true, NOT false.  false means "no buffer space, come back" and would spin forever
+    // on a message that policy will never allow out.
+    if (pnu_tm_suppressed(id)) {
+        return true;
+    }
+
     switch(id) {
 
 #if AP_AHRS_ENABLED
@@ -6880,14 +6891,6 @@ bool GCS_MAVLINK::try_send_message(const enum ap_message id)
 
 #if HAL_PROXIMITY_ENABLED && AP_AVOIDANCE_ENABLED
     case MSG_OBJECT_AVOIDANCE_STATUS:
-        // PNU : gated HERE rather than at the userhook that queues it, so that a ground
-        // station asking for 51005 by SET_MESSAGE_INTERVAL cannot route around the
-        // check.  Returning true rather than false reports the message as dealt with:
-        // false means "no buffer space, try again", which would spin on a message that
-        // is never going to be sent.
-        if (!pnu_tm5_should_transmit()) {
-            break;
-        }
         CHECK_PAYLOAD_SIZE(SYS_ICD_FLCC_GCS_OBJECT_AVOIDANCE_STATUS);
         send_message_flcc_gcs_object_avoidance_status();
         break;

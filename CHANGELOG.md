@@ -4,6 +4,36 @@ Version history and verification record for the PNU-KAL FLCC OFP development bra
 newest first. The active status and plan are in `README.md`; the issue register is in
 `ISSUES.md`.
 
+## GCS_PNU, 2026-12-18 - TM5 follows AVOID_ENABLE; PNU_GCS_COMPAT gains a standard-GCS mode
+
+**The problem was never malformed frames.** Mission Planner read 63% link quality against this
+firmware and 99% against stock 4.7.3 on the same hardware, with unknown-packet reports, CRC
+failures and a dataflash download that timed out. A tap that validates against the **PNU
+dialect's own CRC_EXTRA** read **145 PNU frames with zero CRC failures**. A receiver without the
+dialect cannot look up CRC_EXTRA, so it cannot validate the frame and counts the packet as
+**lost** rather than skipping it: link quality becomes `1 - (PNU share of the packet rate)`.
+That is why switching messages off raised the figure step by step - 63 to 75 on TM2, 75 to 85 on
+TM50. Corruption does not improve in proportion to how many message types you disable.
+
+**TM5 51005 now follows `AVOID_ENABLE`**, read live, no reboot, at every compat setting. It had
+been transmitting at 10 Hz regardless, reporting that a switched-off function had found nothing.
+
+**`PNU_GCS_COMPAT = 2` suppresses all seven PNU messages** - TM1, TM2, TM3, TM5, TM50, TM60,
+TM61 - for a standard MAVLink ground station. Default stays **0**; 3 and above still transmit
+normally, so an undefined value never silently costs telemetry. Decided once at the top of
+`try_send_message()`, which catches `SET_MESSAGE_INTERVAL` as well as the scheduler hooks.
+
+**Transmission only.** CAN polling, ECU decode, engine commands, the start interlock, ENERGYCFG,
+gimbal homing, Pos-Vel RUN, AP_Mount stabilization, PNU trim and every dataflash record are
+unchanged at every setting.
+
+Verified in SITL with CRC checking, each run in its own directory. At `COMPAT = 2` a **stock
+`ardupilotmega`** client saw **0 BAD_DATA events**, 28 standard message types, parameter read
+and write, and `LOG_ENTRY` (1,110,016 bytes) and `LOG_DATA` both succeeding - the operation that
+failed on hardware. See `GCS-006`. PNU_OFP V5.1.31 unchanged.
+
+---
+
 ## AP_PNUGimbal, 2026-12-17 - GIMBAL-005a stage 5: Pos-Vel homing, torque supervision, trim
 
 **Verification pass, 2026-12-17.** 221 C++ tests and 146 Python tests pass (367). Four SITL runs,

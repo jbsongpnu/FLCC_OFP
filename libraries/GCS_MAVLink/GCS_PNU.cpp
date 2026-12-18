@@ -547,6 +547,50 @@ void GCS_MAVLINK::handle_gcs_flcc_ecu_energy_cfg(const mavlink_message_t &msg)
 #endif  // AP_PMUCAN_ECU_ENABLED
 
 
+// -------------------------------------------------------------------------
+// May this PNU message be transmitted at all?  ONE place, for every PNU id.
+// -------------------------------------------------------------------------
+//
+// WHY ONE FUNCTION RATHER THAN A CHECK IN EACH SENDER.  PNU_GCS_COMPAT 1 was written as
+// an early return inside the three senders it affected, which was fine for three.  Mode
+// 2 affects all seven, and a GCS can also ask for any of them by SET_MESSAGE_INTERVAL,
+// which never reaches the scheduler hooks that queue them.  Deciding once, at the point
+// every path funnels through, means a PNU message added later is suppressed by default
+// in standard mode unless someone deliberately adds a case for it.
+//
+// THE MODE 1 CHECKS IN THE SENDERS ARE LEFT ALONE.  They are correct, they are the
+// hardware-tested V5.1.31 behaviour, and removing them to make this the sole gate would
+// be a refactor of flown code for tidiness.  Mode 1 is therefore enforced twice and mode
+// 2 once; both answer the same way.
+//
+// Transmission only.  Nothing below touches a decoder, a state machine, a CAN frame or a
+// dataflash record.
+bool GCS_MAVLINK::pnu_tm_suppressed(const enum ap_message id) const
+{
+    const AP_PNU_GCS *compat = AP_PNU_GCS::get_singleton();
+    const bool suppress_all = (compat != nullptr) && compat->suppress_all_pnu_tm();
+
+    switch (id) {
+    case MSG_PMU_STATUS:            // TM1  51001
+    case MSG_CAM_STATUS:            // TM2  51002
+    case MSG_PMU_CTRL_ECHO:         // TM3  51003
+    case MSG_SAR_STATUS:            // TM50 51050
+    case MSG_ECU_MODE_STATUS:       // TM60 51060
+    case MSG_ECU_ENERGY_STATUS:     // TM61 51061
+        return suppress_all;
+
+#if HAL_PROXIMITY_ENABLED && AP_AVOIDANCE_ENABLED
+    case MSG_OBJECT_AVOIDANCE_STATUS:   // TM5 51005
+        // AVOID_ENABLE applies at EVERY compat setting, including 0: a status message
+        // about a function that is switched off carries no information at any of them.
+        return suppress_all || !pnu_tm5_should_transmit();
+#endif
+
+    default:
+        return false;               // not a PNU message; no PNU policy applies
+    }
+}
+
 #if HAL_PROXIMITY_ENABLED && AP_AVOIDANCE_ENABLED
 // -------------------------------------------------------------------------
 // May TM5 51005 be transmitted at all?

@@ -5514,6 +5514,63 @@ and tilting it means flying it - which would test the simulator's flight dynamic
 is a weaker claim than a measurement.** It belongs on the hardware commissioning list, where the
 mount can be tilted bodily and the axes watched.
 
+**GCS-006 A STANDARD GROUND STATION REPORTS A BAD LINK ON A GOOD ONE.** Reported from
+hardware 2026-12-18: the same CubeOrangePlus and Mission Planner read **99%** link quality on
+stock ArduPilot 4.7.3 and **63%** on this firmware, with `Unknown Packet 51002`, CRC failures,
+parser rewinds, sequence gaps of 11-12, and `GetLogEntry` timing out so dataflash download
+failed outright. Turning messages off walked it back monotonically: `MNT1_TYPE = 0` took it to
+**75%**, `PNU_GCS_COMPAT = 1` to **85%**.
+
+**THE FRAMES ARE NOT MALFORMED, AND THIS WAS MEASURED RATHER THAN ASSUMED.** A tap that
+validates the CRC against the **PNU dialect's own CRC_EXTRA** read **145 PNU frames with zero
+CRC failures** (`Tools/pnu/sitl_can/check_pnu_tm_policy.py`). Payloads match the generated
+headers: 51002 is 25 bytes, 51005 is 3, 51050 is 5. So of the four candidate explanations:
+
+| | |
+|---|---|
+| A. malformed frames | **ruled out** - 145/145 pass CRC under the PNU dialect |
+| B. dialect incompatibility | **this is it** - MP has no 5100x definitions |
+| C. parser resynchronisation | a consequence of B, not a separate cause |
+| D. unknown messages counted as lost | **this is the link-quality number** |
+
+A receiver without the dialect cannot look up CRC_EXTRA, so it cannot validate the frame; it
+counts the packet as **lost** rather than skipping it. Link quality is then
+`1 - (PNU share of the packet rate)`, which is why removing messages raised it step by step and
+why the figure tracked message count rather than anything about signal.
+
+**The monotonic walk-back is the evidence.** 63 -> 75 on removing TM2 at 10 Hz, 75 -> 85 on
+removing TM50 at 5 Hz. Corruption does not improve in proportion to how many message types you
+switch off; miscounting does.
+
+**NOT CLAIMED.** The 11-12 packet sequence gaps and the CRC failures seen only at
+`MNT1_TYPE = 15` are consistent with buffer pressure from TM2's 10 Hz 37-byte frames on top of
+the miscounting, but that is a hypothesis - no serial capture was taken, and SITL over TCP
+cannot reproduce a saturated radio link. **The log-download timeout is explained only in part**:
+less foreign traffic plainly helps, and the fix below made `LOG_ENTRY` and `LOG_DATA` work in
+SITL, but that was never the failing environment.
+
+**GCS-006a FIX, PART ONE: TM5 FOLLOWS AVOID_ENABLE.** TM5 51005 transmitted at 10 Hz whatever
+`AVOID_ENABLE` said - 10 Hz spent reporting that a switched-off function had found nothing.
+Now gated on `AC_Avoid::enabled()`, read live so the setting applies with no reboot, at every
+`PNU_GCS_COMPAT` value. Commit `5604025865`.
+
+**GCS-006b FIX, PART TWO: `PNU_GCS_COMPAT = 2`.** Suppresses **all seven** PNU-specific
+outgoing messages - TM1 51001, TM2 51002, TM3 51003, TM5 51005, TM50 51050, TM60 51060,
+TM61 51061 - for a ground station with no PNU dialect. Default stays 0; 3 and above still fall
+through to normal transmission, so an undefined setting never silently costs telemetry.
+
+Decided once in `pnu_tm_suppressed()` at the top of `try_send_message()`, which is where every
+route funnels - **including `SET_MESSAGE_INTERVAL`, which never touches the scheduler hooks
+that queue these messages.** A PNU message added later is therefore covered by default.
+
+**Transmission only, at every setting.** CAN polling, ECU decode, engine commands, the start
+interlock, the ENERGYCFG transaction, gimbal homing, Pos-Vel RUN, AP_Mount stabilization, PNU
+trim and every dataflash record are untouched.
+
+**A NOTE FOR WHOEVER WRITES THE NEXT RECEIVER:** TM60 51060 has a **CRC_EXTRA of 0**. That is a
+legitimate output of the algorithm, not a missing table entry, but an implementation that uses
+0 as its "unknown message" sentinel will mishandle TM60 specifically.
+
 **A29.12 The startup line, so a run says which values it used.** `start_homing()` now reports the
 control mode, approach speed and both torque thresholds. All four are read once at init, so a
 change takes effect at the NEXT boot and never mid-search; without the line the only way to tell
