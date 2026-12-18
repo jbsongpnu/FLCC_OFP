@@ -4,6 +4,40 @@ Version history and verification record for the PNU-KAL FLCC OFP development bra
 newest first. The active status and plan are in `README.md`; the issue register is in
 `ISSUES.md`.
 
+## Docs, 2026-12-18 - Rev4 on hardware: the overshoot is gone and both limit branches fired
+
+Firmware `PNU_OFP V5.1.31 (1329c944)`, log `Homing03_good`. All three axes homed - travel
+59.57 / ~59.3 / 40.38 deg, reconfirmation within 0.00-0.02 deg, no FAULT, RUN held for the
+remaining ~37.4 s. **The unintended pitch movement after RUN entry did not recur.**
+
+**The measured RUN limits were computed on real measurements and both branches of the `MIN`
+fired in one run.** Roll and pitch measured slightly under nominal, so the measured side
+won - +-24.78 and +-24.64. Yaw measured marginally over its nominal 20, so nominal won and
+gave exactly +-15.00.
+
+**Both endpoint paths fired too.** Roll peaked at 0.105 Nm, below `HTRQ`, so the
+travel-gated dwell carried it alone; pitch and yaw reached 0.212, above `HTRQ`, so the
+torque path was available for the first time on hardware - and only after travel, as the
+gate requires.
+
+**Yaw demonstrated the RC fix a second time, by accident.** The log was not running the
+intended commissioning parameters: `MNT1_YAW_MIN/MAX` was `-20/+15`, asymmetric. Stock
+mid-stick on that range is -2.5 deg, so pre-Rev4 firmware would have driven yaw there.
+Rev4 commanded exactly 0.
+
+Stabilisation, hand-rotated: roll and pitch oppose the aircraft correctly; tracking RMS
+0.105 and 0.279 deg, settling to **0.0116 / 0.0130 / 0.0117 deg** stationary. The larger
+earth-frame residual is `SLEW` = 2 deg/s outrun by a hand rotation, **not** controller
+error. Yaw holds **body-frame zero** - the command stayed exactly 0 through a 5.6 deg
+heading change - which is the intended behaviour and is not earth-frame heading hold.
+
+All figures are GIMB feedback against time-aligned ATT records, not an independent pointing
+measurement. **Not** verified: extreme-command enforcement of the soft limits (nothing
+commanded near them), live trim, full-bandwidth stabilisation, flight, and overtorque
+protection on the active homing axis. `GIMBAL-006` stays open. See `A33`.
+
+---
+
 ## AP_PNUGimbal, 2026-12-18 - the operating limit comes from what the mount measured
 
 **All three axes homed on hardware for the first time** - roll, pitch and yaw, 59.59 /

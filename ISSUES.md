@@ -5270,6 +5270,106 @@ aircraft.
 
 ---
 
+### A33 - Rev4 on hardware: homing, the measured RUN limits, and stabilisation, 2026-12-18
+
+Log `2026-12-18 21-38-28_Homing03_good.bin`, firmware `PNU_OFP V5.1.31 (1329c944)`.
+**Operator-supplied hardware analysis; these logs were not reprocessed here.**
+
+#### A33.1 Homing and the measured limits
+
+| axis | CW | CCW | travel | RUN limit | peak homing torque |
+|---|---|---|---|---|---|
+| Roll | +29.78 | -29.79 | 59.57 | **+-24.78** | 0.105 Nm |
+| Pitch | +29.60 | -29.66 | ~59.3 | **+-24.64** | 0.212 Nm |
+| Yaw | +20.21 | -20.17 | 40.38 | **+-15.00** | 0.212 Nm |
+
+Started 14.439 s; roll 88.089, pitch 161.789, yaw 214.819; `HOMING -> ALIGN` 214.819,
+`ALIGN -> RUN` 214.829. Reconfirmation differences 0.00 to 0.02 deg. **No FAULT**, and the
+firmware held RUN for the remaining ~37.4 s.
+
+**The limits are the `F1` rule computed on real measurements.** Roll and pitch measured
+slightly under their nominal 30, so the measured side won - `29.78 - 5 = 24.78` and
+`29.64 - 5 = 24.64`. Yaw measured 20.19, marginally over its nominal 20, so nominal won
+and gave exactly 15.00. **Both branches of the `MIN` fired in one run, on hardware.**
+
+**BOTH ENDPOINT PATHS ALSO FIRED.** Roll peaked at 0.105 Nm, below `HTRQ` 0.2, so roll was
+carried entirely by the travel-gated dwell. Pitch and yaw reached 0.212, above `HTRQ`, so
+the torque path was available to them - and under `A31` it could only act after the axis
+had travelled. The first hardware run where the torque-based endpoint detection has
+actually been able to fire at all.
+
+#### A33.2 The RUN overshoot did not recur - and yaw proves it twice
+
+**The pitch target problem is gone.** No movement to a mid-stick angle, no push into the
+stop, no `RTRQ` fault.
+
+**And the log was not running the intended commissioning parameters.** It had
+`MNT1_YAW_MIN = -20`, `MNT1_YAW_MAX = +15` - an ASYMMETRIC range, where the intended
+configuration is `-15/+15`. Stock mid-stick on that range is
+
+```
+(0 + 1) * 0.5 * (15 - (-20)) + (-20) = 17.5 - 20 = -2.5 deg
+```
+
+so pre-`Rev4` firmware would have commanded yaw to -2.5 deg, and `DYAW = 1` would have put
++2.5 on the motor. **Rev4 commanded exactly 0.** That is an unplanned but genuine second
+hardware demonstration of `F2`, on a different axis and a different asymmetry from the one
+that caused the original fault.
+
+#### A33.3 Stabilisation, small angle
+
+Operator rotated the aircraft by hand, roll then pitch then yaw. `SLEW` 2, `PVEL` 5, all
+trims zero.
+
+| test | aircraft | motor command | tracking RMS | peak | max torque |
+|---|---|---|---|---|---|
+| Roll 224-229 s | -1.909 to +0.274 | -1.819 to +0.290 | 0.105 | 0.206 | 0.022 Nm |
+| Pitch 231-237 s | +0.358 to +3.341 | +0.355 to +2.556 | 0.279 | 0.634 | 0.032 Nm |
+
+Roll and pitch oppose the aircraft correctly once the direction transform is applied.
+
+**THE EARTH-FRAME RESIDUAL IS NOT TRACKING ERROR.** Estimated residual RMS was 0.499 deg
+for roll and 0.793 for pitch, against motor tracking RMS of 0.105 and 0.279. **`SLEW` = 2
+deg/s is the binding constraint**, not the controller: a hand-rotation outruns a 2 deg/s
+command limiter, and the gap between the two numbers is mostly that limit.
+
+**Yaw, 238.7-244 s, is BODY-FRAME zero and that is intended.** Heading went 300.14 ->
+294.56 deg; the yaw command stayed **exactly 0** and the motor stayed within -0.524 to
++0.628, RMS 0.236, returning to zero afterwards. The mount holds straight ahead relative to
+the airframe. It is NOT earth-frame heading stabilisation and must not be read as it.
+
+Final stationary window, 245-252 s: tracking RMS **0.0116 / 0.0130 / 0.0117 deg**, peak
+0.036 / 0.049 / 0.022. Max torque over the whole RUN interval 0.022 / 0.071 / 0.085 Nm.
+
+**All of this is derived from GIMB feedback against time-aligned ATT records. It is not an
+independent optical or payload-IMU pointing measurement**, so it bounds what the control
+loop did, not where the antenna actually pointed.
+
+#### A33.4 Status
+
+**HARDWARE-VERIFIED by this run:** three-axis sequential Pos-Vel homing; endpoint detection
+and reconfirmation; hardware midpoint re-zeroing; **calculation of the measured-travel
+`MARG`-adjusted RUN limits**; `HOMING -> ALIGN -> RUN`; **no recurrence of the unintended
+pitch RUN target**; roll and pitch stabilisation direction and small-angle response; yaw
+body-frame zero holding; stationary position holding.
+
+**STILL HARDWARE-VERIFIED from `Rev3`, preserved:** `RTRQ` 0.6 Nm fault detection, all-axis
+disable on FAULT, homing origin invalidation.
+
+**NOT HARDWARE-VERIFIED, and this run does not make them so:**
+
+- **Extreme-command enforcement of the RUN soft limits.** Nothing commanded near +-24.78.
+  The limits were *calculated* and *reported* correctly; they were never *tested* by a
+  command that tried to exceed them. That is SITL evidence only (`A32.6` D and E).
+- **Live PNU trim adjustment** - all trims were zero throughout.
+- **Full-bandwidth stabilisation performance** - `SLEW` 2 deg/s and hand rotation only.
+- **Flight performance** - this is a bench run.
+- **Independent overtorque protection on the ACTIVE HOMING AXIS.** `RTRQ` has still only
+  ever fired in RUN. `run_torque_watch()` skips `_homing_axis` while `homing_in_seek()` is
+  true, across all six homing phases.
+
+**`GIMBAL-006` REMAINS OPEN.**
+
 ### A32 / GIMBAL-012 - all three axes homed, then RUN drove pitch into its stop, 2026-12-18
 
 Log `2026-12-18 19-26-41_Homing02.bin`, firmware `5a793b8b` (Rev3). **Operator-supplied
