@@ -659,6 +659,118 @@ def test_unzeroed_axis_is_never_biased():
         assert _near(axis.reported_tx_rad(), axis.reported_rad())
 
 
+# ---------------------------------------------------------------------------------------
+# A30 : the reversal delay.  Reproduces the 2026-12-18 hardware observation only; see
+# gimbal_model.Axis for what it deliberately does not claim.
+# ---------------------------------------------------------------------------------------
+
+
+def _at_high_stop(stick_ms=0, mode='decay'):
+    """An axis pushed into its high stop, exactly as SEEK_CW leaves one."""
+    axis = GimbalModel().axes[0]
+    axis.reversal_stick_forever = (stick_ms < 0)
+    axis.reversal_stick_s = max(stick_ms, 0) / 1000.0
+    axis.reversal_torque_mode = mode
+    # drive it into the stop, then settle there
+    axis.cmd = ('posvel', math.radians(60.0), math.radians(100.0))
+    for _ in range(200):
+        axis.step(0.01)
+    assert axis.at_stop == 'high', axis.at_stop
+    assert axis._push_sign == 1
+    return axis
+
+
+def test_reversal_stick_is_off_by_default():
+    axis = _at_high_stop(stick_ms=0)
+    start = axis.pos_rad
+    axis.cmd = ('posvel', axis.reported_rad() - math.radians(1.0), math.radians(100.0))
+    for _ in range(50):
+        axis.step(0.01)
+    assert axis.pos_rad < start - math.radians(0.5), 'default must not hold the axis'
+
+
+def test_reversal_stick_holds_then_releases():
+    axis = _at_high_stop(stick_ms=1500)
+    held = axis.pos_rad
+    axis.cmd = ('posvel', axis.reported_rad() - math.radians(1.0), math.radians(100.0))
+
+    for _ in range(100):               # 1.0 s, inside the hold
+        axis.step(0.01)
+    assert _near(axis.pos_rad, held, 1e-9), 'must not move during the hold'
+    assert axis.vel_rads == 0.0
+
+    for _ in range(100):               # past 1.5 s
+        axis.step(0.01)
+    assert axis.pos_rad < held - math.radians(0.5), 'must set off once released'
+
+
+def test_reversal_stick_forever_never_releases():
+    axis = _at_high_stop(stick_ms=-1)
+    held = axis.pos_rad
+    axis.cmd = ('posvel', axis.reported_rad() - math.radians(5.0), math.radians(100.0))
+    for _ in range(2000):              # 20 s
+        axis.step(0.01)
+    assert _near(axis.pos_rad, held, 1e-9), 'a jam does not let go'
+
+
+def test_reversal_torque_decays_like_the_hardware():
+    """0.110 -> 0.042 Nm over 1.0 s is what the roll axis reported on 2026-12-18."""
+    axis = _at_high_stop(stick_ms=3000)
+    axis.stall_torque_nm = 0.110
+    axis.cmd = ('posvel', math.radians(60.0), math.radians(100.0))
+    axis.step(0.01)                    # settle the reported torque at the stall value
+    assert _near(axis.torque_nm, 0.110, 1e-6)
+
+    axis.cmd = ('posvel', axis.reported_rad() - math.radians(1.0), math.radians(100.0))
+    axis.step(0.01)
+    for _ in range(99):
+        axis.step(0.01)
+    assert 0.035 < axis.torque_nm < 0.050, axis.torque_nm
+
+
+def test_reversal_torque_hold_mode_keeps_the_contact():
+    axis = _at_high_stop(stick_ms=3000, mode='hold')
+    axis.stall_torque_nm = 0.25
+    axis.cmd = ('posvel', math.radians(60.0), math.radians(100.0))
+    axis.step(0.01)
+    axis.cmd = ('posvel', axis.reported_rad() - math.radians(1.0), math.radians(100.0))
+    for _ in range(200):               # 2 s
+        axis.step(0.01)
+    assert _near(axis.torque_nm, 0.25, 1e-6), 'hold mode is a contact that never releases'
+
+
+def test_reversal_stick_needs_a_real_reversal_off_a_stop():
+    """A command that reverses in free air arms nothing - the observation was about
+    leaving a LOADED stop, and the model must not hold an axis that was never on one."""
+    axis = GimbalModel().axes[0]
+    axis.reversal_stick_s = 2.0
+    axis.cmd = ('posvel', math.radians(10.0), math.radians(100.0))
+    for _ in range(50):
+        axis.step(0.01)
+    assert axis.at_stop is None
+    here = axis.pos_rad
+    axis.cmd = ('posvel', math.radians(-10.0), math.radians(100.0))
+    for _ in range(50):
+        axis.step(0.01)
+    assert axis.pos_rad < here - math.radians(0.5), 'free-air reversal must not stick'
+
+
+def test_commanded_sign_reads_every_mode():
+    axis = GimbalModel().axes[0]
+    axis.cmd = None
+    assert axis.commanded_sign() == 0
+    axis.cmd = ('posvel', math.radians(1.0), math.radians(10.0))
+    assert axis.commanded_sign() == 1
+    axis.cmd = ('posvel', math.radians(-1.0), math.radians(10.0))
+    assert axis.commanded_sign() == -1
+    axis.cmd = ('mit', math.radians(2.0), 0.0, 1.0, 1.0, 0.0)
+    assert axis.commanded_sign() == 1
+    axis.cmd = ('vel', math.radians(-3.0))
+    assert axis.commanded_sign() == -1
+    axis.cmd = ('vel', 0.0)
+    assert axis.commanded_sign() == 0
+
+
 if __name__ == '__main__':
     failures = 0
     for name, fn in sorted(globals().items()):

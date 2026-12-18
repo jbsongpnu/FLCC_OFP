@@ -148,6 +148,27 @@ class Axis(object):
         self._zero_fb_mark = None       # fb_count when set_zero() ran; None = never zeroed
         self.at_stop = None         # 'low', 'high' or None
 
+        # ---- A30 : THE REVERSAL DELAY.  OPT-IN, OFF BY DEFAULT. -----------------------
+        # Reproduces what three GL60 II drives did on 2026-12-18 and nothing more: told to
+        # reverse away from a stop they had been pushing into, they stayed within 0.05 deg
+        # of it for at least a second while reported torque fell from 0.110 to 0.042 N.m.
+        #
+        # THIS IS NOT A MODEL OF THE DRIVE.  There is still no position loop, no velocity
+        # PI and no integrator in this file - see impedance_torque().  Why the real drive
+        # behaves this way is unknown and unmeasured; this reproduces the OBSERVATION so
+        # the FC's endpoint logic can be tested against it, and a run here is evidence
+        # about the FC only.
+        self.reversal_stick_s = 0.0     # how long to hold.  0 disables it entirely
+        self.reversal_stick_forever = False   # a jam: never let go
+        # 'decay' as observed, or 'hold' for a contact that never releases
+        self.reversal_torque_mode = 'decay'
+        self.reversal_decay_s = 1.0     # 0.110 -> 0.042 in 1.0 s is a 1.04 s time constant
+        self._push_sign = 0             # +1/-1 while leaning into a stop, 0 otherwise
+        self._stick_left_s = 0.0
+        self._stick_elapsed_s = 0.0
+        self._stick_torque0 = 0.0
+        self._sticking = False
+
     # ---- reporting ----------------------------------------------------------------
     def reported_rad(self):
         return self.pos_rad - self.zero_rad
@@ -238,6 +259,81 @@ class Axis(object):
 
         return 0.0, 0.0
 
+    def commanded_sign(self):
+        '''+1, -1 or 0 : which way the current command is asking the axis to go.
+
+        Position error for the two position modes, the velocity itself for 'vel'.  None of
+        this is new behaviour - it is the sign of the same quantity target_velocity()
+        already computes - it is simply needed before the kinematics rather than after.
+        '''
+        if self.cmd is None:
+            return 0
+        kind = self.cmd[0]
+        if kind == 'posvel':
+            err = self.cmd[1] - self.reported_rad()
+        elif kind == 'mit':
+            err = self.cmd[1] - self.reported_rad()
+        elif kind == 'vel':
+            err = self.cmd[1]
+        else:
+            return 0
+        if err > 0.0:
+            return 1
+        if err < 0.0:
+            return -1
+        return 0
+
+    def _stop_sign(self):
+        if self.at_stop == 'high':
+            return 1
+        if self.at_stop == 'low':
+            return -1
+        return 0
+
+    def update_reversal_stick(self, dt):
+        '''A30 : decide whether this tick is held.  Returns True while stuck.
+
+        Armed only by an actual reversal: the axis must have been LEANING INTO a stop and
+        then be told to go the other way.  A command that reverses in free air does
+        nothing here, which is the point - the observation was about leaving a loaded stop.
+        '''
+        stop_sign = self._stop_sign()
+        cmd_sign = self.commanded_sign()
+
+        if self._sticking:
+            self._stick_elapsed_s += dt
+            if self.reversal_stick_forever:
+                return True
+            if self._stick_elapsed_s < self._stick_left_s:
+                return True
+            self._sticking = False
+            self._push_sign = 0
+            return False
+
+        if stop_sign != 0 and cmd_sign == stop_sign:
+            # leaning into the stop: remember which way, so a later reversal is detectable
+            self._push_sign = stop_sign
+            return False
+
+        enabled = self.reversal_stick_forever or (self.reversal_stick_s > 0.0)
+        if (enabled and self._push_sign != 0 and cmd_sign == -self._push_sign):
+            self._sticking = True
+            self._stick_elapsed_s = 0.0
+            self._stick_left_s = self.reversal_stick_s
+            self._stick_torque0 = self.torque_nm
+            return True
+        if cmd_sign != 0 and stop_sign == 0:
+            # moving freely somewhere else; the memory of the stop is spent
+            self._push_sign = 0
+        return False
+
+    def stick_torque(self):
+        '''What a held axis reports.  'decay' reproduces the observed fall; 'hold' is a
+        contact that never releases, which is what the backoff release check exists for.'''
+        if self.reversal_torque_mode == 'hold':
+            return self._stick_torque0
+        return self._stick_torque0 * math.exp(-self._stick_elapsed_s / self.reversal_decay_s)
+
     def step(self, dt):
         if self.frozen:
             # SCRIPTED.  The console owns position, velocity and torque; the kinematics
@@ -256,6 +352,12 @@ class Axis(object):
 
         v_target, tau_stall = self.target_velocity()
         v_target = min(max(v_target, self.limits.v_min), self.limits.v_max)
+
+        # A30 : a held axis does not move, whatever it was told.  Decided before the
+        # kinematics so the clamp below still sees it resting on the stop it is held at.
+        stuck = self.update_reversal_stick(dt)
+        if stuck:
+            v_target = 0.0
 
         new_pos = self.pos_rad + v_target * dt
 
@@ -280,8 +382,8 @@ class Axis(object):
 
         # ...and the reported torque follows from that achieved velocity, so it is near
         # zero while the axis runs free and settles at tau_stall once it is held.
-        self.torque_nm = min(max(self.impedance_torque(), self.limits.t_min),
-                             self.limits.t_max)
+        raw = self.stick_torque() if stuck else self.impedance_torque()
+        self.torque_nm = min(max(raw, self.limits.t_min), self.limits.t_max)
 
     def impedance_torque(self):
         if self.cmd is None:
@@ -324,7 +426,8 @@ class Axis(object):
                    math.degrees(self.stop_low), math.degrees(self.stop_high),
                    '' if self.at_stop is None else '  AT %s STOP' % self.at_stop.upper(),
                    self.cmd_count, self.fb_count)
-                + ('  FROZEN' if self.frozen else ''))
+                + ('  FROZEN' if self.frozen else '')
+                + ('  STUCK %.2fs' % self._stick_elapsed_s if self._sticking else ''))
 
 
 class GimbalModel(object):

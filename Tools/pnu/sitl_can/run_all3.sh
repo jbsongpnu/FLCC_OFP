@@ -31,6 +31,9 @@ OUT=/tmp/pnu_all3
 OPTS=7
 GIMBAL_HOME=0
 GIMBAL_MODE=mit
+P_MAX=12.5
+V_MAX=200
+T_MAX=10
 FB_MODE=periodic
 FB_RATE=50
 MOTOR_IDS=
@@ -63,6 +66,16 @@ Starts the three fakes on one vcan0, then SITL, then holds until Ctrl-C.
                     --mode from one place, because the two must agree: the fake drops
                     every frame whose mode bits do not match, so a mismatch looks exactly
                     like a dead motor
+  --p-max X         CAN_D1_PNU_PMAX *and* the fake's --p-max (default 12.5)
+  --v-max X         CAN_D1_PNU_VMAX *and* the fake's --v-max (default 200)
+  --t-max X         CAN_D1_PNU_TMAX *and* the fake's --t-max (default 10)
+                    THE SAME ONE-PLACE RULE AS --gimbal-mode, and for a worse failure.
+                    These three scale every position, velocity and torque on the wire in
+                    BOTH directions.  Setting PMAX in a --param file alone used to leave
+                    the fake on its own default: the FC then commanded and read everything
+                    through a factor of ten and nothing anywhere reported a problem, which
+                    is precisely the silent rescaling the protocol note warns about.  Set
+                    them here so the two sides cannot disagree
   --fb-mode M       gimbal feedback trigger: periodic|per-command|posvel-only|off
                     (default periodic).  posvel-only models what the GL60 II did on the
                     bench: nothing answers CLEAR or ENABLE, a motion command answers
@@ -118,6 +131,9 @@ while [ $# -gt 0 ]; do
         --opts)         OPTS=$2; shift 2 ;;
         --gimbal-home)  GIMBAL_HOME=1; shift ;;
         --gimbal-mode)  GIMBAL_MODE=$2; shift 2 ;;
+        --p-max)        P_MAX=$2; shift 2 ;;
+        --v-max)        V_MAX=$2; shift 2 ;;
+        --t-max)        T_MAX=$2; shift 2 ;;
         --fb-mode)      FB_MODE=$2; shift 2 ;;
         --fb-rate)      FB_RATE=$2; shift 2 ;;
         --motor-ids)    MOTOR_IDS=$2; shift 2 ;;
@@ -212,6 +228,9 @@ CAN_D1_PNU_OPTS  $OPTS
 CAN_D1_PNU_HOME  $GIMBAL_HOME
 CAN_D1_PNU_MODE  $GIMBAL_MODE_NUM
 CAN_D1_PNU_MSTID 0
+CAN_D1_PNU_PMAX  $P_MAX
+CAN_D1_PNU_VMAX  $V_MAX
+CAN_D1_PNU_TMAX  $T_MAX
 MNT1_TYPE        15
 LOG_DISARMED     1
 SERIAL5_PROTOCOL 2
@@ -292,7 +311,8 @@ echo "--- starting the fakes on $IFACE ---"
 GIMBAL_IDS=
 if [ -n "$MOTOR_IDS" ]; then GIMBAL_IDS="--motor-ids $MOTOR_IDS"; fi
 "$TOOLS/fake_gimbal.py" --interface "$IFACE" --mode "$GIMBAL_MODE" \
-    --fb-mode "$FB_MODE" --fb-rate "$FB_RATE" $GIMBAL_IDS $GIMBAL_EXTRA \
+    --fb-mode "$FB_MODE" --fb-rate "$FB_RATE" $GIMBAL_IDS \
+    --p-max "$P_MAX" --v-max "$V_MAX" --t-max "$T_MAX" $GIMBAL_EXTRA \
     $VFLAG < "$OUT/gimbal.fifo" 2>&1 | stamp > "$OUT/gimbal.log" &
 "$TOOLS/fake_sar.py" --interface "$IFACE" --counter 777000 \
     $VFLAG < "$OUT/sar.fifo" 2>&1 | stamp > "$OUT/sar.log" &

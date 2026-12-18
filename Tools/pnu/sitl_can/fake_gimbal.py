@@ -77,7 +77,8 @@ class FakeGimbal(object):
                  stop_stiffness=DEFAULT_STOP_STIFFNESS,
                  stall_torque_nm=DEFAULT_STALL_TORQUE_NM, frozen=False,
                  fb_mode='per-command', fb_rate=0.0, verbose=False,
-                 zero_bias_deg=0.0, zero_bias_frames=0, post_zero_bias_deg=0.0):
+                 zero_bias_deg=0.0, zero_bias_frames=0, post_zero_bias_deg=0.0,
+                 reversal_stick_ms=0, reversal_torque='decay'):
         self.interface = interface
         self.verbose = verbose
         self.silent = False
@@ -91,6 +92,13 @@ class FakeGimbal(object):
         self.master_id = master_id
         self.model = GimbalModel(motor_ids, travel_deg, limits, stop_stiffness,
                                  stall_torque_nm)
+
+        # A30 : the reversal delay, off unless asked for.  See gimbal_model.Axis for what
+        # it reproduces and - more importantly - what it does NOT claim to model.
+        for axis in self.model.axes:
+            axis.reversal_stick_forever = (reversal_stick_ms < 0)
+            axis.reversal_stick_s = max(reversal_stick_ms, 0) / 1000.0
+            axis.reversal_torque_mode = reversal_torque
         if frozen:
             self.model.freeze(True)
 
@@ -304,6 +312,8 @@ class FakeGimbal(object):
             self.set_torque(args)
         elif cmd in ('freeze', 'thaw'):
             self.set_frozen(cmd == 'freeze', args)
+        elif cmd == 'reversal-stick':
+            self.set_reversal_stick(args)
         elif cmd == 'travel':
             self.set_travel(args)
         elif cmd == 'stiffness':
@@ -324,7 +334,7 @@ class FakeGimbal(object):
             self.log('status | axes | fault AXIS CODE | clear [AXIS] | temp AXIS D M | '
                      'pos AXIS DEG | vel AXIS DEG_S | torque AXIS NM | '
                      'freeze [AXIS] | thaw [AXIS] | travel AXIS LOW HIGH | '
-                     'stiffness X | stall-torque NM | '
+                     'stiffness X | stall-torque NM | reversal-stick MS [decay|hold] | '
                      'fb per-command|posvel-only|periodic N|off | silent | resume | quit')
             self.log('    freeze hands position, velocity and torque to the console - '
                      'script the samples instead of deriving them')
@@ -439,6 +449,24 @@ class FakeGimbal(object):
         self.log('non-MIT stall torque now %.4f Nm on every axis - a SIMULATOR '
                  'ABSTRACTION, not a drive model.  It is NOT the drive output limit and '
                  'NOT TMAX; see GIMBAL-006' % value)
+
+    def set_reversal_stick(self, args):
+        '''A30 : arm or disarm the reversal delay at runtime'''
+        if not args:
+            self.log('usage: reversal-stick MS [decay|hold]   (-1 = never release, 0 = off)')
+            return
+        ms = int(args[0])
+        mode = args[1] if len(args) > 1 else 'decay'
+        if mode not in ('decay', 'hold'):
+            self.log('reversal-stick: mode must be decay or hold')
+            return
+        for axis in self.model.axes:
+            axis.reversal_stick_forever = (ms < 0)
+            axis.reversal_stick_s = max(ms, 0) / 1000.0
+            axis.reversal_torque_mode = mode
+        self.log('reversal delay now %s on every axis, torque %s - reproduces the '
+                 '2026-12-18 observation, NOT the drive'
+                 % ('never releasing' if ms < 0 else ('%u ms' % ms) if ms else 'off', mode))
 
     def set_travel(self, args):
         '''move the mechanical stops - the way to make homing fail on purpose'''
@@ -585,6 +613,15 @@ def main():
                         help='report this much extra from frame --zero-bias-frames+1 '
                              'onwards, simulating an offset that develops after '
                              'confirmation (GZRO case S9)')
+    parser.add_argument('--reversal-stick', type=int, default=0, metavar='MS',
+                        help='A30: hold an axis still for MS after it is told to reverse '
+                             'away from a stop it was pushing into.  -1 never releases '
+                             '(a jam).  0 (default) disables it.  Reproduces the '
+                             '2026-12-18 hardware observation, NOT the drive')
+    parser.add_argument('--reversal-torque', default='decay', choices=('decay', 'hold'),
+                        help='A30: during the hold, let reported torque decay as observed '
+                             '(default) or stay where it was - a contact that never '
+                             'releases')
     parser.add_argument('--freeze', action='store_true',
                         help='start with every axis in scripted mode, kinematics off')
     parser.add_argument('--fb-mode', default='per-command',
@@ -611,7 +648,9 @@ def main():
                         fb_mode=args.fb_mode, fb_rate=args.fb_rate, verbose=args.verbose,
                         zero_bias_deg=args.zero_bias_deg,
                         zero_bias_frames=args.zero_bias_frames,
-                        post_zero_bias_deg=args.post_zero_bias_deg)
+                        post_zero_bias_deg=args.post_zero_bias_deg,
+                        reversal_stick_ms=args.reversal_stick,
+                        reversal_torque=args.reversal_torque)
 
     signal.signal(signal.SIGUSR1, lambda *_: gimbal.set_silent(not gimbal.silent))
     signal.signal(signal.SIGTERM, lambda *_: setattr(gimbal, 'running', False))
