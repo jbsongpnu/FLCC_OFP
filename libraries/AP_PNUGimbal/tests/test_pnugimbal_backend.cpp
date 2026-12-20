@@ -4,8 +4,16 @@
 #include <AP_Math/AP_Math.h>
 #include <AP_PNU_CAN/AP_PNU_CAN.h>
 #include <AP_PNUGimbal/AP_PNUGimbal_Backend.h>
+#include <GCS_MAVLink/GCS_Dummy.h>
 
 const AP_HAL::HAL &hal = AP_HAL::get_HAL();
+
+// The phase machine, the endpoint paths and run_torque_watch() all report through
+// GCS_SEND_TEXT, which is gcs().send_text() on a singleton that a test binary does not
+// otherwise have.  AP_PNUSAR's TX test has linked this dummy since it was written; this
+// binary simply never did, and A29.11 recorded that as a reachability limit rather than
+// as the two missing lines it actually was.
+GCS_Dummy _gcs;
 
 #if AP_PNUGIMBAL_ENABLED
 
@@ -21,12 +29,16 @@ const AP_HAL::HAL &hal = AP_HAL::get_HAL();
 // runtime debug command exists to make any of it possible; a derived class reaching its
 // own protected state is what derivation is for.
 //
-// ONE HARNESS LIMIT, FOUND BY BUILDING IT.  GCS_SEND_TEXT expands to gcs().send_text(),
-// and GCS::_singleton is nullptr in a test binary, so any production path that reports to
-// the ground station SEGFAULTS here.  That is why mid_offset_acceptable() reports through
-// a reason string instead of a statustext - the refusals stay testable - and why
-// set_target()'s non-finite rejection, which warns, is covered through the pure transform
-// rather than through the method.
+// THE FORMER HARNESS LIMIT, AND WHY IT IS GONE.  GCS_SEND_TEXT expands to
+// gcs().send_text(), and GCS::_singleton is nullptr in a test binary, so every production
+// path that reports to the ground station used to SEGFAULT here.  A29.11 recorded that as
+// a reachability limit and sent the phase machine, both endpoint paths and
+// run_torque_watch() to SITL - roughly forty minutes a regression.  It was never a link
+// failure: GCS_Dummy supplies the singleton, AP_PNUSAR's TX test had been doing exactly
+// that all along, and the fix is the two lines at the top of this file.
+//
+// mid_offset_acceptable() still reports through a reason string.  That is now a choice
+// about a refusal being inspectable rather than a workaround, and it stays.
 
 class TestBackend : public AP_PNUGimbal_Backend {
 public:
@@ -577,7 +589,11 @@ TEST(PNUGimbalBackend, M9_ARefusedLatchChangesNothing)
     gimbal().inject_offset(0, 5.0f);
     gimbal().set_feedback(0, 5.0f);
 
-    // the fixture is not in HOMING, so this must be refused outright
+    // SAID, not assumed.  This used to rely on the shared fixture happening not to be in
+    // HOMING, which is true in file order and false under --gtest_shuffle - a test whose
+    // precondition is whatever the previous test left is not testing what it claims.
+    gimbal().force_state(AP_PNUGimbal_Backend::State::RUN);
+
     const char *why = nullptr;
     EXPECT_FALSE(gimbal().try_latch(0, 17.0f, why));
     EXPECT_STREQ(why, "not homing");
@@ -3946,10 +3962,18 @@ TEST_F(PNUGimbalStage5, S5_23_TravelGateArmsTheDwellWhereTheAxisSetOff)
     b.set_stall_ref(10.0f, 1u);                   // a stale, long-running dwell
 
     b.set_feedback_at(AP_PNUGIMBAL_AXIS_ROLL, 9.0f, 1, AP_HAL::millis());
+
+    // BRACKETED, not "greater than 1".  The old assertion read EXPECT_GT(.., 1u), which is
+    // a statement about how long this PROCESS has been running: shuffled into the first
+    // millisecond of the binary it fails, and it never did say the dwell restarted NOW.
+    const uint32_t t0 = AP_HAL::millis();
     b.update_travel(AP_PNUGIMBAL_AXIS_ROLL, false);
+    const uint32_t t1 = AP_HAL::millis();
+
     ASSERT_TRUE(b.travel_seen());
     EXPECT_NEAR(9.0f, b.stall_ref_deg(), 1e-3) << "dwell reference moves to where we are";
-    EXPECT_GT(b.stall_ref_ms(), 1u) << "and the dwell clock restarts there";
+    EXPECT_GE(b.stall_ref_ms(), t0) << "and the dwell clock restarts at the moment it set off";
+    EXPECT_LE(b.stall_ref_ms(), t1);
 }
 
 TEST_F(PNUGimbalStage5, S5_24_TravelGateIgnoresInvalidFeedback)
