@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Current version** | `PNU_OFP V5.1.31` (DEV) |
+| **Current version** | `PNU_OFP V5.1.32` (DEV) - **never built for or run on an aircraft; every hardware result here was obtained on a V5.1.31 build** |
 | **Baseline** | ArduPilot Copter **4.7.1** |
 | **Last official release** | `PNU-KAL-FLCC-5.1.0` (same code as 5.1.0 dev) |
 | **Vehicle** | **ArduCopter only.** Plane, Rover and Sub do not link - by construction |
@@ -123,6 +123,8 @@ Engine commands, ECU telemetry, the MAVLink path and a `TC60`/`ENERGYCFG` Tank/F
 transaction all worked, against a **development** ground station built to exercise
 `pnu_kal.xml` - not the production KGCS. That was integration, not protocol conformance:
 section 6 lists what it established and `PMU-005` lists what it did not.
+
+**V5.1.32** consolidates Pos-Vel homing, the measured-travel RUN limits and the GCS compatibility work - see `CHANGELOG.md`. **It has not been on an aircraft.**
 
 **V5.1.31** adds one parameter, `PNU_GCS_COMPAT`, and nothing else. A ground station built
 against the FC V5.1.0 interface cannot parse an unknown MAVLink message id, and three
@@ -491,7 +493,14 @@ Full detail in `ISSUES.md`.
 | ID | Title | Blocks |
 |---|---|---|
 | `GIMBAL-001` | The driver assumes the motors feed back autonomously | **step 3f** |
-| `GIMBAL-002` | Homing parameters are provisional; `PNU_HOME` stays 0 | step 3f, first flight with the gimbal |
+| `GIMBAL-002` | Homing **is implemented and hardware-verified** (`A36`); its 2026-11-24 *design* section is superseded. Open for residual parameter values | first flight with the gimbal |
+| **`GIMBAL-006`** | **No independently verified drive-side torque or stall limit.** `HTRQ` is endpoint *detection*, not limitation; logged torque is a sample, not a bound | **powered movement with a payload; it did NOT block the bench tests, which ran** |
+| `GIMBAL-005` | Pos-Vel **implemented and hardware-verified**. Open for the residual stage items | - |
+| `GIMBAL-007` | The payload-hold decision after a FAULT - a FAULT disables **all three** drives, releasing a gravity-loaded axis | PNU decision |
+| `GIMBAL-010` | Homing-axis exclusion from `RTRQ` supervision during a seek | review, no firmware change proposed |
+| `GIMBAL-011` | Session-local reference validity | review, no firmware change proposed |
+| `GIMBAL-012` | Measured-travel RUN limits - **hardware-verified** at four speeds (`A32`, `A36.4`) | - |
+| `GIMBAL-001a` | A property of the feedback path, sub-issue of `GIMBAL-001` | - |
 | `GIMBAL-004` | Seven things the CubeMars manual does not specify | the bench session |
 | `SAR-001` | `0x404` carries no measured attitude | step 3f, and Lumir's integration |
 | `GCS-002` | KGCS must send TC50 from a permitted system id | SAR commanding from the GCS |
@@ -572,12 +581,13 @@ the bitmask could never be set back.
 
 ### Complete parameter reference
 
-**58 parameters in four groups.** Defaults are the firmware's, not this aircraft's - where the
-two differ it is called out. Set them in this order, because each step creates the next:
+**70 parameters in five groups.** Defaults are the firmware's, not this aircraft's - where the
+two differ it is called out. The commissioning values this aircraft actually runs are in `A36.10`,
+and they are **not** firmware defaults. Set them in this order, because each step creates the next:
 
 1. `CAN_P1_DRIVER = 1` and `CAN_P1_BITRATE = 1000000` - the physical port feeds virtual driver 1
 2. `CAN_D1_PROTOCOL = 15` - that driver speaks PNU_CAN. **Reboot**
-3. `CAN_D1_PNU_*` now exist, 30 of them. Set `OPTS` for the devices fitted. **Reboot**
+3. `CAN_D1_PNU_*` now exist, **43 of them**. Set `OPTS` for the devices fitted. **Reboot**
 4. `MNT1_TYPE = 15`, if a gimbal is fitted
 
 #### Physical CAN interface - `CAN_Pn_*`, 4 parameters
@@ -596,10 +606,26 @@ two differ it is called out. Set them in this order, because each step creates t
 | `CAN_D1_PROTOCOL` | **1 DroneCAN** | **Must be changed to `15:PNU_CAN`.** The default is not what this aircraft needs. Reboot required |
 | `CAN_D1_PROTOCOL2` | 0 Disabled | Secondary 11-bit slot. **Cannot carry PNU** - it is DroneCAN-hosted, takes one aux driver, and that driver must be a `CANSensor` with no thread. This is why one driver carries three backends; see `PMU-005` in `ISSUES.md` |
 
-#### PNU devices - `CAN_Dn_PNU_*`, 31 parameters
+#### PNU devices - `CAN_Dn_PNU_*`, 43 parameters
 
-All `@User: Advanced`. **28 of the 30 require a reboot** - only `MAINT` and `SCHK` take effect
-live. Twenty-eight of them are gimbal parameters.
+All `@User: Advanced`. **37 of the 43 require a reboot.** Six take effect live, and the
+distinction is in the source - every parameter below carries `@RebootRequired: True` unless
+it appears in this list:
+
+| live parameter | when it takes effect | why it can be live |
+|---|---|---|
+| `TRRL` `TRPT` `TRYW` | **re-read every 500 ms (2 Hz)** by `refresh_trim()` | Operator pointing trim is meant to be adjusted while watching the result. Applied once, upstream of the clamp, so no value can command past a stop; an out-of-range or non-finite value is **ignored, not clamped** |
+| `MAINT` | next driver tick | It only stops the FC transmitting, so there is no cached state to invalidate |
+| `SCHK` | next interlock evaluation | Read at the point of use, not at init |
+| `MVENV` | next C2-B profile start | Bench-only, and the profile reads it when it starts |
+
+**Everything else is cached at `init()` or `protocol_init()` and a change does nothing until
+you reboot** - including every homing parameter (`HVEL`, `HTRQ`, `RTRQ`, `HSTL`, `HDLT`,
+`HTOL`, `HRTOL`), the encoding ranges (`PMAX`, `VMAX`, `TMAX`), `SLEW` and `PVEL`. A GCS that
+shows the new value is showing the parameter, not the behaviour.
+
+Note `PNU_GCS_COMPAT` is **not** in this group and **is** live - it is read per message, which
+is why `1 -> 2` changed the link quality without a reboot on 2026-12-18.
 
 **Bus and devices**
 
@@ -692,8 +718,37 @@ mount targets onto the measured midpoint. See the coordinate transform below.
 | `HTOL` | 3.0 deg | How far measured stop-to-stop travel may differ from twice the mechanical limit before homing fails |
 | `HRTOL` | 0.5 deg | How closely two approaches to the same stop must agree. Answers "was that a real endpoint", where `HTOL` answers "is the axis obstructed". **Also the minimum travel a Pos-Vel phase must make before EITHER its dwell or its torque confirmation counts** - `init()` guarantees it is smaller than the backoff distance, so a reseek can always satisfy it. `A30` |
 
-**The coordinate transform, mount frame to motor frame.** Two functions, exact inverses,
-applied in exactly two places - `set_target()` on the way in, `get_feedback()` on the way out:
+**Bench commissioning and C2-A/C2-B staging.** All default **off**, and all seven belong off in
+normal operation - `A36.10` sets them to 0 for the commissioning baseline. They are listed here
+because they are real parameters a retained value can break a boot with: a left-over `GZRO = 1`
+makes `init()` refuse the whole backend and the operator sees only `no gimbal on CAN` (`A30.1`).
+
+| Parameter | Default | What it does |
+|---|---|---|
+| `GCMI` | **0** | Run the stage C1 commissioning sequence *instead of* normal startup - each axis gets one CLEAR, one ENABLE and repeated Pos-Vel probes. Diagnostic; the gimbal does not reach RUN |
+| `GRUN` | **0** | Stage C2-A. Run that same CLEAR/ENABLE/Pos-Vel(0,0) probe inside *normal* INIT, so a drive that answers only what it is asked can still reach RUN. **Refused when `HOME = 1`** |
+| `GZRO` | **0** | Stage C2-A. Requires `GRUN 1`. After all three axes verify, send one CAN Zero Setting to each and hold the session-local zero. **A retained 1 refuses the backend outright** |
+| `GMOV` | **0** | Stage C2-B structure only. Requires `GRUN 1` and `GZRO 1`. Setting it does **not** command movement - the output gate is compile-time, not this parameter |
+| `GDLY` | **0 ms** | How long the backend waits after the CAN driver starts it before its first CLEAR and ENABLE. The aircraft uses 14000; the fast SITL profile uses 1000 |
+| `GPRB` | **0** | Repeat the universal ENABLE every 100 ms through INIT instead of sending it once. A commissioning aid for a drive that answers only frames it receives |
+| `MVENV` | **2.0 deg** | The furthest C2-B may command an axis from the `GZRO` session zero. **Provisional design value, not a mechanical limit** |
+
+**The coordinate transform, mount frame to motor frame.** Two functions, applied in exactly
+two places - `set_target()` on the way in, `get_feedback()` on the way out. **They are NOT a
+mathematically invertible pair, and must not be documented as one:**
+
+```text
+motor_to_mount(mount_to_motor(x)) == clamp(x + trim, +-mech)        NOT x
+```
+
+`motor_to_mount()` exactly inverts the **rotate-and-translate** part - `dir` and `offset` -
+and nothing else. Two deliberate asymmetries break the round trip, and both are wanted:
+
+- **The clamp loses information.** It is not injective: every target beyond a stop maps onto
+  the same motor angle, so no inverse can recover which one was asked for.
+- **The feedback path does not subtract `trim`.** `get_feedback()` reports **where the mount
+  actually is**, not where it would be without the operator's pointing trim. Subtracting it
+  back would report a mount that is not the one on the aircraft.
 
 ```text
 motor = offset + dir * clamp(mount + trim, +-mech)      mount_to_motor()
@@ -729,7 +784,7 @@ Four things follow, and each is a test:
 | `TRRL` `TRPT` `TRYW` | 0 deg | Operator pointing trim per axis, added to whatever is being pointed at in **every** mode. Re-read at **2 Hz**, so a change acts without a reboot. A value outside the mechanical limit is ignored, not clamped. **The stock `MNT1_NEUTRAL_X/Y/Z` do not reach this backend at all** - neutral here is the homed midpoint |
 | `MAINT` | 0 | `1` takes the FC completely off the CAN bus for the gimbal so a PC can reach a motor's UART for the vendor utility. Motors disabled, nothing transmitted. **Live, no reboot** |
 
-#### Mount - `MNTn_*`, 20 parameters per instance
+#### Mount - `MNTn_*`, 20 parameters per instance - the 13 that matter here
 
 Sixteen group entries, but `_RETRACT` and `_NEUTRAL` are `Vector3f` and expand to `_X`/`_Y`/`_Z`.
 Only instance 1 is used on this aircraft.
@@ -1057,7 +1112,7 @@ only when `AP_PMUCAN_ECU_ENABLED` is built in.
 |---|---|---|
 | `FLMJ` | `OFP_VER_MAIN` | FLCC firmware major - 5 |
 | `FLMN` | `OFP_VER_SUB` | FLCC firmware minor - 1 |
-| `FLRV` | `OFP_VER_REV` | FLCC firmware revision - **31 as of V5.1.31**, and the value `TM1` reports to KGCS |
+| `FLRV` | `OFP_VER_REV` | FLCC firmware revision - **32 as of V5.1.32**, and the value `TM1` reports to KGCS |
 | `PMRV` | - | **Always 0.** Nothing in the tree writes `Version_REV_Number`; the PMU reports no revision field |
 
 **`TM3`** - the command echo and link health, 10 Hz. The five command columns carry `TC1`'s own

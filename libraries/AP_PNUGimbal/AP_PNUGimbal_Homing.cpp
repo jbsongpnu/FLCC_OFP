@@ -436,8 +436,20 @@ void AP_PNUGimbal_Backend::homing_ramp(uint8_t axis, bool positive)
     if (state.feedback.valid && (state.feedback.frame_cnt != _homing_ramp_fb_cnt)) {
         _homing_ramp_fb_cnt = state.feedback.frame_cnt;
 
-        // advance by the distance the approach speed covers in one feedback interval, then
-        // let the clamp decide whether the axis has earned it
+        // Advance by a FULL LEASH WIDTH - a fixed AP_PNUGIMBAL_HOMING_LEAD_DEG, with no
+        // HVEL term in it - and let the clamp below decide whether the axis has earned it.
+        // The clamp follows immediately, so on every frame the axis is not overrunning the
+        // command is re-pinned to exactly measured + one lead.  It neither accumulates nor
+        // decays, which is why GIMB.Cmd - GIMB.Pos reads 1.0 deg on every axis at every
+        // HVEL (A36.7).
+        //
+        // HVEL IS NOT THIS INCREMENT.  It is transmitted as the DRIVE's speed limit by
+        // homing_command_posvel() below and shapes no part of the commanded trajectory.
+        // The achieved rate is therefore min(drive's own response to that error, HVEL), so
+        // HVEL governs only while it is the smaller of the two.  OBSERVED on hardware:
+        // yaw stops speeding up at about 3 deg/s however high HVEL goes, while roll and
+        // pitch track HVEL to 5.  What inside the drive produces that ceiling is NOT
+        // verified - the internal control law is undocumented (A36.7).
         _homing_ramp_rad += dir * lead_rad;
 
         const float measured_rad = state.feedback.position_rad;

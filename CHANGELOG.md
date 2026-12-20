@@ -25,18 +25,31 @@ directly, `advance_commanded()` runs in RUN only, and `send_motion()` consults `
 when the caller supplies no limit. **The homing comparison is sound; the RUN comparison is
 not.**
 
-**Yaw saturates at ~2.76 deg/s and the firmware side of it is the leash.** `homing_ramp()`
-advances only when a new feedback frame arrives and is then clamped to `measured + 1.0 deg`,
-so during a steady seek the command sits at exactly one lead ahead and **HVEL never shapes
-the trajectory at all** - it is only the drive's speed cap. The achievable rate is whatever
-the drive does with a standing 1 deg error, so HVEL governs only while below it. A
-`KP x L / (1 + KP x T/2)` model puts yaw's ceiling at 3.0 deg/s with `Position KP` 3.216 and
-6.9 with the recorded 8.04 - and the measurements turn over just above HVEL 3, which fits
-the former and rules out the latter. The 40 ms yaw feedback interval contributes about 4.5%,
-not the saturation. **Hypothesis, not measurement**: the logs are not here, so it ships with
-falsifiable predictions for `GIMB.Cmd - GIMB.Pos` - roughly 0.08 / 0.57 / 0.86 deg on
-roll / pitch / yaw. **No gain or leash change is proposed; the yaw gains were bought with
-vibration suppression and 0.011 deg RMS holding.**
+**Yaw saturates and the firmware side of it is the leash.** `homing_ramp()` advances only
+when a new feedback frame arrives, by a FIXED one-lead step, and is then clamped to
+`measured + 1.0 deg` - so during a steady seek the command sits exactly one lead ahead and
+**HVEL never shapes the trajectory at all**. It is transmitted as the drive's speed cap and
+nothing else, so the achievable rate is whatever the drive does with a standing 1 deg error
+and HVEL governs only while below that. **No gain or leash change is proposed; the yaw gains
+were bought with vibration suppression and 0.011 deg RMS holding.**
+
+> **CORRECTED 2026-12-20**, against a second operator analysis of the same four logs. Three
+> figures above were superseded within the day and are kept only to date this entry:
+>
+> - **Yaw's steady ceiling is 3.042 deg/s, not 2.76.** The 2.76 was a whole-segment average
+>   including endpoint detection and reversal dwell - a correct number for a different
+>   window, not the axis' moving speed.
+> - **The predicted tracking errors (0.08 / 0.57 / 0.86 deg) were WRONG.** Measured:
+>   **1.0 deg on all three axes at all four speeds**. The prediction modelled a decaying
+>   lead and inverted `v = KP x error` for axes whose speed is set by the transmitted cap,
+>   not by their own loop.
+> - **The ~25 Hz yaw feedback rate was WRONG**, inferred from a 40 ms worst-case age.
+>   Measured means are 98-100 Hz on roll and pitch and 88-93 Hz on yaw, so the feedback
+>   interval explains none of the saturation.
+>
+> The mechanism survived; those numbers did not. **The ceiling is a measurement; a
+> `Position KP` read out of it is not** - the drive's internal law is undocumented. See
+> `A36.7`, which supersedes this paragraph.
 
 Two things recorded as open rather than settled. The HVEL 2 log's `RUN -> FAULT (feedback
 lost)` on all three axes 158 s into RUN is **neither classified as a defect nor dismissed as
@@ -3398,13 +3411,99 @@ which id has changed.
 
 ---
 
+## V5.1.32 - the gimbal finds its own centre
+
+Consolidation of 103 commits since V5.1.31. **The gimbal homes on Pos-Vel, measures its own
+mechanical travel, and bounds normal operation by what it measured** - and a standard ground
+station can now talk to the aircraft.
+
+**WHAT THIS VERSION HAS NOT HAD.** V5.1.32 **has never been built for or run on an aircraft**.
+Every hardware result below was obtained on a build reporting **V5.1.31**, at the git
+identities named. The source those builds compiled from is byte-for-byte identical to this
+one apart from the version string itself - but that is an argument, not a test, and it is not
+a substitute for running it. **Flash and re-verify before relying on it.**
+
+### Features and functional changes
+
+- **Pos-Vel homing, `GIMBAL-005a` stage 5** (`39038e2651`). Six-phase endpoint search per
+  axis, endpoint reconfirmation, travel validation, midpoint positioning and a **hardware
+  re-zero** - the midpoint is written to the drive's own origin, not carried as a software
+  offset. `HOMING -> ALIGN -> RUN`.
+- **RUN bounded by measured travel, `GIMBAL-012`** (`51f0f717ba`). The operating limit is
+  `min(nominal, measured_half_travel) - MARG`, latched from the axis' own endpoints and
+  invalidated with the origin. It is applied after stabilisation, trim and every transform.
+- **An unassigned RC axis commands zero** (`f8717b9ca2`). Stock RC targeting maps an
+  unassigned channel to the **midpoint of `MNT1_*_MIN/MAX`**, because `get_rc_input()`
+  returns 0 and **zero is mid-stick, not "no input"**. With the shipped `-90/+30` pitch range
+  that is `-30 deg`, and on 2026-12-18 it drove pitch into its stop seconds after RUN entry.
+- **Operator pointing trim** - `TRRL`/`TRPT`/`TRYW`, re-read at 2 Hz, applied once upstream
+  of the clamp. Out-of-range values are **ignored, not clamped**. Distinct from the stock
+  `MNT1_NEUTRAL_X/Y/Z`, which this backend blocks outright.
+- **`PNU_GCS_COMPAT`** (`5628408800`) and **TM5 gated on `AVOID_ENABLE`** (`5604025865`).
+  Transmission only; CAN polling, ECU decoding, homing and every dataflash record are
+  unchanged at every setting.
+- **`GTMP`** (`1ec3413ae0`) - drive temperatures at 1 Hz, signed `int8`.
+- **C2-A stationary holding and the C2-B bench movement facility**, the latter behind a
+  compile-time gate that is **off in every production build**.
+
+### Resolved defects
+
+- **False endpoint acceptance after a direction reversal** (`9ffd9e0814`, `f1fa34ec0e`).
+  Neither the dwell path nor the torque path may accept an endpoint until the axis has
+  actually travelled toward it. Found on hardware twice: a roll dwell at `HVEL` 2, then a
+  pitch **torque** endpoint accepted 50 ms after reversal from residual contact force.
+- **Settling is now continuous, not accumulated** (`dc7c8b3a90`). Feedback discontinuity
+  clears the dwell, so an unobserved interval is never reported as verified motion.
+- **`GZRO = 1` refused the entire backend**, surfacing only as `no gimbal on CAN`
+  (`c6ccf9e946`). Diagnosed, documented; the parameter conflict is real and `A30.1` records it.
+
+### Verification
+
+- **Hardware, 2026-12-19** (identities `1329c944`, `b0f21f22`, both V5.1.31): three-axis
+  homing at `HVEL` **2, 3, 4 and 5 deg/s**, all four completing. Worst endpoint
+  reconfirmation **0.03 deg**; RUN tracking **0.011-0.021 deg RMS**. `A36`.
+- **Hardware, 2026-12-18** (`5628408800`): `PNU_GCS_COMPAT` 1 -> 2 live, Mission Planner
+  ~90% -> ~99%, BAD CRC errors gone, log download working. `GCS-006c`.
+- **SITL**: the `hwequiv` profile, 11 of 11, including nine `A30`/`A31` reproductions that
+  each still fail for their own distinct reason. `A34`.
+- **Unit tests**: the PNU binaries pass **281** C++ tests and **153** Python tests. Across
+  `libraries/*/tests/` the `TEST` count went from **298** at V5.1.31 to **554**. The new
+  homing binary runs the real phase machine in-process - 36 tests covering all 14 abort paths
+  on all three axes, in **35 ms**, where the same coverage in SITL was ~190 s per case.
+  Order-independent under `--gtest_shuffle`. `A34.3.3`.
+
+### Known limitations, all OPEN
+
+- **`GIMBAL-006` - there is no independently verified drive-side torque or stall limit.**
+  `HTRQ` is endpoint *detection*; logged torque is a **sample, not a bound**; the 1.0 deg
+  leash bounds position error, not torque. **The actively homing axis is excluded from
+  `RTRQ` supervision** throughout its seek.
+- A FAULT **disables all three drives**, releasing a gravity-loaded axis - `GIMBAL-007`.
+- `GIMBAL-010`, `GIMBAL-011`, `GIMBAL-001a` remain open as recorded.
+- **`HVEL` above ~3 deg/s buys nothing on yaw**, which saturates at 3.042 deg/s. The leash
+  holds the command exactly 1.0 deg ahead, so the drive's own position loop becomes the
+  binding limit. `A36.7`.
+- **The yaw gains the aircraft runs are not recorded anywhere in this repository** - `A36.8`.
+
+### Deferred verification
+
+**Dual-CAN-driver SITL** (PNU on CAN1 with DroneCAN on CAN2) - every SITL run in this campaign
+is single-driver, and the aircraft is not. `S3` and `S12` remain **NOT RUN**. `TRot` reads 0
+on every axis and is not a validated winding temperature. The late feedback loss in the
+`HVEL` 2 log is **unresolved** - neither a defect nor a confirmed power-down.
+
 ## V5.1.31 - one parameter, so the old ground station can fly
 
 `PNU_GCS_COMPAT`. No other behaviour changed, and at its default nothing changes at all.
 
-**This version is SITL-verified and nothing more.** The field tests below were flown on a
-temporary compile-time macro, before the parameter existed; **V5.1.31 itself has never been
-on an aircraft.**
+**This version was SITL-verified and nothing more WHEN WRITTEN.** The field tests below were
+flown on a temporary compile-time macro, before the parameter existed.
+
+> **Superseded 2026-12-20.** "V5.1.31 has never been on an aircraft" was true on 2026-12-17
+> and is not now. Builds reporting V5.1.31 were flown on the bench extensively afterwards -
+> `5628408800` for the GCS compatibility test, `1329c944` and `b0f21f22` for the homing and
+> `HVEL` sweeps. The original claim is kept because it dates this entry; the hardware record
+> is in `A33`, `A36` and `GCS-006c`.
 
 **The problem was measured, not predicted.** The design rule for this dialect has always been
 that anything new on the wire is additive and ignorable by a standard GCS. Three FC-to-GCS

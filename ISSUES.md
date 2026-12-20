@@ -5603,20 +5603,44 @@ Resolving it needs one fact the log cannot supply: whether the bench was switche
 
 #### A36.7 Yaw speed saturation - source investigation
 
-Effective average speed over the long `SEEK_CCW` segment, operator-measured, **including
-endpoint-detection time and therefore BELOW the instantaneous rate**:
+> **CORRECTED 2026-12-20** against a second operator analysis of the same four logs. Two
+> claims in the first version of this section were **WRONG** and are struck through below:
+> the predicted tracking errors for roll and pitch, and the inferred yaw feedback rate. The
+> mechanism survived; two of the numbers used to argue it did not. The superseded values are
+> kept rather than deleted, because the reasoning that produced them is the reason to
+> distrust the same shortcut next time.
+
+**Two measurement windows, both correct, and they are not comparable.** The difference is
+not a disagreement - it is what each window contains:
+
+| window | Roll | Pitch | Yaw | what it includes |
+|---|---|---|---|---|
+| Whole `SEEK_CCW`, HVEL 5 | 4.19 | 4.58 | **2.76** | displacement / elapsed, **including endpoint detection and reversal dwell** |
+| Central steady segment, HVEL 5 | 4.960 | 4.891 | **3.042** | the moving part only |
+
+The 2.76 figure is a *sequence* average and is correctly below the instantaneous rate. The
+3.042 figure is the axis' actual steady speed. **Neither supersedes the other**; the earlier
+table is retained below and relabelled.
+
+Steady central-segment speed, operator-measured from the DataFlash logs, all deg/s:
 
 | | HVEL 2 | HVEL 3 | HVEL 4 | HVEL 5 |
 |---|---|---|---|---|
-| Roll | 1.81 | 2.61 | 3.43 | 4.19 deg/s |
-| Pitch | 1.84 | 2.76 | 3.67 | 4.58 deg/s |
-| Yaw | 1.81 | 2.68 | **2.75** | **2.76** deg/s |
+| Roll | 1.986 | 2.982 | 3.976 | 4.960 |
+| Pitch | 1.956 | 2.938 | 3.917 | 4.891 |
+| Yaw | 1.997 | 2.977 | **3.042** | **3.042** |
 
-Max feedback age during homing: roll and pitch 10-11 ms, **yaw 40-41 ms**. No freshness
-fault.
+Effective average over the whole segment, **including** endpoint detection - the first
+version's table, retained:
 
-**(a) and (e) - VERIFIED AT SOURCE. The leash is the only firmware-side bound, and it is
-active throughout every seek.**
+| | HVEL 2 | HVEL 3 | HVEL 4 | HVEL 5 |
+|---|---|---|---|---|
+| Roll | 1.81 | 2.61 | 3.43 | 4.19 |
+| Pitch | 1.84 | 2.76 | 3.67 | 4.58 |
+| Yaw | 1.81 | 2.68 | 2.75 | 2.76 |
+
+**(a) and (e) - VERIFIED AT SOURCE, and now CONFIRMED BY MEASUREMENT. The leash is the only
+firmware-side bound, and it is active throughout every seek.**
 
 `homing_ramp()` is the whole mechanism:
 
@@ -5627,72 +5651,96 @@ if (ahead_rad > lead_rad) {
 }
 ```
 
-Two things follow that matter here, and the second is easy to miss:
+`lead_rad` is `radians(AP_PNUGIMBAL_HOMING_LEAD_DEG)` - **a constant 1.0 deg, with no `HVEL`
+term in it**. Two consequences, and the second is what the measurement confirms:
 
 1. **The command advances ON EVIDENCE, not on time** - a tick that re-reads the same frame
-   advances nothing. Yaw's command therefore updates at its feedback rate, ~25 Hz, while
-   roll and pitch update at ~100 Hz.
-2. **The increment is `lead_rad`, a constant 1.0 deg, NOT the distance the approach speed
-   covers in one interval** - which is what the comment above it says. Because the clamp
-   follows immediately, the net effect is that **the command sits at exactly
-   `measured + 1.0 deg` for the whole of a steady seek**. The behaviour is safe and is what
-   the clamp's safety argument describes; the comment simply overstates the ramping.
-   **Recorded as an observation. NOT changed** - no production edit was requested or made.
+   advances nothing. A feedback outage therefore cannot let the command walk away from an
+   axis nobody can see.
+2. **The increment is a full leash-width, and the clamp immediately follows it**, so on every
+   frame in which the axis is not overrunning, the command is *re-pinned* to exactly
+   `measured + 1.0 deg`. It does not accumulate and it does not decay.
+
+**Operator measurement: `GIMB.Cmd - GIMB.Pos` is 1.0 deg on all three axes at all four HVEL
+settings during the central seek.** That is precisely what re-pinning every frame predicts,
+and it holds in both regimes below - which is why the *error* cannot discriminate between
+them and the *speed* can.
 
 **The consequence is the finding: during Pos-Vel homing, `HVEL` never shapes the commanded
-trajectory at all.** It is transmitted as the drive's speed limit and nothing else. The
-actual speed is whatever the drive does with a standing 1.0 deg position error - so `HVEL`
-governs only while it is BELOW that.
+trajectory.** It is transmitted as the drive's speed limit and nothing else. The actual speed
+is whatever the drive does with a standing 1.0 deg position error, so `HVEL` governs only
+while it is below that.
 
 Nothing else in the firmware bounds the rate during homing: `advance_commanded()` is
-`State::RUN` only, `apply_run_soft_limit()` is RUN only, and the 1.0 deg per frame increment
-would permit 25 deg/s at yaw's feedback rate. **The 1.0 deg leash is the only active bound.**
+`State::RUN` only and `apply_run_soft_limit()` is RUN only. **The 1.0 deg leash is the only
+active bound.**
 
 **(f) - VERIFIED AT SOURCE AND ON THE WIRE.** The transmitted limit is independent of `SLEW`
 and `PVEL`, as A36.1 sets out and as `A35.3` captured directly off `vcan0`.
 
-**(b), (c) and (d) - HYPOTHESIS, with falsifiable predictions. The logs are not available
-here, so these were NOT measured.**
+**(d) - CORRECTED. The earlier ~25 Hz yaw feedback rate was WRONG.**
 
-Treating the drive as `v = KP_pos x error` capped at the transmitted limit - **a
-control-system hypothesis, with the units of CubeMars `Position KP` unverified and its
-internal law unknown** - a standing leash `L` with feedback interval `T` gives a mean error
-of about `L - vT/2`, hence a ceiling of `v = KP x L / (1 + KP x T/2)`:
+~~Yaw's command updates at its feedback rate, ~25 Hz, against ~100 Hz for roll and pitch.~~
+That was inferred from a 40-41 ms *worst-case* feedback age, and a worst case is not a rate.
+Operator frame-count analysis gives **mean rates of 98-100 Hz on roll and pitch and 88-93 Hz
+on yaw**. The 40 ms figure is an occasional outlier, not a period. Yaw's command therefore
+updates at very nearly the rate the other two do, and **the feedback interval contributes
+almost nothing to the saturation** - the conclusion the first version reached, by a route
+that happened to be invalid.
 
-| axis | `Position KP` | `T` | predicted ceiling |
+**(b) and (c) - the PREDICTIONS WERE WRONG for roll and pitch. The mechanism stands.**
+
+| axis | first version predicted | **measured** | verdict |
 |---|---|---|---|
-| Roll | 53.6 | 10 ms | 42.3 deg/s |
-| Pitch | 8.04 | 10 ms | 7.7 deg/s |
-| Yaw, at the **recorded** 8.04 | 8.04 | 40 ms | **6.9 deg/s** |
-| Yaw, at the operator's **3.216** | 3.216 | 40 ms | **3.0 deg/s** |
+| Roll | ~0.08 deg | **1.0 deg** | **WRONG** |
+| Pitch | ~0.57 deg | **1.0 deg** | **WRONG** |
+| Yaw | ~0.86 deg | **1.0 deg** | close, and right for the wrong reason |
 
-**This discriminates between the two candidate yaw gains.** A ceiling of 6.9 deg/s would not
-saturate at `HVEL` 5 at all; 3.0 deg/s predicts saturation just above `HVEL` 3, which is
-exactly where the measurements turn over - yaw tracks `HVEL` at 2 and 3, then flattens at
-2.75 and 2.76. **The observed saturation is itself evidence that yaw is running the lower
-gain.**
+**Why they were wrong.** The first version modelled the lead as *decaying* between frames and
+inverted `v = KP x error` to recover an error from each axis' observed speed. That inversion
+is only valid for an axis whose own position loop is the binding constraint. Roll and pitch
+are limited by the **transmitted `HVEL` cap**, not by `KP x error`: the drive runs at the cap
+while the command keeps re-pinning itself a full leash ahead, so their error stays at the
+leash and says nothing about their gain. Reading an error back out of their speed was a
+category error.
 
-**(d) specifically: the longer yaw feedback interval is a MINOR contributor.** At `KP`
-3.216 the same model gives 3.165 deg/s at 10 ms against 3.022 at 40 ms - about **4.5%**. The
-gain dominates; the feedback interval does not explain the saturation.
+**The corrected account, which fits all twelve measurements.** The drive sees a standing
+~1.0 deg error on every axis. Its position loop asks for `KP x 1.0` deg/s. The transmitted
+`HVEL` caps that. So each axis runs at `min(KP x 1.0, HVEL)`:
 
-**Predictions to check against the existing logs** - `GIMB.Cmd - GIMB.Pos` during the long
-`SEEK_CCW`, at `HVEL` 5:
+| axis | `Position KP` **as last recorded** | if the law holds, `KP x 1.0 deg` | what appears to bind at HVEL 5 | **measured** |
+|---|---|---|---|---|
+| Roll | 53.6 (`A18.2`) | ~53.6 deg/s | the **HVEL cap** | 4.960 |
+| Pitch | 8.04 (`A18.2`) | ~8.0 deg/s | the **HVEL cap** | 4.891 |
+| Yaw | **unrecorded**, recalled ~3.216 | ~3.2 deg/s | the **drive's own response** | **3.042** |
 
-| axis | predicted steady tracking error | against the 1.0 deg leash |
-|---|---|---|
-| Roll | ~0.08 deg | far inside |
-| Pitch | ~0.57 deg | inside |
-| Yaw | ~0.86 deg | **close to the leash** |
+Yaw tracks `HVEL` at 2 and 3 (1.997, 2.977), then flattens at 3.042 for both 4 and 5. **The
+crossover sits just above `HVEL` 3.**
 
-If yaw's error sits near 1.0 deg while roll's sits near 0.1, (b) and (c) are answered and the
-mechanism is confirmed. If it does not, the hypothesis is wrong and the model above should be
-discarded rather than patched.
+**What is measured is a CEILING, not a gain.** Yaw's steady speed stops responding to `HVEL`
+at **3.042 deg/s** - that number is a measurement. Converting it into a `Position KP` of
+~3.04 requires assuming the drive's internal law is `v = KP x error` with `error` pinned at
+the leash, **and that assumption is unverified**: the units of CubeMars `Position KP` are not
+specified, the internal cascade is not documented, and no vendor material confirms the form.
+**This section does NOT establish the drive's configured `Position KP`, and the ceiling must
+not be quoted as one.**
+
+What can be said without the law: the ceiling is **consistent with the recalled ~3.216** and
+**hard to reconcile with the 8.04 still recorded in `A18.2`**, which on any monotonic
+relationship between that gain and the achievable rate would have put yaw's ceiling well
+above the tested range and produced no saturation at all. That is evidence about which gain
+set is loaded, not a measurement of it. See `A36.8`.
+
+**This remains a HYPOTHESIS about the drive, not a verified control law.** `v = min(KP x L,
+HVEL)` reproduces all twelve measurements, but the units of CubeMars `Position KP` are not
+specified, its internal cascade is not documented, and no vendor material confirms the form.
+What is *measured* is the leash (1.0 deg, all axes, all speeds), the speeds, and the feedback
+rates. What is *inferred* is the law connecting them.
 
 **No correction is proposed, and none is wanted.** The yaw gains were chosen to suppress
 vibration and hold position in RUN, and A36.5 shows them doing exactly that at 0.011 deg RMS.
-Buying homing speed by raising `Position KP` or lengthening the leash would spend verified
-RUN stability on 0.5 s of homing time.
+Buying homing speed by raising `Position KP` or lengthening the leash would spend verified RUN
+stability for about 0.5 s of homing time.
 
 #### A36.8 The yaw gains are NOT RECORDED, and that now matters
 
@@ -5706,10 +5754,47 @@ its only record here.
 non-volatile memory: the FC cannot read them back, and no log records them. Losing them
 means re-tuning from scratch."*
 
-**The aircraft is now running gains that are not written down, and A36.7's analysis is
-consistent with the unrecorded set and inconsistent with the recorded one.** A vendor-utility
+**The aircraft is now running gains that are not written down.** A36.7 measures a yaw speed
+**ceiling of 3.042 deg/s** - which is consistent with the unrecorded `3.216` and hard to
+reconcile with the recorded `8.04`. **That is an inference about which set is loaded, not a
+readback of it**, and it cannot substitute for one: the drive's internal control law is
+undocumented, so no speed measurement establishes a `Position KP` value. **Only a vendor-utility
+readback can settle what the three drives are actually configured with.** A vendor-utility
 readback of all three axes, recorded as `A18.2` was, would close this. It needs no firmware
 change and no flight.
+
+#### A36.9 Status after these tests
+
+**Verified on hardware, for this configuration and this payload:** three-axis Pos-Vel homing
+at HVEL 2, 3, 4 and 5; endpoint detection and reconfirmation; contact release; mechanical
+travel measurement; midpoint positioning and hardware re-zeroing; `HOMING -> ALIGN -> RUN`;
+the measured-travel RUN limits; neutral-position holding after homing; and **no recurrence of
+the pre-Rev4 pitch overshoot**.
+
+**`GIMBAL-006` REMAINS OPEN.** Nothing here bounds continuous torque:
+
+- `HTRQ` is endpoint detection, not a torque limiter.
+- **The actively homing axis is excluded from `RTRQ` supervision** throughout the seek and
+  backoff phases - `run_torque_watch()` skips `_homing_axis` while `homing_in_seek()` is
+  true. The `RTRQ` fire at `A32.4` happened in RUN, where every axis is supervised.
+- The 1.0 deg leash bounds POSITION ERROR, not torque. It bounds torque only through a drive
+  response that has never been characterised.
+- Logged torque samples cannot establish peak mechanical impact load.
+- A successful run at 5 deg/s says nothing about a different payload inertia, a different
+  imbalance, or different motor gains.
+
+Dynamic stabilisation in flight remains outside everything tested here.
+
+**DEFERRED VERIFICATION, recorded here because it existed only in conversation until
+2026-12-20:**
+
+| item | state | why it matters |
+|---|---|---|
+| **Dual-CAN-driver SITL** - PNU on CAN1 with DroneCAN on CAN2 | **DEFERRED by PNU** during the `A34` work | **Every SITL run in this campaign is single-driver.** The aircraft is not: it runs PNU on CAN1 and a Here4 on CAN2, and that is the exact configuration in which the `GZRO` boot failure appeared (`A30.1`). The driver-allocation path is never exercised two-driver in simulation |
+| `S3` and `S12` | **NOT RUN**, unchanged | Preserved as NOT RUN throughout; no run has been claimed for either |
+| `TRot` rotor temperature | **0 in every record, all axes** (`A33.3`) | Logged faithfully; whether the drive ever populates it is unconfirmed. **Not** a validated winding temperature |
+| The HVEL 2 late feedback loss | **UNRESOLVED** - `A36.6` | Neither a firmware defect nor a confirmed power-down |
+| The running yaw gains | **NOT RECORDED** - `A36.8` | The repository's last record (`8.04`) is contradicted by the aircraft's own behaviour |
 
 #### A36.10 Commissioning baseline - HARDWARE-TESTED REFERENCE, NOT FIRMWARE DEFAULTS
 
@@ -5737,28 +5822,6 @@ extra speed anyway (`A36.7`), so the remaining gain is on roll and pitch.
 and they affect RUN only - homing is independent of both (`A36.1`). The RUN figures at
 `A36.5` are the only hardware evidence for this pair, and they cover 45 s of stationary
 holding: **no dynamic or loaded behaviour at `SLEW 5` / `PVEL 10` has been tested.**
-
-#### A36.9 Status after these tests
-
-**Verified on hardware, for this configuration and this payload:** three-axis Pos-Vel homing
-at HVEL 2, 3, 4 and 5; endpoint detection and reconfirmation; contact release; mechanical
-travel measurement; midpoint positioning and hardware re-zeroing; `HOMING -> ALIGN -> RUN`;
-the measured-travel RUN limits; neutral-position holding after homing; and **no recurrence of
-the pre-Rev4 pitch overshoot**.
-
-**`GIMBAL-006` REMAINS OPEN.** Nothing here bounds continuous torque:
-
-- `HTRQ` is endpoint detection, not a torque limiter.
-- **The actively homing axis is excluded from `RTRQ` supervision** throughout the seek and
-  backoff phases - `run_torque_watch()` skips `_homing_axis` while `homing_in_seek()` is
-  true. The `RTRQ` fire at `A32.4` happened in RUN, where every axis is supervised.
-- The 1.0 deg leash bounds POSITION ERROR, not torque. It bounds torque only through a drive
-  response that has never been characterised.
-- Logged torque samples cannot establish peak mechanical impact load.
-- A successful run at 5 deg/s says nothing about a different payload inertia, a different
-  imbalance, or different motor gains.
-
-Dynamic stabilisation in flight remains outside everything tested here.
 
 ### A35 - the HVEL sweep: 3, 4 and 5 deg/s in SITL, 2026-12-20
 
@@ -7214,9 +7277,9 @@ evidence that the software does what it says when it is not allowed to move.
 
 | | |
 |---|---|
-| **Status** | OPEN, **rewritten 2026-11-24** for the Pos-Vel decision. `CAN_Dn_PNU_HOME` defaults to **0** and must stay there |
+| **Status** | **The Pos-Vel sequence described below was SUPERSEDED BY WHAT WAS BUILT.** Implemented `39038e2651`, corrected `9ffd9e0814` / `f1fa34ec0e`, and **hardware-verified on all three axes at `HVEL` 2, 3, 4 and 5 on 2026-12-19** - see `A36`. OPEN only for the parameter values this section calls unmeasured, several of which are now measured. `CAN_Dn_PNU_HOME` still defaults to **0** |
 | **Component** | `libraries/AP_PNUGimbal/AP_PNUGimbal_Homing.cpp`, `AP_PNU_CAN` parameters |
-| **Versions** | the MIT sequence shipped in 5.1.14; the Pos-Vel sequence is **unimplemented** |
+| **Versions** | the MIT sequence shipped in 5.1.14; **the Pos-Vel sequence shipped in V5.1.31** (`39038e2651`) and is hardware-verified - the "unimplemented" note here was correct when written and is not |
 | **Related** | `GIMBAL-005` (the mode change), `GIMBAL-006` (the torque limit), `GIMBAL-007` (origin validity), `GIMBAL-001` (homing needs feedback), `CHANGELOG.md` V5.1.14, V5.1.23 |
 
 **Why it was rewritten.** The Appendix 1 endpoint search deliberately drives a bulky SAR payload
@@ -7230,6 +7293,22 @@ torque is therefore whatever the drive's configured output limit is - see `GIMBA
 **The approach primitive changes** from an MIT velocity command to a **feedback-gated position
 ramp**: the commanded angle advances at `PNU_HVEL` but is never allowed to lead the measured angle
 by more than `PNU_HLEAD`.
+
+> **SUPERSEDED BY THE IMPLEMENTATION, 2026-12-20.** Everything from here to the end of this
+> section is the **2026-11-24 design proposal**, retained as history. It does not describe the
+> firmware. Two differences matter when reading it:
+>
+> - **`PNU_HLEAD`, `PNU_HTTH`, `PNU_HTMS` and `PNU_HOPT` were never implemented.** No parameter
+>   of any of those names exists. The lead is a compile-time constant,
+>   `AP_PNUGIMBAL_HOMING_LEAD_DEG` = 1.0 deg; the torque threshold is `CAN_Dn_PNU_HTRQ`; the dwell
+>   is `HSTL`/`HDLT`.
+> - **The commanded angle does NOT advance at `PNU_HVEL`.** `homing_ramp()` adds a constant
+>   leash-width per feedback frame and then clamps, so the command sits at `measured + 1.0 deg`
+>   throughout a steady seek. `HVEL` is transmitted as the drive's speed limit and shapes no
+>   trajectory. This is measured, not deduced - **`A36.7`**.
+>
+> What was actually built, and what it was verified against: **`A30`**, **`A31`** (travel-gated
+> endpoint acceptance), **`A33`**, **`A36`** (hardware, four speeds).
 
 > The ramp bounds commanded lead and arrival energy. **It is not a torque bound**, and it must
 > never be documented as one. An earlier draft of this design claimed stop torque was
@@ -7364,9 +7443,9 @@ the skeleton's **100** for the same reason - nothing has said what rate the chos
 
 | | |
 |---|---|
-| **Status** | OPEN. Design decided by PNU **2026-11-24**; no code written. `CAN_Dn_PNU_MODE` still defaults to **0** (MIT) |
+| **Status** | **IMPLEMENTED AND HARDWARE-VERIFIED**, not "no code written" - that was true when written and is not now. Pos-Vel shipped in V5.1.31 (`39038e2651` and the stage commits before it) and ran on all three axes at four homing speeds on 2026-12-19, `A36`. OPEN for the residual items its stages list, chiefly `GIMBAL-006`. `CAN_Dn_PNU_MODE` still defaults to **0** (MIT); the aircraft runs **1** |
 | **Component** | `libraries/AP_PNUGimbal/`, `libraries/AP_Mount/AP_Mount_PNUGimbal.cpp`, `AP_PNU_CAN` parameters |
-| **Versions** | the Pos-Vel wire format has existed since 5.1.13 and has never been commanded |
+| **Versions** | the Pos-Vel wire format has existed since 5.1.13; **it is commanded from V5.1.31** |
 | **Related** | `GIMBAL-002` (homing), `GIMBAL-006` (the torque limit), `GIMBAL-007` (origin validity), `GIMBAL-004` (unspecified timing), `GIMBAL-005a` (the plan) |
 
 **The decision and why.** Bench testing **from the vendor PC utility**, separate from the FC,
@@ -7529,8 +7608,8 @@ appears to work. It deserves its own review and its own test.
 
 | | |
 |---|---|
-| **Status** | OPEN. **Blocks `GIMBAL-005a` stage 5.** Commissioning prerequisite, not firmware work |
-| **Component** | vendor PC utility configuration; `AP_PNU_CAN` parameters `TLRL`/`TLPT`/`TLYW` |
+| **Status** | **OPEN - and it must stay open.** The earlier "blocks `GIMBAL-005a` stage 5" is **superseded as a statement of fact**: stage 5 was implemented and has now run on hardware at four homing speeds. What is unresolved is not whether the code ships but **what bounds the torque**. No drive-side output limit has been independently verified, so every torque figure in `A33`/`A36` is a **logged sample, not a guaranteed bound**, and `HTRQ` remains endpoint *detection*, never limitation. Commissioning prerequisite, not firmware work |
+| **Component** | vendor PC utility configuration. **`TLRL`/`TLPT`/`TLYW` were never implemented** - no parameters of those names exist; the drive-side limit is set in the vendor utility, not from the FC |
 | **Versions** | n/a - the dependency is created by the Pos-Vel decision of 2026-11-24 |
 | **Related** | `GIMBAL-002`, `GIMBAL-005`, `GIMBAL-009` (status faults in RUN), `RISK - a PMAX mismatch does not fail`, `GIMBAL-001` (feedback rate) |
 
