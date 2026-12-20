@@ -5476,6 +5476,112 @@ The second of those is the price of sharing a boot, and it is the reason the res
 **verified** rather than assumed. Sharing a boot is only cheaper if the state between cases
 is actually clean.
 
+### A35 - the HVEL sweep: 3, 4 and 5 deg/s in SITL, 2026-12-20
+
+Before trying a faster homing approach on the aircraft, `HVEL` 3, 4 and 5 were run
+end-to-end in SITL against the **Rev4 production source, unmodified** - `1329c944`, with
+only test files changed since. Nothing was rebuilt, no parameter default was touched, and
+no firmware was flashed.
+
+`SPEEDUP 1`, `GDLY 1000`, `PMAX 1.2`, `VMAX 3`, `TMAX 10`, and the committed commissioning
+set otherwise: `MRLL/MPIT/MYAW 30/30/20`, `MARG 5`, `HTRQ 0.2`, `RTRQ 0.6`, `HSTL 1000`,
+`HDLT 0.1`, `HTOL 3`, `HRTOL 0.5`. Each sweep file differs from `params/comm_fast.parm` in
+exactly one line.
+
+#### A35.1 Seven runs, not three, because the first baseline was not comparable
+
+The first three runs used the fake's default stall of **0.10 Nm**; `FAST_BATCH`, the
+recorded `HVEL` 2 baseline they were to be compared against, passes **0.25**. Below `HTRQ`
+an endpoint is found by the **dwell** path and above it by the **torque** path - different
+code, and 0.8 deg more compliance deflection in the travel reading. Comparing across that
+would have measured the stall torque and called it a speed effect.
+
+Four matched controls closed it, so BOTH paths now have a complete four-point series. That
+also mirrors the aircraft, where **roll peaks at 0.105 Nm and is dwell-detected while pitch
+and yaw reach 0.212 and are torque-detected** (`A33.1`).
+
+#### A35.2 Results
+
+**Dwell path** (stall 0.10, below `HTRQ` - what roll does on hardware):
+
+| HVEL | homing | speedup | travel R/P/Y | midpoint | worst reconfirm | RUN limits | RUN |
+|---|---|---|---|---|---|---|---|
+| 2 | 184.07 s | x1.00 | 60.6/60.6/40.6 | -0.00 | 0.000 | +-25/+-25/+-15 | yes |
+| 3 | 128.00 s | x1.44 | 60.6/60.6/40.6 | -0.00 | 0.000 | +-25/+-25/+-15 | yes |
+| 4 | 100.40 s | x1.83 | 60.6/60.6/40.6 | -0.00 | 0.000 | +-25/+-25/+-15 | yes |
+| 5 | 83.36 s | x2.21 | 60.6/60.6/40.6 | -0.00 | 0.000 | +-25/+-25/+-15 | yes |
+
+**Torque path** (stall 0.25, above `HTRQ` - what pitch and yaw do on hardware):
+
+| HVEL | homing | speedup | travel R/P/Y | midpoint | worst reconfirm | RUN limits | RUN |
+|---|---|---|---|---|---|---|---|
+| 2 | 175.84 s | x1.00 | 61.4/61.4/41.4 | -0.00 | 0.000 | +-25/+-25/+-15 | yes |
+| 3 | 119.10 s | x1.48 | 61.4/61.4/41.4 | -0.00 | 0.000 | +-25/+-25/+-15 | yes |
+| 4 | 90.60 s | x1.94 | 61.4/61.4/41.4 | -0.00 | 0.000 | +-25/+-25/+-15 | yes |
+| 5 | 73.52 s | x2.39 | 61.4/61.4/41.4 | -0.00 | 0.000 | +-25/+-25/+-15 | yes |
+
+**Every geometric quantity is IDENTICAL across all four speeds within each set.** All six
+endpoint-search phases ran on all three axes in all seven runs; no FAULT anywhere.
+
+Speedup is sub-linear - x2.2 to x2.4 for a x2.5 velocity increase - because the fixed costs
+do not scale: four `HSTL` dwells of 1000 ms per axis, the backoffs, `GOTO_MID` and
+`SETTLE`. **Most of the saving arrives at the first step**: 2 -> 3 is -31%, while 4 -> 5
+is a further -13%.
+
+The start-motion window, derived by `homing_start_timeout_ms()` as
+`1.0/HVEL x 1000 + 2 x HSTL + SLACK`, is **4500 / 4333 / 4250 / 4200 ms** at 2/3/4/5. It
+moves only 300 ms across the whole range, because the lead term is a small part of it.
+
+#### A35.3 HVEL on the wire, read rather than inferred
+
+`vcan0` was sniffed directly and the Pos-Vel payload decoded - two little-endian float32,
+angle then speed limit. The transmitted speed-limit field read **exactly 2.000 / 3.000 /
+4.000 / 5.000 deg/s during homing on all three axes, then switched to 5.000 (`PVEL`) at RUN
+entry.** That is end-to-end confirmation of the "a caller may carry its own limit" path in
+`send_motion()`. At `HVEL` 5 the transition is invisible, because `PVEL` is also 5.
+
+The capture also caught the **universal ENABLE / CLEAR / ZERO commands sharing the Pos-Vel
+arbitration id**, payload `FF FF FF FF FF FF FF <action>`. They were identified by action
+byte rather than filtered out - a value thrown away is a value not checked - and appear
+exactly where they should: CLEAR and ENABLE at 2.2 s, ZERO at each axis's completion. The
+comment at that call site records the id choice as **derived, not specified by the manual**,
+and asks for hardware confirmation; the three successful hardware homing runs supply it.
+
+#### A35.4 What this does NOT establish
+
+**Firmware logic only.** Every endpoint above is a software model stalling against a
+modelled stop. Nothing here measures motor torque, stall current, or the mechanical impact
+of arriving at a real hard stop.
+
+- **Approach energy goes as the SQUARE of the speed.** `HVEL` 5 carries roughly **6x** the
+  impact energy of `HVEL` 2 into a physical stop, with 2.5x the momentum. **`GIMBAL-006`
+  stays OPEN**, and it is open for exactly this: no independently verified torque or stall
+  protection bounds that.
+- **The dwell is time-based, not energy-based.** Roll never reached `HTRQ` on hardware
+  (0.105 against 0.2), so the travel-gated dwell is what stops it - and at a higher `HVEL`
+  the axis still presses for the same 1000 ms, having arrived harder.
+- **Pitch and yaw cleared `HTRQ` by only 6%** (0.212 against 0.2). A faster approach eats
+  into that margin, and SITL cannot say by how much.
+- **The 0.000 reconfirmation errors are soft evidence.** The fake's stop is deterministic,
+  so both approaches land on the same angle by construction. The hardware figure of
+  0.00-0.02 deg is the one that means something.
+- The achieved speed sits within about +-10% of the commanded limit at every setting. The
+  ratio does **not** grow with speed, so there is no evidence the model fails to honour the
+  limit at 5 - but this is the fake's first-order tracker, not a drive.
+
+#### A35.5 Recommended hardware comparison
+
+**Change `HVEL` only. Leave `SLEW = 2` and `PVEL = 5` unchanged**, along with the gains,
+`HTRQ`, `RTRQ`, `HSTL`, `HDLT`, `HTOL`, `HRTOL`, `MARG` and the mechanical travel settings -
+so that anything that differs is attributable to the approach speed and nothing else.
+
+**Step to `HVEL` 3 first rather than jumping to 5.** It takes the largest single improvement
+in the series while carrying 2.25x the impact energy instead of 6x. Compare against the
+Rev4 hardware baseline of 200.38 s (`A33`) and check, in order: peak homing torque per axis
+against the 0.105 / 0.212 / 0.212 already measured, the reconfirmation differences against
+0.00-0.02 deg, the measured travel and midpoint, and the latched RUN limits. A rise in peak
+torque or in reconfirmation spread is the signal to stop, whether or not homing succeeded.
+
 ### A33 - Rev4 on hardware: homing, the measured RUN limits, and stabilisation, 2026-12-18
 
 Log `2026-12-18 21-38-28_Homing03_good.bin`, firmware `PNU_OFP V5.1.31 (1329c944)`.

@@ -4,6 +4,52 @@ Version history and verification record for the PNU-KAL FLCC OFP development bra
 newest first. The active status and plan are in `README.md`; the issue register is in
 `ISSUES.md`.
 
+## Docs, 2026-12-20 - HVEL 3, 4 and 5 verified in SITL; the impact question is untouched
+
+Seven end-to-end homing runs against the **Rev4 production source, unmodified**
+(`1329c944`, only test files changed since). Nothing rebuilt, no parameter default
+touched, nothing flashed. `SPEEDUP 1`, `GDLY 1000`, `PMAX 1.2`, `VMAX 3`, `TMAX 10`, the
+committed commissioning set otherwise, one line different per sweep file.
+
+Seven rather than three because the first baseline was not comparable: the initial runs
+used the fake's default 0.10 Nm stall while the recorded `HVEL` 2 baseline passes 0.25, and
+that is the difference between an endpoint found by the **dwell** path and one found by the
+**torque** path. Four matched controls gave both paths a complete series - which also
+mirrors the aircraft, where roll is dwell-detected at 0.105 Nm and pitch and yaw are
+torque-detected at 0.212.
+
+| HVEL | dwell path | torque path |
+|---|---|---|
+| 2 | 184.07 s | 175.84 s |
+| 3 | 128.00 s  (x1.44) | 119.10 s  (x1.48) |
+| 4 | 100.40 s  (x1.83) | 90.60 s  (x1.94) |
+| 5 | 83.36 s  (x2.21) | 73.52 s  (x2.39) |
+
+**Travel, midpoint, reconfirmation error and RUN limits are identical across all four
+speeds in both sets** - 60.6/60.6/40.6 and 61.4/61.4/41.4, midpoint -0.00, reconfirm 0.000,
+limits +-25/+-25/+-15. All six search phases on all three axes in all seven runs, no FAULT.
+Speedup is sub-linear because the `HSTL` dwells and the backoffs do not scale, so most of
+the saving arrives at the first step: 2 -> 3 is -31%, 4 -> 5 only a further -13%.
+
+`vcan0` was sniffed and the Pos-Vel payload decoded directly: the speed-limit field reads
+**exactly the configured HVEL during homing and switches to PVEL at RUN entry**, which is
+the `send_motion()` caller-carries-its-own-limit path confirmed on the wire rather than
+inferred. The capture also caught ENABLE/CLEAR/ZERO sharing the Pos-Vel arbitration id,
+identified by action byte and landing exactly where they should.
+
+**None of this says anything about mechanical impact.** Every endpoint here is a model
+stalling against a modelled stop. Approach energy goes as the SQUARE of the speed, so
+`HVEL` 5 carries roughly 6x the impact energy of `HVEL` 2 into a real stop; the dwell is
+time-based, so a faster axis still presses for the same 1000 ms having arrived harder; and
+pitch and yaw cleared `HTRQ` by only 6% on hardware. **`GIMBAL-006` stays OPEN** - it is
+open for precisely this.
+
+For the hardware comparison: change `HVEL` only, leave **`SLEW = 2` and `PVEL = 5`
+unchanged** along with the gains and every homing threshold, and **step to 3 first** -
+largest single gain, 2.25x the impact energy rather than 6x. Recorded as `A35`.
+
+---
+
 ## Tools, 2026-12-18 - the unit-test limit that was never there
 
 `A29.11` said the homing phase machine, `homing_endpoint_reached()` and
