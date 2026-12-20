@@ -11,7 +11,13 @@ Two faults, from the 2026-12-18 Homing02 flight, verified here against the fake 
   F1  the clamp used the NOMINAL MPIT of 30 while the axis had measured 29.63 of
       half-travel, so RUN was free to command 0.37 deg past the stop.
 
-Which case to run comes from G012_CASE.  Run as a --scenario:
+Which case to run comes from G012_CASE, which takes a COMMA-SEPARATED LIST.  Homing is
+about 190 s of a 200 s single-case run, so running several cases behind one homing
+sequence is most of what the fast profile saves - see Tools/pnu/sitl_can/profiles.sh and
+ISSUES.md A34.  Cases needing a @RebootRequired parameter (E, which sets MPIT) or that
+invalidate the homing origin still want a boot of their own.
+
+Run as a --scenario:
     <mavlink url> <gimbal fifo> <sar fifo> <pmu fifo>
 
 AP_FLAKE8_CLEAN
@@ -96,18 +102,29 @@ def ask_axis(gimbal_fifo, log_path, axis_name):
     that is the frame every limit here is expressed in.  They differ by the midpoint, which
     on real hardware was 3.863 deg for pitch.
     '''
-    before = os.path.getsize(log_path) if os.path.exists(log_path) else 0
-    with open(gimbal_fifo, 'w') as f:
-        f.write('axes\n')
-        f.flush()
-    time.sleep(1.5)
-    with open(log_path) as f:
-        f.seek(before)
-        for line in f:
-            hit = re.search(axis_name + r'\s+id \d+\s+\S+\s+mech\s+[-+0-9.]+\s+deg'
-                            r'\s+reported\s+([-+0-9.]+)', line)
-            if hit:
-                return float(hit.group(1))
+    # RETRIED, because one slow answer is not a measurement.  A single 1.5 s wait made a
+    # busy fake read as None, and None propagates into check() as a FAIL that looks like a
+    # firmware verdict.  A read that cannot be taken is a TIMEOUT and has to be
+    # distinguishable from a reading that came back wrong.
+    for attempt in range(3):
+        before = os.path.getsize(log_path) if os.path.exists(log_path) else 0
+        try:
+            with open(gimbal_fifo, 'w') as f:
+                f.write('axes\n')
+                f.flush()
+        except OSError as exc:
+            print('    ask_axis(%s): fifo write failed, %s' % (axis_name, exc))
+            time.sleep(1.0)
+            continue
+        time.sleep(1.5 + attempt)
+        with open(log_path) as f:
+            f.seek(before)
+            for line in f:
+                hit = re.search(axis_name + r'\s+id \d+\s+\S+\s+mech\s+[-+0-9.]+\s+deg'
+                                r'\s+reported\s+([-+0-9.]+)', line)
+                if hit:
+                    return float(hit.group(1))
+        print('    ask_axis(%s): no answer, attempt %d of 3' % (axis_name, attempt + 1))
     return None
 
 
@@ -143,25 +160,22 @@ class RCHolder(object):
 
 
 def check(name, got, want, tol, note=''):
-    ok = (got is not None) and (abs(got - want) <= tol)
-    print('    %-26s got %8s want %7.2f +-%.2f  %s%s'
-          % (name, ('%.3f' % got) if got is not None else 'None', want, tol,
+    # TIMEOUT is not FAIL.  Both stop the run, but one says the firmware gave a wrong
+    # answer and the other says the harness never got one, and reading the second as the
+    # first sends you looking for a bug in the wrong place.
+    if got is None:
+        print('    %-26s NO READING - the drive never answered, this is a harness '
+              'TIMEOUT and not a firmware verdict' % name)
+        return False
+    ok = abs(got - want) <= tol
+    print('    %-26s got %8.3f want %7.2f +-%.2f  %s%s'
+          % (name, got, want, tol,
              'PASS' if ok else 'FAIL', (' : ' + note) if note else ''))
     return ok
 
 
-def main(url, gimbal_fifo):
-    case = os.environ.get('G012_CASE', 'B')
-    log_path = os.path.join(os.path.dirname(gimbal_fifo), 'gimbal.log')
-    m = mavutil.mavlink_connection(url)
-    m.wait_heartbeat(timeout=60)
-    print('case %s: waiting for homing' % case)
-
-    limits, travel = wait_run(m)
-    if limits is None:
-        return 1
-    print('case %s: RUN, measured limits %s' % (case, limits))
-    time.sleep(SETTLE_S)
+def run_case(case, m, gimbal_fifo, log_path, limits, travel):
+    """One case, against a mount that is already homed and in RUN."""
     ok = True
 
     if case == 'A':
@@ -282,8 +296,113 @@ def main(url, gimbal_fifo):
                     want, 0.6, 'the clamp is after the trim')
         set_param(m, 'CAN_D1_PNU_TRPT', 0.0)
 
-    print('case %s: %s' % (case, 'PASS' if ok else 'FAIL'))
-    return 0 if ok else 1
+    else:
+        # AN UNKNOWN CASE MUST NOT PASS.  Before this guard the chain simply fell through
+        # and returned ok=True, so G012_CASE=H - whose assertions actually live inside case
+        # D - reported PASS having run nothing at all.  A test that passes without
+        # executing is worse than one that fails.
+        print('    UNKNOWN CASE %r - nothing was run' % case)
+        return False
+
+    return ok
+
+
+def reset_between(m, gimbal_fifo, log_path):
+    """Put the vehicle back to the commissioning baseline between cases, and CHECK IT GOT
+    THERE.
+
+    The first version of this reset restored parameters and slept.  It was not enough and
+    the batch said so: case D leaves the mount in MNT1_DEFLT_MODE 2 holding a MAVLink
+    target of -80 deg, clamped to the measured limit, and neither the mode nor the target
+    is a parameter.  Case G then measured that leftover plus its own trim - 24.63 - 10,
+    about 14.93 - and reported a trim fault that was nothing of the kind.
+
+    So the MODE and the TARGET are restored too, and then the axes are WAITED FOR rather
+    than assumed: a fixed sleep is a guess about slew rate and starting position, and at
+    SLEW 2 deg/s a case that starts 25 deg away from where it thinks it starts has already
+    lost.  Sharing one boot is only cheaper if the state between cases is actually clean.
+    """
+    for name, value in (('MNT1_PITCH_MIN', -25.0), ('MNT1_PITCH_MAX', 25.0),
+                        ('MNT1_ROLL_MIN', -25.0), ('MNT1_ROLL_MAX', 25.0),
+                        ('MNT1_YAW_MIN', -15.0), ('MNT1_YAW_MAX', 15.0),
+                        ('AHRS_TRIM_X', 0.0), ('AHRS_TRIM_Y', 0.0),
+                        ('CAN_D1_PNU_TRRL', 0.0), ('CAN_D1_PNU_TRPT', 0.0),
+                        ('CAN_D1_PNU_TRYW', 0.0),
+                        ('RC6_OPTION', 0), ('RC7_OPTION', 0), ('RC8_OPTION', 0),
+                        ('MNT1_DEFLT_MODE', 3)):
+        set_param(m, name, value)
+
+    # Back to RC targeting with nothing assigned, which under GIMBAL-012 F2 is a zero
+    # target - and send a zero MAVLink angle first so nothing is left latched.
+    m.mav.command_long_send(m.target_system, m.target_component,
+                            mavutil.mavlink.MAV_CMD_DO_MOUNT_CONTROL, 0,
+                            0, 0, 0, 0, 0, 0,
+                            mavutil.mavlink.MAV_MOUNT_MODE_MAVLINK_TARGETING)
+    time.sleep(1.0)
+    m.mav.command_long_send(m.target_system, m.target_component,
+                            mavutil.mavlink.MAV_CMD_DO_MOUNT_CONTROL, 0,
+                            0, 0, 0, 0, 0, 0,
+                            mavutil.mavlink.MAV_MOUNT_MODE_RC_TARGETING)
+
+    # release the override, and outlast RC_OVRD_TIME so it cannot come back
+    m.mav.rc_channels_override_send(m.target_system, m.target_component,
+                                    0, 0, 0, 0, 0, 0, 0, 0)
+    time.sleep(4.0)
+    return wait_zero(gimbal_fifo, log_path)
+
+
+def wait_zero(gimbal_fifo, log_path, tol=0.5, timeout=60.0):
+    """Wait until all three axes are back at the midpoint, or say that they are not."""
+    deadline = time.time() + timeout
+    worst = None
+    while time.time() < deadline:
+        vals = {a: ask_axis(gimbal_fifo, log_path, a)
+                for a in ('roll', 'pitch', 'yaw')}
+        worst = max(vals.items(), key=lambda kv: abs(kv[1] if kv[1] is not None else 99))
+        if all((v is not None) and (abs(v) <= tol) for v in vals.values()):
+            print('    reset: axes at zero %s' % {k: round(v, 3) for k, v in vals.items()})
+            return True
+    print('    RESET FAILED: %s still at %s - the next case would measure this, not itself'
+          % (worst[0], worst[1]))
+    return False
+
+
+def run_cases(spec, m, gimbal_fifo, log_path, limits, travel):
+    names = [c.strip() for c in spec.split(',') if c.strip()]
+    failed = []
+    for i, name in enumerate(names):
+        if i > 0:
+            print('--- reset before case %s ---' % name)
+            if not reset_between(m, gimbal_fifo, log_path):
+                # Do not run a case on dirty state and report its verdict as if it meant
+                # something.  Fail the reset, by name, and stop.
+                failed.append('%s(reset)' % name)
+                break
+        if not run_case(name, m, gimbal_fifo, log_path, limits, travel):
+            failed.append(name)
+        print('case %s: %s' % (name, 'FAIL' if name in failed else 'PASS'))
+    print('cases %s: %s' % (spec, 'FAIL %s' % failed if failed else 'ALL PASS'))
+    return 1 if failed else 0
+
+
+def main(url, gimbal_fifo):
+    # ONE BOOT, SEVERAL CASES.  G012_CASE takes a comma-separated list, and the homing
+    # sequence in front of it - 190 s of the 200 s a single-case run costs - is paid once
+    # for all of them.  Cases that need a reboot-required parameter, or that invalidate the
+    # homing origin, still get a boot of their own; profiles.sh decides which is which.
+    case = os.environ.get('G012_CASE', 'B')
+    log_path = os.path.join(os.path.dirname(gimbal_fifo), 'gimbal.log')
+    m = mavutil.mavlink_connection(url)
+    m.wait_heartbeat(timeout=60)
+    print('case %s: waiting for homing' % case)
+
+    limits, travel = wait_run(m)
+    if limits is None:
+        return 1
+    print('case %s: RUN, measured limits %s' % (case, limits))
+    time.sleep(SETTLE_S)
+
+    return run_cases(case, m, gimbal_fifo, log_path, limits, travel)
 
 
 if __name__ == '__main__':
