@@ -5270,6 +5270,168 @@ aircraft.
 
 ---
 
+### A34 - the unit-test limit that was never there, and two SITL profiles, 2026-12-18
+
+#### A34.1 `A29.11` was wrong, and it cost about forty minutes a regression
+
+`A29.11` said the phase machine, `homing_endpoint_reached()` and `run_torque_watch()`
+"call `GCS_SEND_TEXT`, which cannot run in the test binary", and sent every homing case to
+SITL. The observation was real - `GCS_SEND_TEXT` is `gcs().send_text()` and `GCS::_singleton`
+is null in a test binary, so those paths segfaulted. **The conclusion was not.** A missing
+singleton is not an unreachable path, `GCS_Dummy` is that singleton, and
+`AP_PNUSAR/tests/test_pnusar_tx.cpp:28` had been linking it since the day it was written.
+The whole limit was two lines, and a working example sat one directory away.
+
+**And the clock was there too.** `AP_HAL_SITL`'s `micros64()` returns the stopped clock
+whenever it is nonzero, so `hal.scheduler->stop_clock()` gives a test binary time it owns
+outright - no sleeping, no wall-clock flake, dwells and timeouts exact rather than
+approximately right. Nothing had to be added for that either.
+
+#### A34.2 What now runs in `tests/test_pnugimbal_homing`
+
+23 tests, through the **production `update()`** against a stopped clock and a simulated
+drive: `INIT -> HOMING`, the whole roll phase sequence in order, three-axis homing to RUN,
+the travel gate (dwell without travel, travel then dwell, wrong-way creep, re-arming), the
+torque path (five samples, under `HTRQ`, a repeated frame counted once, residual torque at
+a reversal), the start window, contact release, the separation bounds, RUN torque
+supervision, and origin invalidation.
+
+**Every line of the logic is the real one.** The DRIVE is a model, and a simpler one than
+the SITL fake - no encoder quantisation, no CAN, no transport timing - so this binary
+proves the LOGIC and the SITL runs still prove the INTEGRATION. Neither replaces the other.
+
+**It also pins two things that look like defects and are not.** Homing latches **no**
+software midpoint offset, because the midpoint is applied by re-zeroing the drive -
+`A32` spent real time establishing that before concluding it was not a bug. And
+`run_torque_watch()` **does not watch the axis being homed**, which `H62` asserts as
+current behaviour so it cannot change silently. `H62` is not a claim that the behaviour is
+right: `GIMBAL-006` stays open precisely because it is not.
+
+**Measured: 23 tests in 7 ms**, against about **190 s** for one SITL homing case.
+
+#### A34.3 Two profiles
+
+`Tools/pnu/sitl_can/profiles.sh`, parameter sets in `Tools/pnu/sitl_can/params/`.
+
+**`fast`** - for iterating. `GDLY` 1000 ms, and the RUN cases batched behind ONE homing
+sequence instead of one each, because homing is about 190 s of a 200 s single-case run.
+Cases needing a `@RebootRequired` parameter (`E`, which sets `MPIT`) or that invalidate the
+origin keep a boot of their own.
+
+**`hwequiv`** - the regression of record. `GDLY` 14000, `HVEL` 2, the aircraft's mechanical
+travel and production parameters, `PMAX`/`VMAX`/`TMAX` matched on both sides, every `A30`
+and `A31` reproduction preserved. Run it before a firmware build and after anything
+touching homing, the transforms or the wire format.
+
+#### A34.3.1 Measured, not estimated
+
+Wall clock, taken from the runs themselves rather than predicted. The baseline is the `A32`
+and `A31` campaign: one case per boot, each sitting out its full `--duration`.
+
+| | baseline | `hwequiv` | `fast` |
+|---|---|---|---|
+| the 7 `G012` cases | **1478.8 s** (7 boots) | **584 s** (2 boots) | **557 s** (2 boots) |
+| the 9 `A31` homing cases | **2060.5 s** | **1190 s** | not run |
+| `RTRQ` | - | - | 205 s |
+| **total** | **3539.3 s / 59.0 min** | **1774 s / 29.6 min** | **762 s / 12.7 min** |
+
+**Where each saving comes from, separately:**
+
+- **Batching: 5 homing cycles eliminated.** Six RUN cases that each paid ~190 s of homing
+  now pay it once. At `hwequiv` parameters that is 1286.6 s -> 390 s for the same fourteen
+  assertions, whose values match the one-per-boot runs to within noise.
+- **Ending at the verdict rather than at the budget.** The abort cases dominate this:
+  `J_C` 151 -> **42 s**, `J_E` 151 -> **37 s**, `J_H` 121 -> **25 s**, `J_F` 161 -> **55 s**.
+  Nothing about the test changed; they simply stop once a terminal transition appears.
+- **`GDLY` 1000 instead of 14000**, which is the whole difference between `fast` and
+  `hwequiv` on the `G012` cases - 557 s against 584 s. **Worth far less than it looks**,
+  and worth recording as such: 13 s a boot against the ~190 s a homing sequence costs.
+
+**And the unit binary dwarfs all of it.** The homing logic those 9 SITL cases exercise runs
+as 23 tests in **7 ms**. The SITL runs stay because they prove the INTEGRATION - AP_Mount
+through the backend through the transforms onto the wire - not because the logic needs
+them.
+
+**All 11 `hwequiv` runs pass, and each abort case aborts for its OWN reason**, matching
+`A31` to the decimal: `J_C` at 30.31 deg, `J_E` at 0.246 Nm, `J_F` "31.6 from CW, need
+50.0-63.0", `J_H` from -0.00 deg. An expected-abort case is only evidence while it still
+fails its own way, so the needle is the specific sentence and not merely "FAULT".
+
+#### A34.3.2 Two discrepancies, settled from source and the recorded runs
+
+**`PMAX`: the mismatch was real, and it is already closed.** `AP_PNU_CAN.cpp:98` defaults
+`PMAX` to **12.5**, and `run_all3.sh` defaults `P_MAX` to 12.5 as well, writing it to BOTH
+`CAN_D1_PNU_PMAX` and the fake's `--p-max` - so an older run was internally consistent at
+12.5 while the aircraft was configured to **1.2**. The 16-bit position field spans
+`+-PMAX`, so the feedback step was **0.0219 deg** in those runs against **0.0021 deg** on
+the hardware, a factor of ten.
+
+Counted across every recorded run directory: **99 older runs wrote no `PMAX` line at all**
+and therefore used the 12.5 default on both sides; **62 runs - everything from `A31`
+onward, including all of `A32`, `fast` and `hwequiv` - carry `CAN_D1_PNU_PMAX 1.2`** and
+pass `--p-max 1.2` to the fake. `profiles.sh` hard-codes `--p-max 1.2 --v-max 3 --t-max 10`
+in every invocation, so it stays closed. **No rerun was needed to establish this** - the
+generated `pnu_all3.parm` is kept with each run.
+
+**`HVEL`: specified but NOT implemented, and I should not let the above imply otherwise.**
+The `fast` profile was asked to use **`HVEL` 10 deg/s for RUN-focused tests**. It does not:
+all six files in `params/` carry `CAN_D1_PNU_HVEL 2`, and `profiles.sh` never overrides it.
+Only `GDLY` was reduced.
+
+Two things follow, and the second is why this is not merely an oversight to fix quietly:
+
+- **It is worth less than it was before batching.** Raising `HVEL` speeds up homing, and
+  batching already removed five of six homing sequences. What is left is the ONE homing per
+  boot: about 190 s of `FAST_BATCH`'s measured 390 s, which `HVEL` 10 would cut to roughly
+  40 s. Real - call it 390 s -> ~240 s - but secondary to the batching, which saved 897 s.
+- **It would make `fast` homing a DIFFERENT homing.** `HVEL` feeds
+  `homing_start_timeout_ms()` as `lead/HVEL + 2*HSTL + SLACK`, so `HVEL` 10 shrinks the
+  start window from 4500 ms to 4100 ms. Harmless for RUN-focused cases, which assert
+  nothing about aborts - but it is exactly the reason `fast` must never be the regression
+  of record, and why `hwequiv` keeps `HVEL` 2.
+
+**Available, not applied.** Anyone wanting it should add an `hvel10` parameter file for the
+RUN batch only, leaving `hwequiv` alone.
+
+#### A34.4 Speedup stays at 1, and the arithmetic in the first report was backwards
+
+`fake_gimbal.py` integrates **wall-clock** dt and talks over SocketCAN, which carries no
+clock, so there is no channel by which the fake could learn that simulated time is running
+faster. At speedup N the FC's dwells and timeouts still elapse in simulated ms, while the
+drive moves N times slower per simulated second and its feedback arrives at 1/N the
+simulated rate.
+
+**CORRECTION.** The first version of this analysis said a 300 ms wall-clock reversal delay
+"becomes 30 ms of simulated time" at 10x. That is inverted. Simulated time runs N times
+FASTER than wall clock, so a 300 ms wall-clock hold spans **3000 ms of simulated time** at
+10x, not 30. The conclusion is unchanged and if anything stronger - the hold would be ten
+times too long rather than ten times too short, and it would interact with the 4500 ms
+start window - but the direction was wrong and is corrected here rather than quietly fixed.
+
+Making speedup safe means giving the fake a synchronised clock. That is its own task.
+
+#### A34.5 Three harness defects the batching found, none of them firmware
+
+Running the profile rather than assuming it worked turned up three, and they are recorded
+because two of them could have made a green result meaningless:
+
+- **Case `H` did not exist.** Its assertions live inside case `D`, so `G012_CASE=H` fell
+  through the chain and returned `ok=True` **having executed nothing**. It reported PASS.
+  An unknown case now fails loudly. **A test that passes without running is worse than one
+  that fails.**
+- **The reset restored parameters but not the mount MODE or the MAVLink TARGET.** Case `D`
+  leaves the mount in `MNT1_DEFLT_MODE` 2 holding -80 deg clamped to the measured limit,
+  and neither is a parameter. Case `G` then measured that leftover plus its own trim -
+  24.63 - 10, about 14.93 - and reported a trim fault that was nothing of the kind. The
+  reset now restores both and **waits for the axes to actually reach zero** rather than
+  sleeping a guess.
+- **The profile dropped `--travel` and `--stall-torque`** that the `A32` runs were verified
+  with, so case `E` swept its full 60 deg against the 34-47 deg its `MPIT` of 22 implies.
+
+The second of those is the price of sharing a boot, and it is the reason the reset is
+**verified** rather than assumed. Sharing a boot is only cheaper if the state between cases
+is actually clean.
+
 ### A33 - Rev4 on hardware: homing, the measured RUN limits, and stabilisation, 2026-12-18
 
 Log `2026-12-18 21-38-28_Homing03_good.bin`, firmware `PNU_OFP V5.1.31 (1329c944)`.
@@ -6195,11 +6357,23 @@ change takes effect at the NEXT boot and never mid-search; without the line the 
 `HVEL = 2` from `HVEL = 10` was to time the sweeps, which is how A29.10 stayed hidden. The message
 fires before the GCS link is up, so it reaches the DataFlash log rather than a connecting GCS.
 
-**A29.11 Reachability limit, stated rather than glossed.** `homing_endpoint_reached()`,
-`run_torque_watch()` and the phase machine all call `GCS_SEND_TEXT`, which cannot run in the test
-binary. They are exercised in SITL, not in gtest. The unit tests cover the pure halves -
-`torque_confirmed()` and `homing_ramp()` - and **a helper passing is not the integration
-passing**, the same boundary A23 drew for the C2-B supervision helpers.
+**A29.11 Reachability limit, stated rather than glossed. SUPERSEDED BY `A34` ON
+2026-12-18 - AND IT WAS WRONG.** What it said: `homing_endpoint_reached()`,
+`run_torque_watch()` and the phase machine all call `GCS_SEND_TEXT`, which cannot run in the
+test binary, so they are exercised in SITL and the unit tests cover only the pure halves.
+
+The first half was a real observation - `GCS_SEND_TEXT` is `gcs().send_text()` and
+`GCS::_singleton` is null in a test binary, so those paths did segfault. **The conclusion
+drawn from it was not.** It is a missing singleton, not an unreachable path, `GCS_Dummy` is
+exactly that singleton, and `AP_PNUSAR/tests/test_pnusar_tx.cpp:28` had been linking it
+since the day it was written. The fix was two lines in a file one directory away from a
+working example of it.
+
+The cost of not checking: every homing case went to SITL, where it needs a vehicle boot and
+a real-time three-axis sweep - about **190 seconds each**, and a regression of them took
+roughly **40 minutes**. The same cases now run as 23 unit tests in **7 milliseconds**. The
+boundary A23 drew is still right - a helper passing is not the integration passing - but it
+was being used to justify a limit that did not exist. See `A34`.
 
 ---
 

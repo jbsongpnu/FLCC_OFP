@@ -466,6 +466,11 @@ evidence.**
   `HAL_MOUNT_ENABLED`.
 - 10 CubeMars codec tests, 12 SAR navigation codec tests against the ICD's own byte vectors, and
   five Python suites for the fake devices (17 + 26 + 29 + 23 + 13).
+- **23 homing tests** through the real `update()` on a stopped clock: phase transitions, the
+  travel gate, torque confirmation and its resets, residual torque at a reversal, the start
+  window, contact release, endpoint separation, RUN torque supervision, origin
+  invalidation. The logic is production code; **the drive is a model**, so these prove the
+  logic and the SITL runs still prove the integration.
 
 ### Never verified
 
@@ -969,6 +974,24 @@ reference and the measured results.
 
 **A green SITL run is not evidence about hardware.** `vcan` performs no arbitration, the gimbal's
 feedback trigger is the fake's assumption, and no PMU, SAR or motor firmware is modelled.
+
+**Two profiles, and which to run.** `Tools/pnu/sitl_can/profiles.sh`:
+
+```sh
+./Tools/pnu/sitl_can/profiles.sh fast      # iterating: GDLY 1000, cases share a boot
+./Tools/pnu/sitl_can/profiles.sh hwequiv   # the regression of record, before a build
+```
+
+`fast` batches the RUN cases behind ONE homing sequence, because homing is about 190 s of a
+200 s single-case run. `hwequiv` runs the aircraft's own parameters one case per boot and
+keeps every `A30`/`A31` failure reproduction. **Speedup stays at 1 in both**: the fake
+integrates wall-clock dt over a bus that carries no clock, so at 10x the drive moves ten
+times slower per simulated second while the FC's dwells elapse unchanged.
+
+**Most homing logic no longer needs SITL at all.** `./waf --targets tests/test_pnugimbal_homing`
+runs the phase machine, the travel gate, the torque path, the start window, contact
+release, separation and RUN supervision through the production `update()` against a stopped
+clock - **23 tests in 7 ms**. See `A34`.
 
 ### Bench test order when hardware is next available
 

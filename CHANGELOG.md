@@ -4,6 +4,60 @@ Version history and verification record for the PNU-KAL FLCC OFP development bra
 newest first. The active status and plan are in `README.md`; the issue register is in
 `ISSUES.md`.
 
+## Tools, 2026-12-18 - the unit-test limit that was never there
+
+`A29.11` said the homing phase machine, `homing_endpoint_reached()` and
+`run_torque_watch()` could not run in a test binary because they call `GCS_SEND_TEXT`, and
+sent every homing case to SITL - about **190 s per case** and some **40 minutes** a
+regression. The observation was real; the conclusion was not. A null `GCS::_singleton` is a
+missing singleton, not an unreachable path, `GCS_Dummy` is that singleton, and
+`AP_PNUSAR/tests/test_pnusar_tx.cpp` had been linking it all along. **The entire limit was
+two lines, with a working example one directory away.**
+
+The stopped clock was there too: `AP_HAL_SITL`'s `micros64()` returns it whenever it is
+nonzero, so a test binary can own time outright - no sleeping, no wall-clock flake, dwells
+and timeouts exact rather than approximately right.
+
+`tests/test_pnugimbal_homing` now runs **23 tests in 7 ms** through the production
+`update()`: phase transitions, the travel gate, the torque path and its resets, residual
+torque at a reversal, the start window, contact release, separation, RUN torque
+supervision, origin invalidation. The logic is the real code; the DRIVE is a model, so this
+proves the logic and the SITL runs still prove the integration.
+
+Two things that look like defects are now pinned as deliberate: homing latches **no**
+software midpoint offset, because it re-zeros the drive instead, and `run_torque_watch()`
+**does not watch the axis being homed**. The second is asserted as current behaviour so it
+cannot change silently - not as a claim that it is right. `GIMBAL-006` stays open.
+
+Also two SITL profiles - `fast` for iterating, `hwequiv` as the regression of record - with
+speedup pinned at 1, because the fake integrates wall-clock dt over a bus that carries no
+clock. **Correction to the first analysis:** at 10x a 300 ms wall-clock reversal delay
+spans **3000 ms of simulated time, not 30** - the direction was inverted, and the
+conclusion is if anything stronger for it.
+
+**Measured, not estimated.** The `A32`/`A31` campaign took **3539 s (59 min)**: one case
+per boot, each sitting out its full duration. `hwequiv` covers the same ground in
+**1774 s (29.6 min)**, `fast` in **762 s (12.7 min)**. Most of it is batching - six RUN
+cases that each paid ~190 s of homing now pay it once, 1286.6 s -> 390 s - and ending at
+the verdict instead of the budget, which is where the abort cases collapse: `J_C`
+151 -> 42 s, `J_E` 151 -> 37 s, `J_H` 121 -> 25 s. `GDLY` 1000 is worth far less than it
+looks, 13 s a boot against homing's 190.
+
+Two discrepancies settled from source and the kept run artefacts, without rerunning
+anything. **`PMAX`** was genuinely mismatched in 99 older runs, which used the 12.5
+firmware default on both sides against the aircraft's 1.2 - a 0.0219 deg feedback step
+instead of 0.0021 - and is closed in all 62 runs from `A31` onward, which `profiles.sh`
+now hard-codes. **`HVEL` 10 for the RUN batch was specified and is NOT implemented**: every
+parameter file carries `HVEL` 2. It would save roughly another 150 s, against the 897 s
+batching already saved, and it would shrink the homing start window from 4500 to 4100 ms -
+which is precisely why `fast` must not be the regression of record.
+
+Batching the cases found three harness defects, recorded in `A34.5`. One of them,
+`G012_CASE=H` naming a branch that does not exist and reporting PASS having executed
+nothing, is the reason an unknown case now fails loudly.
+
+---
+
 ## Docs, 2026-12-18 - Rev4 on hardware: the overshoot is gone and both limit branches fired
 
 Firmware `PNU_OFP V5.1.31 (1329c944)`, log `Homing03_good`. All three axes homed - travel
