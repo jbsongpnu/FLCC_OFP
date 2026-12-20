@@ -126,6 +126,15 @@ struct Drive {
     // both, and the first version of this plant built torque during every hold, which made
     // a merely slow reversal indistinguishable from a jam.
     bool contact_sticks = false;
+
+    // THE DRIVE RE-ZEROES.  Homing's midpoint is applied by telling the drive its origin
+    // has moved, not by carrying a software offset, so the plant has to model that or
+    // VERIFY only ever passes when the midpoint happens to be near zero - which is to say
+    // only when the stops happen to be symmetric.  reported() is what the FC sees.
+    float origin_deg = 0.0f;
+    bool ignore_zero = false;           // a drive that does not accept the zero command
+    float jitter_deg = 0.0f;            // never reads still, so the dwell never completes
+    float jitter_offset = 0.0f;
     uint8_t status = 1;
 
     float last_cmd_deg = 0.0f;
@@ -133,9 +142,21 @@ struct Drive {
     uint32_t hold_until_ms = 0;
     bool have_cmd = false;
 
-    void step(float cmd_deg, float vel_degs, uint32_t dt_ms, uint32_t now_ms)
+    float reported(void) const { return pos_deg - origin_deg + jitter_offset; }
+
+    void accept_zero(void)
+    {
+        if (!ignore_zero) {
+            origin_deg = pos_deg;       // "where you are standing is now zero"
+        }
+    }
+
+    // cmd arrives in the REPORTED frame, because that is the frame the FC commands in once
+    // the drive has been re-zeroed.  The stops are mechanical and stay in the raw frame.
+    void step(float cmd_reported_deg, float vel_degs, uint32_t dt_ms, uint32_t now_ms)
     {
         const float dt = dt_ms * 0.001f;
+        const float cmd_deg = cmd_reported_deg + origin_deg;
         const float err = cmd_deg - pos_deg;
         const int8_t dir = is_positive(err) ? 1 : (is_negative(err) ? -1 : 0);
 
@@ -178,6 +199,15 @@ struct Drive {
             torque_nm += (idle_torque_nm - torque_nm) * MIN(1.0f, dt * 6.0f);
         }
         pos_deg = want_deg;
+
+        // An offset rather than a displacement, so it does not accumulate into drift: this
+        // is what the axis READS as, which is all the FC has to go on.  It has to flip on
+        // the FEEDBACK period - flipping every 10 ms step aliased exactly with the 20 ms
+        // sampling and every sample caught the same phase, so a jittering axis read as
+        // perfectly still.
+        jitter_offset = is_positive(jitter_deg)
+            ? ((((now_ms / 20u) & 1u) != 0u) ? jitter_deg : -jitter_deg)
+            : 0.0f;
     }
 };
 
@@ -194,7 +224,7 @@ public:
 
     bool protocol_init(void) override { return true; }
     void queue_enable(bool) override {}
-    void queue_zero(uint8_t axis) override { zeroed[axis]++; }
+    void queue_zero(uint8_t axis) override { zeroed[axis]++; zero_req[axis] = true; }
     void queue_clear_errors(uint8_t) override {}
     void queue_enable_axis(uint8_t, bool) override {}
     bool any_pending(void) const override { return false; }
@@ -206,6 +236,7 @@ public:
     bool handle_frame(const AP_HAL::CANFrame &) override { return false; }
 
     uint8_t zeroed[AP_PNUGIMBAL_NUM_AXES] = {};
+    bool zero_req[AP_PNUGIMBAL_NUM_AXES] = {};
 
     // ---- what init() would have read from parameters -------------------------------
     void arm(float mech_roll, float mech_pitch, float mech_yaw)
@@ -302,6 +333,7 @@ static Bench &rig(void)
 }
 
 static Drive g_drive[AP_PNUGIMBAL_NUM_AXES];
+static bool g_mute[AP_PNUGIMBAL_NUM_AXES];      // stop reporting, so feedback goes stale
 static uint32_t g_tick = 0;
 
 static const uint32_t STEP_MS = 10U;    // the driver tick
@@ -323,7 +355,9 @@ static void rig_reset(float stop_deg = 30.0f, float yaw_stop_deg = 20.0f)
         const float s = (a == 2) ? yaw_stop_deg : stop_deg;
         g_drive[a].stop_lo_deg = -s;
         g_drive[a].stop_hi_deg = s;
+        g_mute[a] = false;
         b.zeroed[a] = 0;
+        b.zero_req[a] = false;
         b.push_feedback(a, 0.0f, 0.0f, 1);
     }
 }
@@ -335,12 +369,19 @@ static void step_once(void)
     Bench &b = rig();
 
     for (uint8_t a = 0; a < AP_PNUGIMBAL_NUM_AXES; a++) {
+        if (b.zero_req[a]) {
+            b.zero_req[a] = false;
+            g_drive[a].accept_zero();
+        }
         const float vel = (b.cmd_vel_degs(a) > 0.01f) ? b.cmd_vel_degs(a) : 2.0f;
         g_drive[a].step(b.cmd_deg(a), vel, STEP_MS, g_now_ms);
     }
     if ((g_now_ms % FB_MS) == 0) {
         for (uint8_t a = 0; a < AP_PNUGIMBAL_NUM_AXES; a++) {
-            b.push_feedback(a, g_drive[a].pos_deg, g_drive[a].torque_nm,
+            if (g_mute[a]) {
+                continue;               // nothing arrives, and the FC ages it out
+            }
+            b.push_feedback(a, g_drive[a].reported(), g_drive[a].torque_nm,
                             g_drive[a].status);
         }
     }
@@ -654,7 +695,7 @@ TEST(StartWindow, H30_AnAxisThatNeverSetsOffIsCalledBlocked)
     const uint32_t took = run_until([&] { return in_state(AP_PNUGimbal_Backend::State::FAULT); },
                                     30000U);
     ASSERT_NE(UINT32_MAX, took) << "a jammed axis never faulted";
-    EXPECT_TRUE(_gcs.saw("did not set off CW")) << "faulted for the wrong reason: " << _gcs.last();
+    EXPECT_TRUE(_gcs.saw("axis did not set off CW")) << "faulted for the wrong reason: " << _gcs.last();
 
     // and it was said in about the start window, not after the whole sweep
     EXPECT_LT(took, 3U * b.start_timeout_ms())
@@ -860,6 +901,253 @@ TEST(OriginInvalidation, H71_ClearingTwiceReportsNothingTheSecondTime)
     home_to_run();
     EXPECT_TRUE(b.clear_origin_state());
     EXPECT_FALSE(b.clear_origin_state()) << "an already-cleared origin reported again";
+}
+
+
+// ===========================================================================
+// H80-H92  The abort paths, on every axis
+// ===========================================================================
+//
+// Production can abort homing fourteen ways.  Before these, four of them had ever been
+// exercised - and every fault in the whole suite, unit and SITL alike, was injected on
+// ROLL.  An axis-indexing slip in a failure branch would have passed everything.
+//
+// Each case below runs on roll, pitch AND yaw.  Reaching pitch means homing roll first and
+// reaching yaw means homing both, which the bench does in milliseconds and SITL could not
+// have afforded at all.
+
+static const char *axis_label(uint8_t axis)
+{
+    return (axis == 0) ? "roll" : ((axis == 1) ? "pitch" : "yaw");
+}
+
+// Step until this axis is the one being homed.
+static bool run_to_axis(uint8_t axis)
+{
+    Bench &b = rig();
+    b.set_state_now(AP_PNUGimbal_Backend::State::INIT);
+    const uint32_t took = run_until([&] {
+        return (in_state(AP_PNUGimbal_Backend::State::HOMING) && (b.homing_axis() == axis)) ||
+               in_state(AP_PNUGimbal_Backend::State::FAULT);
+    });
+    return (took != UINT32_MAX) && !in_state(AP_PNUGimbal_Backend::State::FAULT);
+}
+
+static bool run_to_phase(uint8_t axis, AP_PNUGimbal_Backend::HomingPhase phase)
+{
+    Bench &b = rig();
+    const uint32_t took = run_until([&] {
+        return ((b.homing_axis() == axis) && (b.phase() == phase)) ||
+               in_state(AP_PNUGimbal_Backend::State::FAULT) ||
+               (b.homing_axis() > axis);
+    });
+    return (took != UINT32_MAX) && (b.phase() == phase) &&
+           !in_state(AP_PNUGimbal_Backend::State::FAULT);
+}
+
+// Run on to the fault and say whether it was THIS one.  An expected-abort case is only
+// evidence while it still aborts for its own reason.
+static void expect_abort(const char *needle)
+{
+    ASSERT_NE(UINT32_MAX,
+              run_until([&] { return in_state(AP_PNUGimbal_Backend::State::FAULT); }, 200000U))
+        << "never aborted; last was " << _gcs.last();
+    if (!_gcs.saw(needle)) {
+        _gcs.dump();                    // the whole transcript, so the real reason is visible
+    }
+    EXPECT_TRUE(_gcs.saw(needle))
+        << "aborted for the wrong reason, wanted '" << needle << "'";
+}
+
+// Appendix 1 item 6: any axis losing feedback aborts, not just the one being homed.
+TEST(AbortPaths, H80_FeedbackLostOnAnyAxis)
+{
+    for (uint8_t muted = 0; muted < AP_PNUGIMBAL_NUM_AXES; muted++) {
+        SCOPED_TRACE(axis_label(muted));
+        rig_reset();
+        ASSERT_TRUE(run_to_axis(0));
+        g_mute[muted] = true;           // it simply stops reporting
+        expect_abort("feedback lost");
+    }
+}
+
+TEST(AbortPaths, H81_StatusNotEnabledOnAnyAxis)
+{
+    for (uint8_t bad = 0; bad < AP_PNUGIMBAL_NUM_AXES; bad++) {
+        SCOPED_TRACE(axis_label(bad));
+        rig_reset();
+        ASSERT_TRUE(run_to_axis(0));
+        g_drive[bad].status = 0;        // no longer reporting ENABLED
+        expect_abort("status not enabled");
+    }
+}
+
+TEST(AbortPaths, H82_DidNotSetOffCCW)
+{
+    for (uint8_t axis = 0; axis < AP_PNUGIMBAL_NUM_AXES; axis++) {
+        SCOPED_TRACE(axis_label(axis));
+        rig_reset();
+        ASSERT_TRUE(run_to_axis(axis));
+        ASSERT_TRUE(run_to_phase(axis, AP_PNUGimbal_Backend::HomingPhase::SEEK_CCW));
+        g_drive[axis].jam_forever = true;
+        expect_abort("axis did not set off CCW");
+    }
+}
+
+TEST(AbortPaths, H83_BackoffDidNotSetOff)
+{
+    for (uint8_t axis = 0; axis < AP_PNUGIMBAL_NUM_AXES; axis++) {
+        SCOPED_TRACE(axis_label(axis));
+        rig_reset();
+        ASSERT_TRUE(run_to_axis(axis));
+        ASSERT_TRUE(run_to_phase(axis, AP_PNUGimbal_Backend::HomingPhase::BACKOFF_CW));
+        g_drive[axis].jam_forever = true;
+        // the human-readable line says "did not release CW stop"; the ABORT REASON, which
+        // is what distinguishes this from the seek start window, is "backoff did not set off"
+        expect_abort("backoff did not set off");
+    }
+}
+
+// Travel past HRTOL, so the start window is satisfied, and then stop short of the backoff
+// distance.  The sweep timeout is what catches this one, and nothing else would.
+TEST(AbortPaths, H84_BackoffMovesButNeverFarEnough)
+{
+    for (uint8_t axis = 0; axis < AP_PNUGIMBAL_NUM_AXES; axis++) {
+        SCOPED_TRACE(axis_label(axis));
+        rig_reset();
+        // The stall has to stay BELOW HTRQ.  Trapping a hard-pressing axis 0.7 deg from its
+        // stop aborts with "contact did not release" at 500 ms and never reaches the sweep
+        // timeout at all - which is correct behaviour, and a different path from this one.
+        g_drive[axis].stall_torque_nm = 0.1f;
+        ASSERT_TRUE(run_to_axis(axis));
+        ASSERT_TRUE(run_to_phase(axis, AP_PNUGimbal_Backend::HomingPhase::BACKOFF_CW));
+
+        // backoff is 2% of nominal travel: 1.2 deg on roll and pitch, 0.8 on yaw.  Allow
+        // 0.7 deg of give - past the 0.5 deg gate, short of the backoff on every axis.
+        g_drive[axis].stop_lo_deg = g_drive[axis].pos_deg - 0.7f;
+        expect_abort("backoff did not move");
+    }
+}
+
+TEST(AbortPaths, H85_CWEndpointDoesNotReconfirm)
+{
+    for (uint8_t axis = 0; axis < AP_PNUGIMBAL_NUM_AXES; axis++) {
+        SCOPED_TRACE(axis_label(axis));
+        rig_reset();
+        // something is in the way on the FIRST approach, 5 deg short of the real stop
+        const float real_stop = (axis == 2) ? 20.0f : 30.0f;
+        g_drive[axis].stop_hi_deg = real_stop - 5.0f;
+
+        ASSERT_TRUE(run_to_axis(axis));
+        ASSERT_TRUE(run_to_phase(axis, AP_PNUGimbal_Backend::HomingPhase::RESEEK_CW));
+        g_drive[axis].stop_hi_deg = real_stop;   // and it is gone by the second approach
+        expect_abort("CW endpoint did not reconfirm");
+    }
+}
+
+TEST(AbortPaths, H86_CCWEndpointDoesNotReconfirm)
+{
+    for (uint8_t axis = 0; axis < AP_PNUGIMBAL_NUM_AXES; axis++) {
+        SCOPED_TRACE(axis_label(axis));
+        rig_reset();
+        const float real_stop = (axis == 2) ? 20.0f : 30.0f;
+        g_drive[axis].stop_lo_deg = -(real_stop - 5.0f);
+
+        ASSERT_TRUE(run_to_axis(axis));
+        ASSERT_TRUE(run_to_phase(axis, AP_PNUGimbal_Backend::HomingPhase::RESEEK_CCW));
+        g_drive[axis].stop_lo_deg = -real_stop;
+        expect_abort("CCW endpoint did not reconfirm");
+    }
+}
+
+// An axis that moves freely and never meets a stop: the sweep timeout, which is a
+// different failure from the start window and had no coverage at all.
+TEST(AbortPaths, H87_NoCWEndpointFound)
+{
+    for (uint8_t axis = 0; axis < AP_PNUGIMBAL_NUM_AXES; axis++) {
+        SCOPED_TRACE(axis_label(axis));
+        rig_reset();
+        ASSERT_TRUE(run_to_axis(axis));
+        g_drive[axis].stop_hi_deg = 10000.0f;
+        expect_abort("no CW endpoint found");
+    }
+}
+
+TEST(AbortPaths, H88_NoCCWEndpointFound)
+{
+    for (uint8_t axis = 0; axis < AP_PNUGIMBAL_NUM_AXES; axis++) {
+        SCOPED_TRACE(axis_label(axis));
+        rig_reset();
+        ASSERT_TRUE(run_to_axis(axis));
+        ASSERT_TRUE(run_to_phase(axis, AP_PNUGimbal_Backend::HomingPhase::SEEK_CCW));
+        g_drive[axis].stop_lo_deg = -10000.0f;
+        expect_abort("no CCW endpoint found");
+    }
+}
+
+TEST(AbortPaths, H89_CouldNotReachMidpoint)
+{
+    for (uint8_t axis = 0; axis < AP_PNUGIMBAL_NUM_AXES; axis++) {
+        SCOPED_TRACE(axis_label(axis));
+        rig_reset();
+        ASSERT_TRUE(run_to_axis(axis));
+        ASSERT_TRUE(run_to_phase(axis, AP_PNUGimbal_Backend::HomingPhase::GOTO_MID));
+        g_drive[axis].jam_forever = true;
+        expect_abort("could not reach midpoint");
+    }
+}
+
+// Arrived, but never stops moving.  SETTLE exists so the zero is not taken mid-motion.
+TEST(AbortPaths, H90_DidNotSettleAtMidpoint)
+{
+    for (uint8_t axis = 0; axis < AP_PNUGIMBAL_NUM_AXES; axis++) {
+        SCOPED_TRACE(axis_label(axis));
+        rig_reset();
+        ASSERT_TRUE(run_to_axis(axis));
+        ASSERT_TRUE(run_to_phase(axis, AP_PNUGimbal_Backend::HomingPhase::SETTLE));
+        g_drive[axis].jitter_deg = 0.3f;        // HDLT is 0.1, so the dwell never completes
+        expect_abort("did not settle at midpoint");
+    }
+}
+
+// The drive takes the zero command and does nothing with it.  Zero-set acknowledgement is
+// unspecified by the manual, so the VERIFY read-back is the ONLY evidence it was accepted -
+// which makes this the one path that can catch a drive silently refusing.
+TEST(AbortPaths, H91_ZeroNotAccepted)
+{
+    for (uint8_t axis = 0; axis < AP_PNUGIMBAL_NUM_AXES; axis++) {
+        SCOPED_TRACE(axis_label(axis));
+        rig_reset();
+        // Stops placed so the travel is plausible but the OLD origin is outside them: with
+        // the zero refused, VERIFY commands 0 in a frame that never moved and the axis
+        // cannot get there.  A drive that accepted the zero would reach it easily, which is
+        // exactly the distinction being drawn.
+        const float travel = (axis == 2) ? 35.0f : 55.0f;
+        g_drive[axis].stop_lo_deg = 10.0f;
+        g_drive[axis].stop_hi_deg = 10.0f + travel;
+        g_drive[axis].pos_deg = 10.0f;
+        g_drive[axis].ignore_zero = true;
+
+        ASSERT_TRUE(run_to_axis(axis));
+        expect_abort("zero not accepted");
+    }
+}
+
+// The upper separation bound - the PNU_PMAX signature.  H51 proves the predicate; this
+// proves the phase machine asks it and aborts with the right one of the two messages.
+TEST(AbortPaths, H92_TravelTooFarReadsAsPmaxMismatch)
+{
+    for (uint8_t axis = 0; axis < AP_PNUGIMBAL_NUM_AXES; axis++) {
+        SCOPED_TRACE(axis_label(axis));
+        rig_reset();
+        // nominal travel is 60 on roll and pitch, 40 on yaw, and HTOL is 3
+        const float wide = (axis == 2) ? 30.0f : 40.0f;
+        g_drive[axis].stop_lo_deg = -wide;
+        g_drive[axis].stop_hi_deg = wide;
+
+        ASSERT_TRUE(run_to_axis(axis));
+        expect_abort("check PNU_PMAX");
+    }
 }
 
 #endif  // AP_PNUGIMBAL_ENABLED

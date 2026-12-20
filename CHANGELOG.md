@@ -52,7 +52,12 @@ parameter file carries `HVEL` 2. It would save roughly another 150 s, against th
 batching already saved, and it would shrink the homing start window from 4500 to 4100 ms -
 which is precisely why `fast` must not be the regression of record.
 
-Batching the cases found three harness defects, recorded in `A34.5`. One of them,
+Batching the cases found three harness defects, recorded in `A34.5`.
+
+**All fourteen homing abort paths now run, on all three axes** - ten had never been
+exercised, and every fault in the campaign had been injected on roll alone. 36 tests in
+35 ms, in any order. The needles are the abort reasons rather than the friendlier line
+above them, because two paths print "did not set off CW" and only one aborts with it. One of them,
 `G012_CASE=H` naming a branch that does not exist and reporting PASS having executed
 nothing, is the reason an unknown case now fails loudly.
 

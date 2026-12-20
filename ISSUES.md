@@ -5393,6 +5393,50 @@ Two things follow, and the second is why this is not merely an oversight to fix 
 **Available, not applied.** Anyone wanting it should add an `hvel10` parameter file for the
 RUN batch only, leaving `hwequiv` alone.
 
+#### A34.3.3 All fourteen abort paths, on all three axes
+
+The first pass left **ten of the fourteen** `homing_abort()` reasons untested, and every
+fault in the whole campaign - unit and SITL alike - was injected on **roll**. An
+axis-indexing slip in a failure branch would have passed everything we ran.
+
+13 more tests close both gaps: each runs on roll, pitch AND yaw, and reaching yaw means
+homing the other two first, which the bench does in milliseconds. **14 of 14 reasons are
+now exercised**, 36 tests in 35 ms.
+
+| | reached by |
+|---|---|
+| `feedback lost`, `status not enabled` | any axis stops reporting, or reports not-enabled - including an axis that is NOT the one being homed, which is what Appendix 1 item 6 asks for |
+| `axis did not set off CW` / `CCW`, `backoff did not set off` | jammed at the start of a seek or a backoff |
+| `backoff did not move` | travels past the gate, then stops short of the backoff distance |
+| `no CW endpoint found` / `no CCW` | never meets a stop at all - the SWEEP timeout, a different failure from the start window and previously untested |
+| `CW endpoint did not reconfirm` / `CCW` | a transient obstruction on the first approach, gone by the second |
+| `could not reach midpoint`, `did not settle at midpoint` | jammed on the way to the midpoint; arrives but never reads still |
+| `zero not accepted` | the drive takes the zero command and ignores it |
+| `contact did not release`, `check PNU_PMAX` | already covered; the separation bound now also checked at the phase level, not only as a predicate |
+
+**The needles are the ABORT REASONS, not the human-readable line above them.** Two paths
+print "did not set off CW" and only one aborts with that reason, so matching the friendly
+message would have passed on the wrong failure. One existing test was tightened for the
+same reason.
+
+**Four scenarios were wrong before they were right, and each was MY error, not the
+firmware's:**
+
+- Trapping a hard-pressing axis 0.7 deg from its stop aborts with `contact did not release`
+  at 500 ms and never reaches the sweep timeout. Correct behaviour, different path. The
+  stall had to drop below `HTRQ` for `backoff did not move` to be reachable at all.
+- Moving a stop INWARD to break reconfirmation leaves the axis already past it, so the
+  travel gate stops the reseek first. A transient obstruction on the first approach is both
+  the realistic scenario and the one that reaches the check.
+- Jitter flipping every 10 ms step aliased exactly with the 20 ms feedback period: every
+  sample caught the same phase and **a jittering axis read as perfectly still**. It now
+  flips on the feedback period, and is an offset rather than a displacement so it cannot
+  accumulate into drift.
+
+The bench also gained a **modelled re-zero**, because `VERIFY` could otherwise only ever
+pass when the midpoint happened to be near zero - which is to say only when the stops
+happened to be symmetric. `zero not accepted` is unreachable without it.
+
 #### A34.4 Speedup stays at 1, and the arithmetic in the first report was backwards
 
 `fake_gimbal.py` integrates **wall-clock** dt and talks over SocketCAN, which carries no
