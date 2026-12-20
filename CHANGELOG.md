@@ -4,6 +4,55 @@ Version history and verification record for the PNU-KAL FLCC OFP development bra
 newest first. The active status and plan are in `README.md`; the issue register is in
 `ISSUES.md`.
 
+## Docs, 2026-12-20 - HVEL 2/3/4/5 on hardware, and the yaw ceiling is the leash
+
+Four bench runs on CubeOrangePlus, all four completing three-axis homing and entering RUN.
+**Operator-supplied analysis; the BIN files are not in this workspace and were not
+reprocessed here.** `A35` stays the SITL record and is kept separate.
+
+Total homing **200.44 -> 139.79 -> 113.20 -> 98.64 s**, a **50.8%** reduction at HVEL 5.
+Travel repeats to 0.1 deg and the measured RUN limits to 0.02 deg at every speed; worst
+reconfirmation 0.03 deg against `HRTOL` 0.5. Peak torque steps once between HVEL 2 and 3 and
+then rises 0.005 Nm in total from 3 to 5. **`GIMBAL-012` confirmed on hardware at four
+speeds, and the pre-Rev4 pitch overshoot did not recur.**
+
+**Comparability, resolved rather than assumed.** HVEL 2 ran firmware `1329c944` and 3/4/5
+ran `b0f21f22`, but the tree hash of everything that compiles - `libraries`, `ArduCopter`,
+`modules`, less `tests/` - is `9d223b434df96c5c` at both. The runs were NOT otherwise
+identical though: HVEL 2 used `SLEW 2`/`PVEL 5` and the rest `SLEW 5`/`PVEL 10`. For homing
+that is immaterial and the source says why - `homing_command_posvel()` writes `commanded`
+directly, `advance_commanded()` runs in RUN only, and `send_motion()` consults `PVEL` only
+when the caller supplies no limit. **The homing comparison is sound; the RUN comparison is
+not.**
+
+**Yaw saturates at ~2.76 deg/s and the firmware side of it is the leash.** `homing_ramp()`
+advances only when a new feedback frame arrives and is then clamped to `measured + 1.0 deg`,
+so during a steady seek the command sits at exactly one lead ahead and **HVEL never shapes
+the trajectory at all** - it is only the drive's speed cap. The achievable rate is whatever
+the drive does with a standing 1 deg error, so HVEL governs only while below it. A
+`KP x L / (1 + KP x T/2)` model puts yaw's ceiling at 3.0 deg/s with `Position KP` 3.216 and
+6.9 with the recorded 8.04 - and the measurements turn over just above HVEL 3, which fits
+the former and rules out the latter. The 40 ms yaw feedback interval contributes about 4.5%,
+not the saturation. **Hypothesis, not measurement**: the logs are not here, so it ships with
+falsifiable predictions for `GIMB.Cmd - GIMB.Pos` - roughly 0.08 / 0.57 / 0.86 deg on
+roll / pitch / yaw. **No gain or leash change is proposed; the yaw gains were bought with
+vibration suppression and 0.011 deg RMS holding.**
+
+Two things recorded as open rather than settled. The HVEL 2 log's `RUN -> FAULT (feedback
+lost)` on all three axes 158 s into RUN is **neither classified as a defect nor dismissed as
+a power-down** - whether the bench was switched off is unconfirmed. And **the yaw gains the
+aircraft is running are not written down anywhere in this repository**: `A18.2` still records
+8.04, the C2-B tuning that took it to ~3.216 was never captured, and `A18.2` itself warned
+that these live only in the drives' memory.
+
+`HVEL 5` adopted as the development baseline and maximum intended homing speed, with the
+commissioning parameter set recorded at `A36.10` as hardware-tested reference values -
+**no firmware default changed.** `GIMBAL-006` stays OPEN: `HTRQ` detects endpoints rather
+than limiting torque, the homing axis is excluded from `RTRQ` supervision during its seek,
+and the leash bounds position error, not torque.
+
+---
+
 ## Docs, 2026-12-20 - HVEL 3, 4 and 5 verified in SITL; the impact question is untouched
 
 Seven end-to-end homing runs against the **Rev4 production source, unmodified**
